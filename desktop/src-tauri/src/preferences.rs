@@ -108,18 +108,18 @@ fn default_agent_defaults() -> BTreeMap<HarnessKind, AgentDefaults> {
         (
             HarnessKind::Codex,
             AgentDefaults {
-                model_choices: vec!["gpt-6.1-sol".to_owned(), "gpt-6.1-terra".to_owned()],
+                model_choices: vec!["gpt-6.2-sol".to_owned(), "gpt-6.1-terra".to_owned()],
                 effort_choices: vec!["medium".to_owned(), "high".to_owned()],
-                default_model: Some("gpt-6.1-sol".to_owned()),
+                default_model: Some("gpt-6.2-sol".to_owned()),
                 default_effort: Some("medium".to_owned()),
             },
         ),
         (
             HarnessKind::Antigravity,
             AgentDefaults {
-                model_choices: vec!["gemini-3.8-flash".to_owned(), "gemini-4-argon".to_owned()],
+                model_choices: vec!["gemini-4-neon".to_owned(), "gemini-4-hydrogen".to_owned()],
                 effort_choices: vec!["medium".to_owned(), "high".to_owned()],
-                default_model: Some("gemini-3.8-flash".to_owned()),
+                default_model: Some("gemini-4-neon".to_owned()),
                 default_effort: Some("medium".to_owned()),
             },
         ),
@@ -714,9 +714,9 @@ mod tests {
         assert_eq!(
             defaults.agent_defaults[&HarnessKind::Antigravity],
             AgentDefaults {
-                model_choices: vec!["gemini-3.8-flash".to_owned(), "gemini-4-argon".to_owned()],
+                model_choices: vec!["gemini-4-neon".to_owned(), "gemini-4-hydrogen".to_owned()],
                 effort_choices: vec!["medium".to_owned(), "high".to_owned()],
-                default_model: Some("gemini-3.8-flash".to_owned()),
+                default_model: Some("gemini-4-neon".to_owned()),
                 default_effort: Some("medium".to_owned()),
             }
         );

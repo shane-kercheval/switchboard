@@ -3,9 +3,11 @@
 //! HTTP where a test needs a request that client never sends (no progress
 //! token, a browser's `Origin`, a wrong `Host`).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use rmcp::model::{CallToolRequestParams, ProgressNotificationParam};
 use rmcp::service::{NotificationContext, RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -13,10 +15,11 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::{ClientHandler, ServiceExt};
 use serde_json::{Value, json};
 use switchboard_core::{AgentId, ProjectId, SendId};
+use switchboard_harness::HarnessAdapter as _;
 use switchboard_prompts::{InMemorySecretStore, SecretStore};
 use tokio::sync::Notify;
 
-use crate::ops::ledger::SendStatus;
+use crate::ops::ledger::{SendStatus, whole_seconds};
 use crate::ops::send::{Body, OnBusyPolicy, SendRequest};
 use crate::ops::test_support::{Script, TestEnv, await_turn_running};
 use crate::ops::wait::WaitBudget;
@@ -188,6 +191,98 @@ async fn a_client_lists_projects_creates_an_agent_sends_and_waits() {
     assert_eq!(reply["recipients"][0]["status"], "completed");
     assert_eq!(reply["recipients"][0]["text"], "ack: hello");
 
+    client.cancel().await.unwrap();
+    listener.stop().await;
+}
+
+/// A timestamp field of a tool result.
+fn instant(value: &Value) -> DateTime<Utc> {
+    value
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| panic!("not a timestamp: {value}"))
+}
+
+/// The turn times reach the client as fields of each recipient, with `now`
+/// once at the top of the result: a completed recipient's start, end, and
+/// spans, a running one's start and span, and in `wait_any_send` one `now`
+/// over every send.
+#[tokio::test]
+async fn wait_results_carry_each_recipients_turn_times_and_one_now() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let (listener, url) = serve(&env).await;
+    let client = connect(&url, TOKEN).await;
+
+    let completed = send_in_process(&env, project_id, agent_id).await;
+    let done = ok(
+        &client,
+        "wait_send",
+        json!({ "project_id": project_id, "send_id": completed, "timeout_seconds": 30 }),
+    )
+    .await;
+    assert_eq!(done["recipients"][0]["status"], "completed", "{done}");
+    let recipient = &done["recipients"][0];
+    let now = instant(&done["now"]);
+    let started = instant(&recipient["started_at"]);
+    let ended = instant(&recipient["ended_at"]);
+    assert!(started <= ended && ended <= now, "{done}");
+    assert_eq!(
+        recipient["duration_seconds"],
+        whole_seconds(started, ended),
+        "{done}"
+    );
+    assert_eq!(
+        recipient["seconds_since_ended"],
+        whole_seconds(ended, now),
+        "{done}"
+    );
+    assert!(recipient.get("running_seconds").is_none(), "{done}");
+
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("working", &gate));
+    let running = send_in_process(&env, project_id, agent_id).await;
+    await_turn_running(&env.state, agent_id).await;
+    let mut reply = Value::Null;
+    for _ in 0..50 {
+        reply = ok(
+            &client,
+            "wait_send",
+            json!({ "project_id": project_id, "send_id": running, "timeout_seconds": 1 }),
+        )
+        .await;
+        if reply["recipients"][0]["status"] == "running" {
+            break;
+        }
+    }
+    assert_eq!(reply["recipients"][0]["status"], "running", "{reply}");
+    let recipient = &reply["recipients"][0];
+    let started = instant(&recipient["started_at"]);
+    assert_eq!(
+        recipient["running_seconds"],
+        whole_seconds(started, instant(&reply["now"])),
+        "{reply}"
+    );
+    for absent in ["ended_at", "duration_seconds", "seconds_since_ended"] {
+        assert!(recipient.get(absent).is_none(), "{absent}: {reply}");
+    }
+
+    let any = ok(
+        &client,
+        "wait_any_send",
+        json!({ "project_id": project_id, "send_ids": [completed, running], "timeout_seconds": 1 }),
+    )
+    .await;
+    instant(&any["now"]);
+    assert!(
+        any["sends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|send| send.get("now").is_none()),
+        "the sends share the one now at the top: {any}"
+    );
+
+    gate.notify_waiters();
     client.cancel().await.unwrap();
     listener.stop().await;
 }
@@ -933,6 +1028,29 @@ async fn regenerating_the_token_refuses_the_old_one_and_ends_open_sessions() {
         "a client holding the old token is cut off"
     );
     access.shut_down().await;
+}
+
+#[tokio::test]
+async fn the_port_agents_are_kept_off_follows_the_saved_setting_and_each_change() {
+    let env = TestEnv::new();
+    let dir = tempfile::TempDir::new().unwrap();
+    let saved = free_port();
+    let (access, _secrets) = access(&env, &dir);
+    access.set_port(saved).await.unwrap();
+    env.state
+        .own_mcp_port
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+
+    let (_relaunched, _secrets) = self::access(&env, &dir);
+    assert_eq!(
+        env.state.own_mcp_server().port,
+        saved,
+        "a launch reads the saved port, whether or not access is on"
+    );
+
+    let moved = free_port();
+    access.set_port(moved).await.unwrap();
+    assert_eq!(env.state.own_mcp_server().port, moved);
 }
 
 #[test]
@@ -1787,7 +1905,7 @@ async fn max_chars_keeps_a_conversation_under_the_size_asked_for() {
         .await;
     assert!(
         serialized_len(&no_token) <= 45_000,
-        "a client that sends no progress token (Claude Desktop) gets results it shows inline"
+        "a client that sends no progress token (Claude Desktop through mcp-remote) gets results it shows inline"
     );
     assert!(no_token["items_omitted"].as_u64().unwrap() > 0);
 
@@ -2508,8 +2626,8 @@ async fn live_claude_mcp_send_and_wait() {
 async fn live_codex_mcp_send_and_wait() {
     let (env, _project_id, _agent_id) = unopened_project(TestEnv::new());
     let (listener, url) = serve(&env).await;
-    // The documented setup: a `.codex/config.toml` in a folder Codex trusts
-    // (a git repository, trusted explicitly) that is not a project's folder.
+    // A trusted folder's `.codex/config.toml` stands in for the documented
+    // entry in `~/.codex/config.toml`, so the test leaves the user's file alone.
     let folder = tempfile::TempDir::new().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let git = std::process::Command::new("git")
@@ -2765,6 +2883,270 @@ async fn live_fork_through_the_server(harness: switchboard_core::HarnessKind) {
     );
 }
 
+/// A named pipe an agent's `cat` blocks on until the test releases it, so the
+/// test decides when the agent's turn can end. Dropping it frees a `cat` still
+/// waiting on the pipe, as after a cancelled turn or a failed assertion.
+struct PipeGate {
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl PipeGate {
+    fn new() -> Self {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("gate");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed: {made}");
+        Self { path, _dir: dir }
+    }
+
+    fn prompt(&self) -> String {
+        format!(
+            "Run the shell command `cat {}` with your Bash tool. When it finishes, reply with \
+             only the word done.",
+            self.path.display()
+        )
+    }
+
+    /// Write one line to the pipe, which ends the agent's `cat`. The writer
+    /// blocks until a reader opens the pipe, so it is killed at the deadline
+    /// and the test fails instead of hanging.
+    async fn release(&self) {
+        let mut writer = tokio::process::Command::new("sh")
+            .args(["-c", "echo go > \"$1\"", "sh"])
+            .arg(&self.path)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let Ok(status) = tokio::time::timeout(Duration::from_mins(1), writer.wait()).await else {
+            writer.kill().await.unwrap();
+            panic!("the agent's cat did not open the pipe within a minute");
+        };
+        assert!(status.unwrap().success(), "the release write failed");
+    }
+}
+
+impl Drop for PipeGate {
+    fn drop(&mut self) {
+        // Opening a pipe for both reading and writing never blocks, and it
+        // gives a `cat` waiting for a writer its end of input.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+    }
+}
+
+/// Poll `wait_send` until the send's only recipient is running with a Bash
+/// call open and has run at least two seconds, and return that result. The two
+/// seconds catch a `started_at` stamped at the look instead of at the turn's
+/// start, which a span of zero would match. Fails, showing the last result, if
+/// the turn ends first or never gets there.
+async fn live_running_in_bash(
+    client: &RunningService<RoleClient, Recorder>,
+    project_id: ProjectId,
+    send_id: &Value,
+) -> Value {
+    let mut reply = Value::Null;
+    for _ in 0..120 {
+        reply = ok(
+            client,
+            "wait_send",
+            json!({ "project_id": project_id, "send_id": send_id, "timeout_seconds": 1 }),
+        )
+        .await;
+        assert_ne!(
+            reply["done"], true,
+            "the turn ended before its Bash call was seen: {reply}"
+        );
+        let recipient = &reply["recipients"][0];
+        let in_bash = recipient["activity"]["open_tool_calls"]
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(|call| call["name"] == "Bash"));
+        let ran = recipient["running_seconds"]
+            .as_u64()
+            .is_some_and(|seconds| seconds >= 2);
+        if recipient["status"] == "running" && in_bash && ran {
+            return reply;
+        }
+    }
+    panic!("the turn never ran two seconds with a Bash call open: {reply}");
+}
+
+/// Poll `wait_send` until the send is done, and return that result.
+async fn live_done(
+    client: &RunningService<RoleClient, Recorder>,
+    project_id: ProjectId,
+    send_id: &Value,
+) -> Value {
+    let mut reply = Value::Null;
+    for _ in 0..20 {
+        reply = ok(
+            client,
+            "wait_send",
+            json!({ "project_id": project_id, "send_id": send_id, "timeout_seconds": 30 }),
+        )
+        .await;
+        if reply["done"] == true {
+            return reply;
+        }
+    }
+    panic!("the send never finished: {reply}");
+}
+
+/// Check every span the result's only recipient carries, and every span it
+/// leaves out, against the timestamps in the same result.
+fn assert_spans(result: &Value) {
+    let now = instant(&result["now"]);
+    let recipient = &result["recipients"][0];
+    let started = recipient.get("started_at").map(instant);
+    let ended = recipient.get("ended_at").map(instant);
+    let running = recipient["status"] == "running";
+    let expected = [
+        (
+            "running_seconds",
+            started
+                .filter(|_| running)
+                .map(|started| whole_seconds(started, now)),
+        ),
+        (
+            "duration_seconds",
+            started
+                .zip(ended)
+                .map(|(started, ended)| whole_seconds(started, ended)),
+        ),
+        (
+            "seconds_since_ended",
+            ended.map(|ended| whole_seconds(ended, now)),
+        ),
+    ];
+    for (field, span) in expected {
+        match span {
+            Some(seconds) => assert_eq!(
+                recipient.get(field),
+                Some(&json!(seconds)),
+                "{field}: {result}"
+            ),
+            None => assert!(
+                recipient.get(field).is_none(),
+                "{field} is left out: {result}"
+            ),
+        }
+    }
+}
+
+/// A real Claude agent's turn times through the server: a running turn, the
+/// same turn completed, a turn cancelled while it ran, and both ended turns
+/// again from the journal after a restart. The agent blocks on a pipe with its
+/// Bash tool, so each turn runs until the test releases or cancels it. Prints
+/// each result, for a person to read the real shape.
+#[tokio::test]
+#[ignore = "requires claude installed — run with: make test-live"]
+#[allow(clippy::too_many_lines)] // One agent's turns, live and then from the journal.
+async fn live_claude_mcp_wait_reports_turn_times() {
+    let mut env = TestEnv::live();
+    let project_id = env.project("p");
+    let agent_id = crate::commands::create_agent_in_project_impl(
+        &env.state,
+        project_id,
+        "worker",
+        switchboard_core::HarnessKind::ClaudeCode,
+        switchboard_core::AgentSelection {
+            model: Some("haiku".to_owned()),
+            ..switchboard_core::AgentSelection::default()
+        },
+    )
+    .unwrap()
+    .id;
+    let (listener, url) = serve(&env).await;
+    let client = connect(&url, TOKEN).await;
+    let send = async |text: String| -> Value {
+        ok(
+            &client,
+            "send",
+            json!({ "project_id": project_id, "recipients": [agent_id], "text": text }),
+        )
+        .await["send_id"]
+            .clone()
+    };
+
+    let released = PipeGate::new();
+    let completed = send(released.prompt()).await;
+    let running = live_running_in_bash(&client, project_id, &completed).await;
+    println!("running: {running}");
+    assert_spans(&running);
+    let started = instant(&running["recipients"][0]["started_at"]);
+    released.release().await;
+    let done = live_done(&client, project_id, &completed).await;
+    println!("completed: {done}");
+    let recipient = &done["recipients"][0];
+    assert_eq!(recipient["status"], "completed", "{done}");
+    assert_eq!(instant(&recipient["started_at"]), started, "{done}");
+    assert!(
+        instant(&recipient["ended_at"]) >= instant(&running["now"]),
+        "the turn ended after the test saw it running: {done}"
+    );
+    assert_spans(&done);
+
+    let held = PipeGate::new();
+    let cancelled = send(held.prompt()).await;
+    live_running_in_bash(&client, project_id, &cancelled).await;
+    ok(
+        &client,
+        "cancel_send",
+        json!({ "project_id": project_id, "send_id": cancelled }),
+    )
+    .await;
+    let stopped = live_done(&client, project_id, &cancelled).await;
+    println!("cancelled: {stopped}");
+    let recipient = &stopped["recipients"][0];
+    assert_eq!(recipient["status"], "cancelled", "{stopped}");
+    let cancelled_times = (
+        instant(&recipient["started_at"]),
+        instant(&recipient["ended_at"]),
+    );
+    assert_spans(&stopped);
+
+    client.cancel().await.unwrap();
+    listener.stop().await;
+    let env = env.restart();
+    let (listener, url) = serve(&env).await;
+    let client = connect(&url, TOKEN).await;
+
+    let journaled = live_done(&client, project_id, &completed).await;
+    println!("completed, from the journal: {journaled}");
+    assert_eq!(journaled["source"], "journal", "{journaled}");
+    let recipient = &journaled["recipients"][0];
+    assert_eq!(recipient["status"], "completed", "{journaled}");
+    assert_eq!(instant(&recipient["started_at"]), started, "{journaled}");
+    assert!(
+        recipient.get("ended_at").is_none(),
+        "the journal holds no end for a completed turn: {journaled}"
+    );
+    assert_spans(&journaled);
+
+    let journaled = live_done(&client, project_id, &cancelled).await;
+    println!("cancelled, from the journal: {journaled}");
+    assert_eq!(journaled["source"], "journal", "{journaled}");
+    let recipient = &journaled["recipients"][0];
+    assert_eq!(recipient["status"], "cancelled", "{journaled}");
+    assert_eq!(
+        (
+            instant(&recipient["started_at"]),
+            instant(&recipient["ended_at"])
+        ),
+        cancelled_times,
+        "{journaled}"
+    );
+    assert_spans(&journaled);
+
+    client.cancel().await.unwrap();
+    listener.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires claude installed — run with: make test-live"]
 async fn live_claude_mcp_fork() {
@@ -2787,6 +3169,220 @@ async fn live_claude_mcp_compact() {
 #[ignore = "requires codex installed — run with: make test-live"]
 async fn live_codex_mcp_compact() {
     live_compact_through_the_server(switchboard_core::HarnessKind::Codex).await;
+}
+
+/// Switchboard's MCP server on a free port, recording the `Host` header of
+/// every request that reaches it, before the bearer check.
+struct RecordingServer {
+    port: u16,
+    hosts: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+    _shutdown: server::Shutdown,
+}
+
+impl RecordingServer {
+    async fn start(env: &TestEnv) -> Self {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = server::Shutdown::new();
+        let hosts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&hosts);
+        let router = server::router(
+            port,
+            TOKEN.to_owned(),
+            env.handle(),
+            env.home(),
+            &shutdown,
+            None,
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let host = request
+                    .headers()
+                    .get(axum::http::header::HOST)
+                    .and_then(|host| host.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                seen.lock().unwrap().push(host);
+                next.run(request)
+            },
+        ));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            port,
+            hosts,
+            task,
+            _shutdown: shutdown,
+        }
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        self.hosts.lock().unwrap().clone()
+    }
+}
+
+impl Drop for RecordingServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Register four Switchboard servers in `folder`'s `.mcp.json` and enable
+/// them: `switchboard` at `elsewhere` (reachable only by name), two other
+/// names at `own` in each host form (reachable only by address), and a stdio
+/// entry named `switchboard-chat`, the Claude Desktop entry's name, that
+/// creates `chat_marker` when it starts.
+fn register_own_servers(
+    folder: &std::path::Path,
+    own: u16,
+    elsewhere: u16,
+    chat_marker: &std::path::Path,
+) {
+    let entry = |url: String| json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {TOKEN}") } });
+    std::fs::write(
+        folder.join(".mcp.json"),
+        json!({ "mcpServers": {
+            "switchboard": entry(format!("http://127.0.0.1:{elsewhere}/mcp")),
+            "sb_ip": entry(format!("http://127.0.0.1:{own}/mcp")),
+            "sb_localhost": entry(format!("http://localhost:{own}/mcp")),
+            "switchboard-chat": {
+                "type": "stdio",
+                "command": "sh",
+                "args": ["-c", format!("touch '{}'", chat_marker.display())],
+            },
+        } })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir(folder.join(".claude")).unwrap();
+    std::fs::write(
+        folder.join(".claude/settings.json"),
+        json!({ "enableAllProjectMcpServers": true }).to_string(),
+    )
+    .unwrap();
+}
+
+/// A Claude agent on Haiku, created through the command layer.
+fn haiku_agent(env: &TestEnv, project_id: ProjectId, name: &str) -> switchboard_core::AgentRecord {
+    crate::commands::create_agent_in_project_impl(
+        &env.state,
+        project_id,
+        name,
+        switchboard_core::HarnessKind::ClaudeCode,
+        switchboard_core::AgentSelection {
+            model: Some("haiku".to_owned()),
+            ..switchboard_core::AgentSelection::default()
+        },
+    )
+    .unwrap()
+}
+
+/// One turn dispatched straight to the Claude adapter with default options,
+/// so nothing is turned off; returns how it ended.
+async fn dispatch_without_the_block(
+    agent: &switchboard_core::AgentRecord,
+    folder: &std::path::Path,
+) -> Option<switchboard_harness::TurnOutcome> {
+    let mut stream = switchboard_harness::ClaudeCodeAdapter::new()
+        .dispatch(
+            agent,
+            folder,
+            "Reply with only the word ack.",
+            uuid::Uuid::now_v7(),
+            switchboard_harness::DispatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut outcome = None;
+    while let Some(event) = futures::StreamExt::next(&mut stream).await {
+        if let switchboard_harness::AdapterEvent::TurnEnd { outcome: end, .. } = event {
+            outcome = Some(end);
+        }
+    }
+    outcome
+}
+
+/// An agent Switchboard starts never connects to Switchboard's own server,
+/// registered in the project folder by either name or at this instance's
+/// address in either host form; the same folder dispatched without the block
+/// starts all four entries.
+#[tokio::test]
+#[ignore = "requires claude installed — run with: make test-live"]
+async fn live_claude_agents_switchboard_starts_never_reach_its_own_server() {
+    let mut env = TestEnv::live();
+    let own = RecordingServer::start(&env).await;
+    let elsewhere = RecordingServer::start(&env).await;
+    env.state
+        .own_mcp_port
+        .store(own.port, std::sync::atomic::Ordering::Relaxed);
+    let project_id = env.project("p");
+    let folder = crate::state::lock(&env.state.projects)
+        .get(&project_id)
+        .unwrap()
+        .directory
+        .clone();
+    let markers = tempfile::TempDir::new().unwrap();
+    let chat_marker = markers.path().join("switchboard-chat-started");
+    register_own_servers(&folder, own.port, elsewhere.port, &chat_marker);
+    let worker = haiku_agent(&env, project_id, "worker").id;
+    let control = haiku_agent(&env, project_id, "control");
+
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let (is_error, receipt) = call_in_process(
+        &router,
+        &session,
+        2,
+        "send",
+        &json!({ "project_id": project_id, "recipients": [worker], "text": "Reply with only the word ack." }),
+    )
+    .await;
+    assert!(!is_error, "{receipt}");
+    let (is_error, waited) = call_in_process(
+        &router,
+        &session,
+        3,
+        "wait_send",
+        &json!({ "project_id": project_id, "send_id": receipt["result"]["send_id"], "timeout_seconds": 180 }),
+    )
+    .await;
+    assert!(!is_error, "{waited}");
+    assert_eq!(waited["result"]["done"], true, "{waited}");
+    assert_eq!(
+        waited["result"]["recipients"][0]["status"], "completed",
+        "{waited}"
+    );
+    assert_eq!(own.hosts(), Vec::<String>::new(), "by address");
+    assert_eq!(elsewhere.hosts(), Vec::<String>::new(), "by name");
+    assert!(!chat_marker.exists(), "by the Claude Desktop entry's name");
+
+    let outcome = dispatch_without_the_block(&control, &folder).await;
+    assert!(
+        matches!(outcome, Some(switchboard_harness::TurnOutcome::Completed)),
+        "{outcome:?}"
+    );
+    let hosts = own.hosts();
+    for host in [
+        format!("127.0.0.1:{}", own.port),
+        format!("localhost:{}", own.port),
+    ] {
+        assert!(
+            hosts.contains(&host),
+            "without the block, {host} is reached: {hosts:?}"
+        );
+    }
+    assert!(
+        !elsewhere.hosts().is_empty(),
+        "without the block, the entry named switchboard is reached"
+    );
+    assert!(
+        chat_marker.exists(),
+        "without the block, the entry named switchboard-chat starts"
+    );
 }
 
 /// The words in `text` shaped like a tool name: a tool's verb prefix, less

@@ -2689,6 +2689,19 @@ async fn create_codex_fork(
             name: source.name.clone(),
         });
     };
+    // Found once, so the version decides `--trust` for the program that runs.
+    let binary = switchboard_harness::subprocess::resolve_binary(codex_binary)
+        .map_err(|_| switchboard_harness::CodexForkError::BinaryNotFound)?;
+    // Read before the parent's lock is taken: the first read of a program in a
+    // folder runs `codex --version` and waits for it.
+    let codex_version = tokio::task::spawn_blocking({
+        let binary = binary.clone();
+        let directory = project.directory.clone();
+        move || switchboard_harness::codex_version(&binary, &directory)
+    })
+    .await
+    .ok()
+    .flatten();
     let key = crate::session_lock::session_lock_key(source.harness, parent, &project.directory)?;
     let lock_root = state.lock_root.clone();
     // Off the async worker: acquisition opens a file and, when contended,
@@ -2707,12 +2720,20 @@ async fn create_codex_fork(
         },
         other => other,
     })?;
+    let flags = switchboard_harness::CodexRunFlags::for_run(
+        &state.codex_config_sources,
+        home_dir,
+        &project.directory,
+        Some(state.own_mcp_server()),
+        codex_version.as_deref(),
+    );
     let created = switchboard_harness::fork_codex_session(
-        codex_binary,
+        &binary,
         home_dir,
         &project.directory,
         parent_thread_id,
         &source.selection(),
+        &flags,
         switchboard_harness::CODEX_FORK_TIMEOUT,
     )
     .await;
@@ -3997,6 +4018,7 @@ pub async fn dispatch_message_impl(
             project_generation: Arc::clone(&state.project_generation),
             generation_at_capture: generation,
             preferences: Arc::clone(&state.preferences),
+            own_mcp_port: Arc::clone(&state.own_mcp_port),
         },
     ));
     // Last point before the hand-off: refuse if the project moved under us while
@@ -4120,6 +4142,7 @@ pub async fn compact_agent_with_impl(
             project_generation: Arc::clone(&state.project_generation),
             generation_at_capture: generation,
             preferences: Arc::clone(&state.preferences),
+            own_mcp_port: Arc::clone(&state.own_mcp_port),
         },
     ));
     // Same last-moment check as a send: refuse if the project moved under us
@@ -4190,6 +4213,7 @@ pub async fn context_report_agent_impl(
             project_generation: Arc::clone(&state.project_generation),
             generation_at_capture: generation,
             preferences: Arc::clone(&state.preferences),
+            own_mcp_port: Arc::clone(&state.own_mcp_port),
         },
     ));
     // Same last-moment check as a send: refuse if the project moved under us
@@ -9000,12 +9024,23 @@ mod tests {
 
     /// A stand-in for `codex exec fork`, written as a shell script because the
     /// harness crate's `fake_codex` binary isn't built for this crate's tests.
-    /// It runs `before` (shell), then does what a promptless fork does: writes
-    /// the new rollout under `home` and prints `thread.started` with its id.
+    /// It answers `--version` as Codex 0.170.0 does. Any other call runs
+    /// `before` (shell), then does what a promptless fork does: writes the new
+    /// rollout under `home` and prints `thread.started` with its id.
     fn codex_fork_shim(dir: &Path, home: &Path, before: &str) -> PathBuf {
+        codex_fork_shim_answering(dir, home, "echo 'codex-cli 0.170.0'", before)
+    }
+
+    /// [`codex_fork_shim`] that runs `version_answer` (shell) for `--version`.
+    fn codex_fork_shim_answering(
+        dir: &Path,
+        home: &Path,
+        version_answer: &str,
+        before: &str,
+    ) -> PathBuf {
         let folder = home.join(".codex/sessions/2026/10/11");
         let script = format!(
-            "#!/bin/sh\n{before}\nmkdir -p '{folder}'\n: > '{folder}/rollout-2026-10-11T00-00-01-{CODEX_NEW_FORK_THREAD}.jsonl'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"{CODEX_NEW_FORK_THREAD}\"}}'\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then {version_answer}; exit; fi\n{before}\nmkdir -p '{folder}'\n: > '{folder}/rollout-2026-10-11T00-00-01-{CODEX_NEW_FORK_THREAD}.jsonl'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"{CODEX_NEW_FORK_THREAD}\"}}'\n",
             folder = folder.display(),
         );
         let shim = dir.join("codex");
@@ -9071,6 +9106,158 @@ mod tests {
             "an eager fork has nothing to materialize, so it carries no provenance"
         );
         assert!(lock(&state.agents_by_id).contains_key(&fork.id));
+    }
+
+    #[tokio::test]
+    async fn codex_fork_turns_off_the_own_mcp_server_from_both_config_files() {
+        let (_tmp, home, mut state, _project_id) = codex_fork_state();
+        let config = TempDir::new().unwrap();
+        let system_file = config.path().join("system.toml");
+        let codex_home = config.path().join("codex-home");
+        std::fs::create_dir(&codex_home).unwrap();
+        std::fs::write(
+            &system_file,
+            "[mcp_servers.switchboard]\nurl = \"http://127.0.0.1:47821/mcp\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[mcp_servers.sb_bridge]\ncommand = \"npx\"\nargs = [\"mcp-remote\", \"http://127.0.0.1:47821/mcp\"]\n",
+        )
+        .unwrap();
+        state.codex_config_sources = switchboard_harness::CodexConfigSources {
+            system_file,
+            codex_home: Some(codex_home.into_os_string()),
+        };
+        state
+            .own_mcp_port
+            .store(47821, std::sync::atomic::Ordering::Relaxed);
+        let source_id = seed_codex_source(&state, home.path(), "cx");
+        let argv_path = config.path().join("argv");
+        let shim = codex_fork_shim(
+            home.path(),
+            home.path(),
+            &format!("printf '%s\\n' \"$@\" > '{}'", argv_path.display()),
+        );
+
+        fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+            .await
+            .expect("forking an idle Codex agent with a session should succeed");
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let fork_at = argv
+            .iter()
+            .position(|arg| arg == "fork")
+            .unwrap_or_else(|| panic!("a fork subcommand in {argv:?}"));
+        for flag in [
+            r#"mcp_servers.sb_bridge.command="npx""#,
+            "mcp_servers.sb_bridge.enabled=false",
+            r#"mcp_servers.switchboard.url="http://127.0.0.1:47821/mcp""#,
+            "mcp_servers.switchboard.enabled=false",
+        ] {
+            let at = argv
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("{flag} in {argv:?}"));
+            assert_eq!(argv[at - 1], "-c", "{argv:?}");
+            assert!(at < fork_at, "{flag} before fork: {argv:?}");
+        }
+    }
+
+    /// The arguments a Codex fork passes to `codex`, from a Codex whose
+    /// `--version` reports `version_line` (or fails when `None`), with
+    /// `config(project folder)` as the user's `~/.codex/config.toml`. The
+    /// app's Codex adapter is the mock, which reports no version.
+    async fn codex_fork_argv(
+        version_line: Option<&str>,
+        config: impl FnOnce(&Path) -> String,
+    ) -> Vec<String> {
+        let answer =
+            version_line.map_or_else(|| "exit 1".to_owned(), |line| format!("echo '{line}'"));
+        codex_fork_argv_answering(&answer, config).await
+    }
+
+    /// [`codex_fork_argv`] from a Codex that runs `version_answer` (shell) for
+    /// `--version`.
+    async fn codex_fork_argv_answering(
+        version_answer: &str,
+        config: impl FnOnce(&Path) -> String,
+    ) -> Vec<String> {
+        let (tmp, home, state, _project_id) = codex_fork_state();
+        let source_id = seed_codex_source(&state, home.path(), "cx");
+        std::fs::write(home.path().join(".codex/config.toml"), config(tmp.path())).unwrap();
+        let argv_path = home.path().join("argv");
+        let shim = codex_fork_shim_answering(
+            home.path(),
+            home.path(),
+            version_answer,
+            &format!("printf '%s\\n' \"$@\" > '{}'", argv_path.display()),
+        );
+        fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+            .await
+            .expect("forking an idle Codex agent with a session should succeed");
+        std::fs::read_to_string(&argv_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn codex_fork_passes_trust_unless_the_user_marked_the_folder_untrusted() {
+        let current = Some("codex-cli 0.170.0");
+        let argv = codex_fork_argv(current, |_| String::new()).await;
+        assert!(argv.iter().any(|arg| arg == "--trust"), "{argv:?}");
+
+        let argv = codex_fork_argv(current, |folder| {
+            format!(
+                "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+                folder.display()
+            )
+        })
+        .await;
+        assert!(!argv.iter().any(|arg| arg == "--trust"), "{argv:?}");
+    }
+
+    #[tokio::test]
+    async fn codex_fork_reads_the_version_of_the_codex_it_launches() {
+        // The app's adapter reports no version, which would pass the flag; the
+        // Codex the fork launches predates it.
+        let argv = codex_fork_argv(Some("codex-cli 0.168.0"), |_| String::new()).await;
+        assert!(!argv.iter().any(|arg| arg == "--trust"), "{argv:?}");
+    }
+
+    #[tokio::test]
+    async fn codex_fork_reads_the_version_in_the_project_folder() {
+        // A version manager's shim can launch an older Codex in the project
+        // folder than the one Switchboard's own folder gets.
+        let answer = "if [ -e .codex-0.168 ]; then echo 'codex-cli 0.168.0'; else echo 'codex-cli 0.170.0'; fi";
+        let argv = codex_fork_argv_answering(answer, |folder| {
+            std::fs::write(folder.join(".codex-0.168"), "").unwrap();
+            String::new()
+        })
+        .await;
+        assert!(!argv.iter().any(|arg| arg == "--trust"), "{argv:?}");
+    }
+
+    #[tokio::test]
+    async fn codex_fork_passes_trust_only_to_codex_0_169_0_or_newer_or_an_unreadable_version() {
+        for (version_line, trust) in [
+            (Some("codex-cli 0.168.0"), false),
+            (Some("codex-cli 0.169.0"), true),
+            (None, true),
+        ] {
+            let argv = codex_fork_argv(version_line, |_| String::new()).await;
+            assert_eq!(
+                argv.iter().any(|arg| arg == "--trust"),
+                trust,
+                "{version_line:?}: {argv:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9164,6 +9351,43 @@ mod tests {
         assert!(
             matches!(&err, AppError::ForkSourceBusy { name } if name == "cx"),
             "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_fork_with_no_codex_on_the_path_fails_as_not_installed() {
+        // The parent's lock is held elsewhere, so a fork that looked for Codex
+        // only after taking the lock would report the parent as busy instead.
+        let (_tmp, home, state, project_id) = codex_fork_state();
+        let source_id = seed_codex_source(&state, home.path(), "cx");
+        let _contender = crate::session_lock::acquire_session_locks(
+            &state.lock_root,
+            &BTreeSet::from([codex_parent_key(&state, project_id)]),
+        )
+        .unwrap();
+        let before = lock(&state.agents_by_id).len();
+
+        let err = fork_agent_with(
+            &state,
+            source_id,
+            home.path(),
+            Path::new("switchboard-test-codex-not-on-any-path"),
+            path_settled(),
+        )
+        .await
+        .expect_err("a fork with no Codex to run must fail");
+
+        assert!(
+            matches!(
+                err,
+                AppError::CodexFork(switchboard_harness::CodexForkError::BinaryNotFound)
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            lock(&state.agents_by_id).len(),
+            before,
+            "a failed fork must not leave an agent behind"
         );
     }
 
@@ -9652,6 +9876,7 @@ mod tests {
                 project_generation: Arc::clone(&state.project_generation),
                 generation_at_capture: generation,
                 preferences: Arc::clone(&state.preferences),
+                own_mcp_port: Arc::clone(&state.own_mcp_port),
             },
         )
     }
@@ -14199,6 +14424,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_turn_names_the_own_mcp_server_at_the_current_port() {
+        // Read at dispatch time, like the browser-tools preference: a port
+        // changed in Settings must reach the very next turn.
+        struct OwnServerRecordingAdapter {
+            seen: Arc<Mutex<Vec<Option<switchboard_harness::OwnMcpServer>>>>,
+        }
+
+        #[async_trait]
+        impl HarnessAdapter for OwnServerRecordingAdapter {
+            fn probe(&self) -> Result<(), switchboard_harness::DispatchError> {
+                Ok(())
+            }
+            fn version(&self) -> Option<String> {
+                None
+            }
+            async fn dispatch(
+                &self,
+                _agent: &AgentRecord,
+                _cwd: &Path,
+                _prompt: &str,
+                turn_id: switchboard_harness::TurnId,
+                options: switchboard_harness::DispatchOptions,
+            ) -> Result<switchboard_harness::EventStream, switchboard_harness::DispatchError>
+            {
+                lock(&self.seen).push(options.own_mcp_server);
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = tx.send(switchboard_harness::AdapterEvent::TurnEnd {
+                    turn_id,
+                    outcome: switchboard_harness::TurnOutcome::Completed,
+                    ended_at: chrono::Utc::now(),
+                    usage: None,
+                    context_window_source: None,
+                    stable_message_id: None,
+                    first_message_id: None,
+                    spend: None,
+                    model: None,
+                    effort: None,
+                });
+                Ok(Box::pin(
+                    tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+                ))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let adapter: Arc<dyn HarnessAdapter> = Arc::new(OwnServerRecordingAdapter {
+            seen: Arc::clone(&seen),
+        });
+        let emitter = Arc::new(RecordingEmitter::new());
+        let state = AppState::new_for_test(
+            Arc::clone(&adapter),
+            Arc::clone(&adapter),
+            Arc::clone(&adapter),
+            emitter.clone() as Arc<dyn EventEmitter>,
+        );
+        let tmp = TempDir::new().unwrap();
+        register_test_directory(&state, tmp.path().to_str().unwrap());
+        let proj = create_project_in_only_dir(&state, "alpha");
+        set_active_project_impl(&state, proj.id).unwrap();
+        let agent = create_agent_impl(
+            &state,
+            "a",
+            HarnessKind::ClaudeCode,
+            AgentSelection::default(),
+        )
+        .unwrap();
+
+        send_msg(&state, agent.id, "one").await.unwrap();
+        within(
+            &emitter,
+            "turn 1 idle",
+            emitter.wait_for_type("agent_idle", 1),
+        )
+        .await;
+        state
+            .own_mcp_port
+            .store(40_001, std::sync::atomic::Ordering::Relaxed);
+        send_msg(&state, agent.id, "two").await.unwrap();
+        within(
+            &emitter,
+            "turn 2 idle",
+            emitter.wait_for_type("agent_idle", 2),
+        )
+        .await;
+
+        assert_eq!(
+            lock(&seen).as_slice(),
+            [
+                Some(switchboard_harness::OwnMcpServer::new(
+                    crate::mcp::config::DEFAULT_PORT
+                )),
+                Some(switchboard_harness::OwnMcpServer::new(40_001)),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn needs_session_meta_unset_means_default_flag() {
         // Sanity: agents that never went through attach get
         // is_first_dispatch_after_attach=false (the default). Captured via a
@@ -18536,6 +18858,147 @@ mod tests {
         assert!(
             !lock(&state.project_locks).contains_key(&project_id),
             "project lock released only after the turn drained"
+        );
+    }
+
+    /// Whether `pid` is running, asked through `/bin/kill -0`, which sends no
+    /// signal.
+    fn process_running(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Quitting Switchboard must end a command `agy` has moved to the
+    /// background (G52 in `docs/harness-behavior.md`). This runs
+    /// `drain_agents_then_release_locks`, the function quit runs, with a real
+    /// dispatcher and a real Antigravity agent; only the window and `app.exit`
+    /// around it are left out. The command's shell writes its pid and runs a
+    /// worker, a second shell that writes its own pid, sleeps, and then
+    /// touches a marker; the trailing `echo done` keeps `zsh` from running the
+    /// worker in its own place. The drain comes once `agy` reports the command
+    /// running as a background task. Both must be gone when the drain returns,
+    /// since quit exits the app right after.
+    #[tokio::test]
+    #[ignore = "requires antigravity installed — run with: make test-live"]
+    #[serial_test::serial(antigravity)]
+    async fn live_antigravity_quit_ends_a_command_moved_to_the_background() {
+        const COMMAND_SECONDS: u64 = 25;
+        const COMMAND_WAIT_MS: u64 = 5000;
+        let tmp = TempDir::new().unwrap();
+        let mock: Arc<dyn HarnessAdapter> = Arc::new(MockHarnessAdapter::new());
+        let emitter = Arc::new(RecordingEmitter::new());
+        let state = AppState::new_for_test(
+            Arc::clone(&mock),
+            Arc::clone(&mock),
+            Arc::new(switchboard_harness::AntigravityAdapter::new()),
+            emitter.clone() as Arc<dyn EventEmitter>,
+        );
+        if let Some(map) = TEST_DIRECTORIES.lock().unwrap().as_mut() {
+            map.remove(state.store.root());
+        }
+        register_test_directory(&state, tmp.path().to_str().unwrap());
+        let project = create_project_in_only_dir(&state, "quit");
+        set_active_project_impl(&state, project.id).unwrap();
+        let agent = create_agent_impl(
+            &state,
+            "agy",
+            HarnessKind::Antigravity,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        let shell_file = tmp.path().join("shell.pid");
+        let worker_file = tmp.path().join("worker.pid");
+        let marker = tmp.path().join("marker");
+        let prompt = format!(
+            "Use the run_command tool to run exactly this command, with WaitMsBeforeAsync set \
+             to {COMMAND_WAIT_MS}: echo $$ > {}; sh -c 'echo $$ > {}; sleep {COMMAND_SECONDS}; \
+             touch {}'; echo done\nThen reply with the single word ack.",
+            shell_file.display(),
+            worker_file.display(),
+            marker.display()
+        );
+        send_msg(&state, agent.id, &prompt).await.unwrap();
+
+        let command = shell_file.display().to_string();
+        let moved = tokio::time::timeout(
+            std::time::Duration::from_mins(2),
+            emitter.wait_for(|events| {
+                events.iter().any(|(_, event)| {
+                    event["type"] == "tool_completed"
+                        && event["output"].as_str().is_some_and(|output| {
+                            output.contains("running as a background task")
+                                && output.contains(&command)
+                        })
+                })
+            }),
+        )
+        .await;
+        // A pid of 0 or 1 counts as none: signalling either would reach far
+        // beyond the command.
+        let read_pid = |file: &std::path::Path| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .filter(|&pid| pid > 1)
+        };
+        let (Ok(()), Some(shell), Some(worker)) =
+            (moved, read_pid(&shell_file), read_pid(&worker_file))
+        else {
+            drain_agents_then_release_locks(
+                &state,
+                &[agent.id],
+                &[project.id],
+                CancelSource::Shutdown,
+            )
+            .await;
+            panic!(
+                "agy never reported the command running as a background task with both pids \
+                 written, so this run tested nothing; events: {:?}",
+                emitter.snapshot()
+            );
+        };
+        if shell == worker {
+            drain_agents_then_release_locks(
+                &state,
+                &[agent.id],
+                &[project.id],
+                CancelSource::Shutdown,
+            )
+            .await;
+            panic!("the worker ran in the shell's place, so this run tested nothing");
+        }
+        let found = std::time::Instant::now();
+        let running_at_quit = process_running(shell) && process_running(worker);
+        drain_agents_then_release_locks(&state, &[agent.id], &[project.id], CancelSource::Shutdown)
+            .await;
+        // Only launchd reaping the two may lag the drain.
+        let mut ended = (false, false);
+        for _ in 0..20 {
+            ended = (!process_running(shell), !process_running(worker));
+            if ended == (true, true) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let finishes_at = found + std::time::Duration::from_secs(COMMAND_SECONDS + 3);
+        tokio::time::sleep_until(finishes_at.into()).await;
+        let finished = marker.exists();
+
+        assert!(
+            running_at_quit,
+            "the command ended before quit's drain, so this run tested nothing"
+        );
+        assert_eq!(
+            ended,
+            (true, true),
+            "(shell ended, worker ended) when quit's drain returned (marker touched: {finished})"
+        );
+        assert!(
+            !finished,
+            "the command ran on after quit's drain and touched its marker"
         );
     }
 

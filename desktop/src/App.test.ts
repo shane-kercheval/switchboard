@@ -835,9 +835,9 @@ describe("App", () => {
         name: "codex",
         harness: "codex",
         selection: {
-          model: "gpt-6.1-sol",
+          model: "gpt-6.2-sol",
           effort: "medium",
-          model_choices: ["gpt-6.1-sol", "gpt-6.1-terra"],
+          model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
           effort_choices: ["medium", "high"],
         },
       },
@@ -845,9 +845,9 @@ describe("App", () => {
         name: "antigravity",
         harness: "antigravity",
         selection: {
-          model: "gemini-3.8-flash",
+          model: "gemini-4-neon",
           effort: "medium",
-          model_choices: ["gemini-3.8-flash", "gemini-4-argon"],
+          model_choices: ["gemini-4-neon", "gemini-4-hydrogen"],
           effort_choices: ["medium", "high"],
         },
       },

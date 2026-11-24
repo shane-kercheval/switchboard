@@ -107,3 +107,124 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - G39 in `docs/harness-behavior.md` §4: the cumulative totals, the subtraction, and its edge cases (a cancelled turn, a fork's first turn, a `/context` report, a session continued on an older CLI).
 - [PR #148, the Claude Code 2.1.312 review](https://github.com/shane-kercheval/switchboard/pull/148), section "Not probed", where the review declined to adopt the field.
 - `UsageSeed` in `crates/harness/src/parser.rs`, `read_usage_seed` in `crates/harness/src/claude_code/session_file.rs`, and `read_usage_seed_for` in `crates/harness/src/claude_code/mod.rs`.
+
+## An agent's card lists Switchboard's own MCP server, which Switchboard turns off
+
+**What a user would get.** An agent's Environment card marks Switchboard's own MCP server (agent access) as off for that agent, rather than listing it among the servers the agent has. Today a user who checks the card after reading in Settings that the agents Switchboard starts don't get the server sees it listed and can conclude the block failed.
+
+**What we know.**
+
+- The setup copy registers the server for every folder: Claude Code with `--scope user`, Codex in `~/.codex/config.toml`. Each Claude Code and Codex run then gets the server turned off (`docs/harness-behavior.md` §3.13).
+- The card's MCP list comes from the harness's config files. Codex: `crates/harness/src/codex/config.rs` reads `~/.codex/config.toml` and the folder's `.codex/config.toml`, called from `codex/mod.rs` when the session's details are emitted. Claude Code: when a project opens, `crates/harness/src/claude_code/session_file.rs` calls `claude_code/config.rs`, which reads the user, local, and project scopes. Read from source on 2026-11-14.
+- After a live Claude turn, the list comes from Claude Code's startup event instead, and that event leaves a denied server out (observed 2026-11-14 at 2.1.321 with entries at local scope). So a Claude card lists `switchboard` after a project reopens and drops it after the agent's next turn. A Codex card always lists it.
+- A server read from a config file is shown by name only, with no status label or dot (`AgentEnvironment.test.ts`, "draws no status dot for config-file servers").
+- The Settings copy and the README say that an agent's card lists the MCP servers in its configuration, so it can still show `switchboard` there.
+
+**Why it waits.** The mismatch misleads but changes nothing an agent can do, and a correct label needs the block's own matching to reach the display code, including the transcript-load path, which doesn't have the agent access port today.
+
+**A candidate approach.** This is recorded, not decided. A label must come from the same code that builds the block, so the card never says "off" for an entry the run left on. Two examples: a Codex entry the lookup skips, such as one in a file it can't parse, and a Claude Code `mcp-remote` bridge under another name, which `deniedMcpServers` doesn't match. For Codex that means calling the lookup in `crates/harness/src/codex/own_server.rs`. For Claude Code it means the name and URL patterns in `own_server_settings` (`crates/harness/src/claude_code/mod.rs`), never the bridge's arguments. The card would also need a neutral tone and a label for the new status (`desktop/src/lib/agentEnvironment.ts`).
+
+**Where the detail is.**
+
+- `docs/harness-behavior.md` §3.13, for what each harness turns off and what it misses.
+- `desktop/src/lib/agentEnvironment.ts`, for the card's rule of showing what is configured rather than hiding it.
+
+## Agents created or changed over MCP skip the window's effort rules
+
+**What a user would get.** An Antigravity agent created or changed over MCP gets an effort level its model accepts, as one set up in the window does, instead of failing every turn on a level `agy` rejects.
+
+**What we know.**
+
+- `create_agent` in `desktop/src-tauri/src/ops/change.rs` gives a new agent the caller's effort or else the Settings default, whatever the model. `set_agent_model_and_effort` keeps the agent's effort when the caller changes only the model. Read from source on 2026-11-19.
+- The window applies two rules that MCP skips, both in `desktop/src/lib/agentSelection.ts`: `selectionForNewAgent` clears the effort for a model that takes none, and `resolveModelChange` clears it or picks a quick choice the new model accepts.
+- Three pairs MCP can create today:
+  - An orchestrator model with the default `medium`. Probed @ 1.5.12: `agy -p ... --model gemini-pro-orchestrator-neon --effort medium` exits 1 within 4 seconds with `--effort is not supported for model "gemini-pro-orchestrator-neon"`. The sidebar hides the effort control for a model that takes no effort, so the user can't see the setting that fails.
+  - GPT-OSS 120B with a default of `high`. `agy` accepts only `medium` for it (`harness-behavior.md` §3.4).
+  - Gemini 4 Argon with a default of `xhigh`. `agy models` lists Argon at `low`, `medium` and `high` only. Not probed.
+- To recover today, call `set_agent_model_and_effort` with `effort: null`, or switch the agent to another model in the window. The window offers the curated models plus the agent's quick choices, and the orchestrators are not curated. If the orchestrator is among the agent's quick choices, switching back to it clears the effort (`resolveModelChange`); if not, the window can't put the agent back on it. `create_agent` copies the quick choices from the Settings defaults.
+
+**Why it waits.** Reaching any of these needs an MCP caller to pass a model the pickers leave out, or a Settings default the model lacks, and no agent is known to be in this state. A fix touches only the app's ops layer: `create_agent` and `set_agent_model_and_effort` would load `antigravityModels.json`, which in Rust only a test module reads today, and apply the window's two rules. `switchboard-core` stays unchanged.
+
+**A candidate approach.** This is recorded, not decided. Apply `selectionForNewAgent` and `resolveModelChange` in the ops layer, from the same `antigravityModels.json`. Separately, the agent's selection editor could offer to clear an effort its model doesn't take, which would also repair agents already in this state.
+
+**Where the detail is.**
+
+- `desktop/src-tauri/src/ops/change.rs` and `desktop/src/lib/agentSelection.ts`.
+- `docs/harness-behavior.md` §3.4, for the per-model levels and the catalog decision.
+
+## Quit does not wait for an agent another action is already stopping
+
+**What a user would get.** Quitting Switchboard always waits until every running agent has stopped, including one that is being removed at that moment, so neither `agy` nor a command it started keeps running after the app exits.
+
+**What we know.**
+
+- Quit (`finish_orderly_quit` in `desktop/src-tauri/src/lib.rs`) builds its lists of agents and projects from `agents_by_id` and `projects`, then runs `drain_agents_then_release_locks`, which calls `Dispatcher::shutdown_agent` for each listed agent. Read from source on 2026-11-20.
+- Removing an agent (`remove_agent_impl` in `desktop/src-tauri/src/commands.rs`) stops its actor through `Dispatcher::remove_agent`, which marks the slot `Closing` while it waits, and removes the agent from `agents_by_id` only once the actor has stopped. So quit lists the agent, but its `shutdown_agent` returns at once because the slot is already `Closing` (`begin_close` returns `None`), by design: the other caller owns the drain.
+- Deleting a project (`delete_project_impl`) and changing a project's folder (`set_project_directory_impl`) start with `begin_maintenance`, which removes the project from `projects` and its agents from `agents_by_id` before stopping them. So quit does not list those agents at all.
+- Either way, a quit that starts while one of those actions is still stopping an agent does not wait for that agent. It can release the project's lock and exit while the agent's turn is still being cancelled, and exiting ends the other action's wait too. What that leaves running is not checked; the expectation is that `agy`, and the commands G52's cleanup would have ended, can keep running.
+- The trigger is narrow: an agent with a running turn is removed, or its project deleted or moved, and the user quits within the seconds stopping it takes. Found in review of the G52 fix on 2026-11-20; it predates that change.
+
+**Why it waits.** The fix changes how the dispatcher stops agents for every harness and for each path above, which is outside the change that found it.
+
+**A candidate approach.** This is recorded, not decided. The fix has two parts. First, quit finds every agent the dispatcher is still running or stopping, from the dispatcher's own slots, rather than from `agents_by_id`; alternatively it waits for any project change in progress to finish. Second, a caller that finds a slot already `Closing` waits for a completion signal the first caller fires once the actor has stopped, instead of returning at once. A shared completion signal alone fixes only the removal case. A test would overlap each of the three actions with a quit while the adapter is paused in its kill path, and assert that the quit's drain returns only after the actor has stopped.
+
+**Where the detail is.**
+
+- `Dispatcher::shutdown_agent`, `Dispatcher::remove_agent` and `begin_close` in `crates/dispatcher/src/lib.rs`.
+- `begin_maintenance` in `desktop/src-tauri/src/commands.rs`, and `finish_orderly_quit` in `desktop/src-tauri/src/lib.rs`.
+- G52 in `docs/harness-behavior.md`, whose quit claim names this exception.
+
+## An agent card does not say it is waiting on a forward an MCP client made
+
+**What a user would get.** When an agent such as an orchestrator calls Switchboard's MCP `forward` tool to send one agent's answer to another, the recipient's card reads "Waiting for" and the source agent's name while the forward waits for that source to finish, as it already does for a forward the user holds in the compose bar.
+
+**What we know.** Read from source on 2026-11-20.
+
+- The card's waiting state (`deriveAgentActivity` in `desktop/src/lib/state/agentActivity.svelte.ts`) reads two things the window holds: forwards held by its own compose bar (`heldForwards.svelte.ts`) and the steps of running workflows (`workflows.svelte.ts`).
+- An MCP forward waits inside `ops::send` (`desktop/src-tauri/src/ops/send.rs`): `render_body` composes the body, waiting on a source that is mid-turn, and only after that does the send call `desktop_sync.ensure_ready` and dispatch. No event reaches the window during that wait, so the window has nothing to show until the send is admitted, when the card starts showing "Working".
+
+**Why it waits.** It needs a new event from the Rust side, and its lifecycle (start, release, cancel, timeout, the window reloading meanwhile) is the larger part of the work. The card already shows the recipient as working once the forward is sent.
+
+**A candidate approach.** This is recorded, not decided. One option is for `compose_forward` to emit a "forward held" event on the project's channel with the forward id, sources and recipients, and a matching release event on every exit path, which the window would merge with its own held forwards.
+
+**Where the detail is.**
+
+- `render_body` and `compose_forward` in `desktop/src-tauri/src/ops/send.rs`.
+- `heldForwardTargets` in `desktop/src/lib/state/agentActivity.svelte.ts`.
+
+## An agent renamed during a workflow run shows idle instead of waiting
+
+**What a user would get.** An agent's card reads "Waiting for" while a running workflow has a later step that sends to it, even if the agent was renamed after the run started.
+
+**What we know.** Read from source on 2026-11-20.
+
+- The engine maps each step's agent names to ids once, from the roster at run start (`resolve_named_agent_ids` in `desktop/src-tauri/src/workflow.rs`), so a renamed agent still gets its step.
+- The run's step info (`WorkflowStepInfo`) carries only those start-time names (`resolve_step_display` in `desktop/src-tauri/src/workflow_commands.rs`). The card compares them with the agent's current name (`workflowTargets` in `desktop/src/lib/state/agentActivity.svelte.ts`), so after a rename it finds no match and reads idle until the agent's own step starts.
+- `rename_agent_impl` does not refuse a rename while a run is going.
+
+**Why it waits.** The fix changes `RecipientRef`, which is written into run files and returned by the MCP `list_workflow_runs` tool, for a case that needs a rename in the middle of a run.
+
+**A candidate approach.** This is recorded, not decided. One option is an optional `agent_id` on the literal `RecipientRef`, filled where the run starts from the same name-to-id map the engine uses, with a serde default so older run files still read. The card would then match later steps by id.
+
+**Where the detail is.**
+
+- `resolve_step_display` and the run start that calls it in `desktop/src-tauri/src/workflow_commands.rs`.
+- `workflowTargets` in `desktop/src/lib/state/agentActivity.svelte.ts`.
+
+## A workflow recipient written as an expression shows as raw template text
+
+**What a user would get.** A workflow step addressed to a recipient expression such as `{{- reviewer -}}` or `{{ reviewer | trim }}` shows the bound agent's name in the run's progress view, and that agent's card reads "Waiting for" before its step, as it does for `{{ reviewer }}`.
+
+**What we know.** Read from source on 2026-11-20.
+
+- The engine resolves both examples: `pure_expression` in `crates/workflow/src/template.rs` strips the optional whitespace-control dashes from a whole-string `{{ ... }}` recipient, and `resolve_agent_refs` evaluates what remains as an expression. The result must be an agent name or a list of names; an expression that gives anything else, such as a number from `length`, fails the step.
+- The display layer does not: `single_var` in `crates/workflow/src/display.rs` requires a bare `{{ name }}`, so `{{- reviewer -}}` and `{{ reviewer | trim }}` are classified as literals and shown verbatim. The progress view then shows the raw template, and the agent card never matches it to an agent.
+- No built-in workflow uses dashes or a filter in a recipient.
+
+**Why it waits.** It predates the agent card's waiting state and is a separate fix in the workflow crate.
+
+**A candidate approach.** This is recorded, not decided. One option is for the display to resolve a recipient the way the engine does, through `pure_expression` and the same expression evaluation over the run's bound inputs, with tests for `{{- name -}}` and `{{ name | trim }}`.
+
+**Where the detail is.**
+
+- `single_var` in `crates/workflow/src/display.rs` and `pure_expression` in `crates/workflow/src/template.rs`.

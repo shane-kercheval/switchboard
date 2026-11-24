@@ -257,11 +257,8 @@ describe("Sidebar", () => {
     expect(screen.getByText(/no agents/i)).toBeInTheDocument();
   });
 
-  // Run-status and last_error are no longer surfaced in the right sidebar:
-  // mid-turn activity shows as a per-project spinner in the projects sidebar,
-  // and failures render in the transcript as a failed agent turn (covered in
-  // the reducer + UnifiedTranscript suites). The sidebar's job here is the
-  // collapsible per-agent detail card.
+  // The card's status line (working, waiting, last turn failed) is covered in
+  // AgentCardStatus.test.ts; this suite covers the collapsible detail card.
 
   it("collapses an agent's detail card when its non-control surface is clicked", async () => {
     const state = await loadState();
@@ -1407,6 +1404,30 @@ describe("Sidebar", () => {
       model: "medium-only-model",
       effort: "medium",
     });
+  });
+
+  it("names an agent's left-out Antigravity model and disables levels it lacks", async () => {
+    const state = await loadState();
+    const agent: AgentRecord = {
+      ...ANTIGRAVITY_AGENT,
+      model: "left-out-model",
+      effort: "medium",
+      model_choices: ["left-out-model"],
+      effort_choices: ["medium", "high", "xhigh"],
+    };
+    await state.registerAgent(agent);
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+
+    expect(screen.getByTestId("agent-model-chip")).toHaveTextContent("Left Out Model");
+    await fireEvent.click(screen.getByTestId("agent-effort-chip"));
+    expect(await screen.findByTestId("agent-effort-option-xhigh")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByTestId("agent-effort-option-high")).not.toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   // `gemini-3.7-flash` is deliberately NOT updated: it is a real model the

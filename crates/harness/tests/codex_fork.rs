@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use switchboard_core::AgentSelection;
-use switchboard_harness::{CodexForkError, CodexLocator, fork_codex_session};
+use switchboard_harness::{CodexForkError, CodexLocator, CodexRunFlags, fork_codex_session};
 
 #[cfg(unix)]
 mod common;
@@ -23,6 +23,15 @@ const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_fake_codex");
 
 const PARENT: &str = "01a12d13-1b40-7232-8895-631605068ea7";
 const FORK: &str = "01a12d13-2870-7f61-93dc-f2b7256018a6";
+
+/// Run flags with `--trust` and `own_server_overrides`, as a fork in a folder
+/// with no saved trust decision gets them.
+fn trusting(own_server_overrides: Vec<String>) -> CodexRunFlags {
+    CodexRunFlags {
+        own_server_overrides,
+        trust: true,
+    }
+}
 
 /// Bounds a fork that is expected to finish: it only has to outlast a local
 /// replay.
@@ -100,6 +109,7 @@ impl Setup {
             &self.cwd,
             PARENT,
             &AgentSelection::default(),
+            &trusting(Vec::new()),
             timeout,
         )
         .await
@@ -133,6 +143,49 @@ async fn a_fork_returns_the_new_session_dated_by_the_folder_codex_wrote_it_in() 
             partition_date: NaiveDate::from_ymd_opt(2026, 10, 10).unwrap(),
         }
     );
+}
+
+#[tokio::test]
+async fn a_fork_passes_its_overrides_among_the_flags_before_fork() {
+    let setup = Setup::new();
+    let rollout = setup.rollout_path("2026-10-10", FORK);
+    let argv_path = setup.root.join("argv");
+    let shim = setup.shim(&format!(
+        "// read_stdin\n// argv_to:{}\n// write_file:{}\n{}\n",
+        argv_path.display(),
+        rollout.display(),
+        thread_started(FORK)
+    ));
+    let overrides = [
+        "-c".to_owned(),
+        r#"mcp_servers.switchboard.url="http://127.0.0.1:47821/mcp""#.to_owned(),
+        "-c".to_owned(),
+        "mcp_servers.switchboard.enabled=false".to_owned(),
+    ];
+
+    fork_codex_session(
+        &shim,
+        &setup.home,
+        &setup.cwd,
+        PARENT,
+        &AgentSelection::default(),
+        &trusting(overrides.to_vec()),
+        AMPLE,
+    )
+    .await
+    .expect("a fork");
+
+    let argv: Vec<String> = std::fs::read_to_string(&argv_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let at = argv
+        .windows(overrides.len())
+        .position(|window| window == overrides)
+        .unwrap_or_else(|| panic!("overrides in {argv:?}"));
+    let fork_at = argv.iter().position(|arg| arg == "fork").unwrap();
+    assert!(at < fork_at, "{argv:?}");
 }
 
 #[tokio::test]
@@ -243,6 +296,7 @@ async fn a_missing_working_folder_is_not_reported_as_a_missing_binary() {
         &gone,
         PARENT,
         &AgentSelection::default(),
+        &trusting(Vec::new()),
         AMPLE,
     )
     .await

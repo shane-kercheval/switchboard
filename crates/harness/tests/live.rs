@@ -13,10 +13,10 @@ use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, CODEX_FORK_TIMEOUT, ClaudeCodeAdapter, CodexAdapter,
-    ContentKind, ContextWindowSource, DispatchOptions, EditChange, FailureKind, HarnessAdapter,
-    RateLimitSource, ToolFacet, Turn, TurnItem, TurnOutcome, TurnUsage, UserPromptSource,
-    claude_session_file_path, find_codex_session_file_for_attach, fork_codex_session,
-    load_antigravity_transcript, load_claude_transcript, load_codex_transcript,
+    CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, FailureKind,
+    HarnessAdapter, RateLimitSource, ToolFacet, Turn, TurnItem, TurnOutcome, TurnUsage,
+    UserPromptSource, claude_session_file_path, find_codex_session_file_for_attach,
+    fork_codex_session, load_antigravity_transcript, load_claude_transcript, load_codex_transcript,
 };
 use uuid::Uuid;
 
@@ -576,20 +576,33 @@ async fn live_claude_rate_limit_carries_unified_windows() {
     // that sent good windows first and degraded ones second would leave the
     // card on its no-percentage fallback while a first-match assertion still
     // passed.
-    let unified = payloads
-        .last()
-        .and_then(|info| info.get("unifiedWindows"))
+    assert_unified_windows(payloads[payloads.len() - 1]);
+}
+
+/// Asserts the shape the usage meters read from one `rate_limit_event` payload.
+/// `five_hour` is optional because the server omits it for plans with no 5-hour
+/// limit, but a payload whose `rateLimitType` names it must carry it.
+fn assert_unified_windows(info: &serde_json::Value) {
+    let unified = info
+        .get("unifiedWindows")
         .and_then(serde_json::Value::as_object)
         .expect(
             "rate_limit_event must carry a `unifiedWindows` object — the per-window usage meters \
              read it, and without it the card falls back to a reset line with no percentage",
         );
+    let names_five_hour = info
+        .get("rateLimitType")
+        .and_then(serde_json::Value::as_str)
+        == Some("five_hour");
 
-    for key in ["five_hour", "seven_day"] {
-        let window = unified
-            .get(key)
-            .and_then(serde_json::Value::as_object)
-            .unwrap_or_else(|| panic!("`unifiedWindows` must carry a `{key}` object"));
+    for (key, required) in [("seven_day", true), ("five_hour", names_five_hour)] {
+        let Some(window) = unified.get(key) else {
+            assert!(!required, "`unifiedWindows` must carry a `{key}` object");
+            continue;
+        };
+        let window = window
+            .as_object()
+            .unwrap_or_else(|| panic!("`unifiedWindows.{key}` must be an object"));
         let utilization = window
             .get("utilization")
             .and_then(serde_json::Value::as_f64)
@@ -609,6 +622,55 @@ async fn live_claude_rate_limit_carries_unified_windows() {
             "`{key}.resetsAt` must be a number (unix seconds) — the window is dropped without it"
         );
     }
+}
+
+#[test]
+fn unified_windows_check_accepts_a_payload_without_five_hour_that_does_not_name_it() {
+    assert_unified_windows(&json!({
+        "rateLimitType": "seven_day",
+        "unifiedWindows": { "seven_day": { "utilization": 0.15, "resetsAt": 1_794_754_800 } },
+    }));
+}
+
+#[test]
+fn unified_windows_check_accepts_five_hour_when_named_and_present() {
+    assert_unified_windows(&json!({
+        "rateLimitType": "five_hour",
+        "unifiedWindows": {
+            "five_hour": { "utilization": 0.4, "resetsAt": 1_794_200_000 },
+            "seven_day": { "utilization": 0.15, "resetsAt": 1_794_754_800 },
+        },
+    }));
+}
+
+#[test]
+#[should_panic(expected = "must carry a `five_hour` object")]
+fn unified_windows_check_requires_five_hour_when_rate_limit_type_names_it() {
+    assert_unified_windows(&json!({
+        "rateLimitType": "five_hour",
+        "unifiedWindows": { "seven_day": { "utilization": 0.15, "resetsAt": 1_794_754_800 } },
+    }));
+}
+
+#[test]
+#[should_panic(expected = "`five_hour.utilization` must be a 0-1 fraction")]
+fn unified_windows_check_validates_an_unnamed_five_hour_when_present() {
+    assert_unified_windows(&json!({
+        "rateLimitType": "seven_day",
+        "unifiedWindows": {
+            "five_hour": { "utilization": 40, "resetsAt": 1_794_200_000 },
+            "seven_day": { "utilization": 0.15, "resetsAt": 1_794_754_800 },
+        },
+    }));
+}
+
+#[test]
+#[should_panic(expected = "must carry a `seven_day` object")]
+fn unified_windows_check_requires_seven_day() {
+    assert_unified_windows(&json!({
+        "rateLimitType": "five_hour",
+        "unifiedWindows": { "five_hour": { "utilization": 0.4, "resetsAt": 1_794_200_000 } },
+    }));
 }
 
 #[tokio::test]
@@ -1575,6 +1637,144 @@ fn assert_seed_completed(events: &[AdapterEvent]) {
     );
 }
 
+/// The text of a Claude session-file record's message: the string itself, or
+/// the joined `text` blocks of a content array.
+fn session_record_text(record: &serde_json::Value) -> String {
+    match record.pointer("/message/content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Asserts the fork's session file shows a first dispatch cancelled mid-turn:
+/// the file exists, holds the inherited prompt and then the interrupted one, and
+/// has no saved model reply that ended the interrupted turn. A reply ended the
+/// turn when its assistant record carries a final `stop_reason`, the signal the
+/// session reader uses to call a turn complete.
+fn assert_fork_cancelled_mid_turn(child: &Path, inherited: &str, interrupted: &str) {
+    let child_text = std::fs::read_to_string(child).unwrap_or_else(|error| {
+        panic!(
+            "the cancel at first content must leave the fork's session file in \
+             place (harness-behavior.md §3.5), but {} could not be read: {error}",
+            child.display()
+        )
+    });
+    let records: Vec<serde_json::Value> = child_text
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("torn line in the fork's session file: {error}"))
+        })
+        .collect();
+    let user_prompt_at = |needle: &str| -> Option<usize> {
+        records.iter().position(|record| {
+            record.get("type").and_then(serde_json::Value::as_str) == Some("user")
+                && session_record_text(record).contains(needle)
+        })
+    };
+    let inherited_at = user_prompt_at(inherited).unwrap_or_else(|| {
+        panic!("the fork's session file must hold the inherited parent prompt ({inherited:?})")
+    });
+    let interrupted_at = user_prompt_at(interrupted).unwrap_or_else(|| {
+        panic!("the fork's session file must hold the interrupted prompt ({interrupted:?})")
+    });
+    assert!(
+        inherited_at < interrupted_at,
+        "the inherited prompt must come before the interrupted one in the fork's session file"
+    );
+    // Records on model `<synthetic>` are Claude's own placeholders, such as the "No
+    // response requested." it saves when it resumes an interrupted turn, not model
+    // replies. A reply saved mid-message has a missing or null `stop_reason`, and
+    // `tool_use` and `pause_turn` continue a turn. Any other value, a non-string or
+    // one added later included, counts as finished, so the test fails on it.
+    let finished: Vec<&serde_json::Value> = records[interrupted_at + 1..]
+        .iter()
+        .filter(|record| {
+            record.get("type").and_then(serde_json::Value::as_str) == Some("assistant")
+                && record
+                    .pointer("/message/model")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("<synthetic>")
+        })
+        .filter_map(|record| record.pointer("/message/stop_reason"))
+        .filter(|reason| {
+            !reason.is_null() && !matches!(reason.as_str(), Some("tool_use" | "pause_turn"))
+        })
+        .collect();
+    assert!(
+        finished.is_empty(),
+        "Claude saved a reply that ended the interrupted turn (stop_reason {finished:?}), \
+         so the cancel landed after the turn finished and the retry would resume a \
+         completed fork"
+    );
+}
+
+/// Dispatch one live turn and cancel it at its first content event, returning
+/// the events the stream carried. Fails if the stream has not ended within 2
+/// minutes of the spawn, after up to 10 more seconds of cleanup: the dispatch
+/// stalled before any content, or the cancel did not end it.
+async fn dispatch_and_cancel_at_first_content(
+    adapter: &ClaudeCodeAdapter,
+    agent: &AgentRecord,
+    cwd: &Path,
+    prompt: &str,
+) -> Vec<AdapterEvent> {
+    let token = tokio_util::sync::CancellationToken::new();
+    let mut stream = adapter
+        .dispatch(
+            agent,
+            cwd,
+            prompt,
+            Uuid::now_v7(),
+            DispatchOptions {
+                cancel_token: token.clone(),
+                ..DispatchOptions::default()
+            },
+        )
+        .await
+        .expect("the dispatch to cancel should spawn");
+    let deadline = std::time::Duration::from_mins(2);
+    let mut events: Vec<AdapterEvent> = Vec::new();
+    let drained = tokio::time::timeout(deadline, async {
+        while let Some(event) = stream.next().await {
+            if matches!(event, AdapterEvent::ContentChunk { .. }) {
+                token.cancel();
+            }
+            events.push(event);
+        }
+    })
+    .await;
+    if drained.is_err() {
+        // The test runtime is single-threaded: the adapter kills Claude's process
+        // group only while the test keeps polling the stream after the cancel, so
+        // panicking at once would leave Claude's children running.
+        token.cancel();
+        let cleanup = std::time::Duration::from_secs(10);
+        let closed =
+            tokio::time::timeout(cleanup, async { while stream.next().await.is_some() {} })
+                .await
+                .is_ok();
+        let cleanup_outcome = if closed {
+            "the stream then closed after a cancel".to_string()
+        } else {
+            format!(
+                "the stream was still open {cleanup:?} after a cancel, so Claude's processes may still be running"
+            )
+        };
+        panic!(
+            "the dispatch did not end within {deadline:?}: it produced no content to \
+             cancel at, or the cancel did not end the stream. {cleanup_outcome}. \
+             Events: {events:?}"
+        );
+    }
+    events
+}
+
 /// Dispatch one live turn and return its events plus the concatenated streamed
 /// text. The fork tests each run several turns; inlining the collect-and-filter
 /// at every one of them is what pushed them past the line limit.
@@ -1741,9 +1941,15 @@ async fn live_claude_fork_inherits_context_on_the_caller_assigned_session() {
 /// bounded observation at one CLI version, not a guarantee; see
 /// harness-behavior.md §3.5. The recovery invariant asserted here is
 /// state-independent, and the deterministic per-state arg coverage lives in
-/// the `build_args` unit tests. Which state a given run exercises depends on
-/// timing; with a tiny parent it cannot be the size-sensitive copy window the
-/// probe explored at 160 KB.)
+/// the `build_args` unit tests.)
+///
+/// The cancel lands at the turn's first content, so this test exercises the
+/// *present* state, and checks it on disk before the retry: Claude writes the
+/// child file, holding the parent's copy and the fork's own prompt, before the
+/// model's first output (harness-behavior.md §3.5). The *absent* state needs a
+/// cancel before the copy, and only the unit tests cover it. Cancelling on an
+/// event rather than after a fixed delay keeps a fast model from finishing the
+/// turn before the cancel lands.
 ///
 /// The cancelled turn's prompt is deliberately long-running — an exception to
 /// AGENTS.md's tiny-response cost discipline, because the test needs a window
@@ -1780,33 +1986,28 @@ async fn live_claude_fork_recovers_from_a_cancelled_first_dispatch() {
 
     // Cancel the fork's first dispatch mid-flight, exactly as the dispatcher's
     // cancel path does (the token kills the subprocess group).
-    let token = tokio_util::sync::CancellationToken::new();
-    let stream = adapter
-        .dispatch(
-            &fork,
-            &cwd,
-            "Count slowly from 1 to 50, one number per line.",
-            Uuid::now_v7(),
-            DispatchOptions {
-                cancel_token: token.clone(),
-                ..DispatchOptions::default()
-            },
-        )
-        .await
-        .expect("the fork's first dispatch should spawn");
-    let canceller = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        token.cancel();
-    });
-    let cancelled_events: Vec<AdapterEvent> = stream.collect().await;
-    canceller.await.expect("canceller task");
+    // Long enough that the model cannot finish between its first content and the
+    // kill: Fable 5.2 once saved a whole 50-number answer first (harness-behavior.md
+    // §3.5). A shortened answer would end the turn and fail the disk check for the
+    // wrong reason.
+    let interrupted_prompt = "Write every whole number from 1 to 1000 in order, one per line. \
+         Write all 1000 numbers, with no other text, and do not skip or abbreviate any.";
+    let cancelled_events =
+        dispatch_and_cancel_at_first_content(&adapter, &fork, &cwd, interrupted_prompt).await;
 
     // The cancel must have genuinely interrupted the turn. The adapter's
     // cancel contract is to end the stream WITHOUT a terminal event (the
     // dispatcher synthesizes the Cancelled terminal) — so any `TurnEnd` here
-    // means claude finished inside the sleep and this run proved nothing the
-    // happy-path test doesn't. Fail loudly rather than pass vacuously; if
-    // models get fast enough to finish 50 lines in 3 s, widen the prompt.
+    // means the turn ended before the cancel landed and this run proved
+    // nothing the happy-path test doesn't. Fail loudly rather than pass
+    // vacuously.
+    assert!(
+        cancelled_events
+            .iter()
+            .any(|e| matches!(e, AdapterEvent::ContentChunk { .. })),
+        "the first dispatch produced no content, so the cancel never fired. \
+         Events: {cancelled_events:?}"
+    );
     assert!(
         !cancelled_events
             .iter()
@@ -1815,9 +2016,18 @@ async fn live_claude_fork_recovers_from_a_cancelled_first_dispatch() {
          exercised nothing; widen the prompt. Events: {cancelled_events:?}"
     );
 
-    // Whichever state the cancel left behind, the next send must produce a fork
-    // that knows the parent's context — re-forking if the file never appeared,
-    // resuming the completed copy if it did.
+    // The stream alone cannot prove the cancel interrupted the turn: the adapter
+    // sends a completed `TurnEnd` only after Claude's process exits, so a cancel
+    // that lands after Claude saved its whole answer still ends the stream
+    // without one.
+    assert_fork_cancelled_mid_turn(
+        &claude_session_file_path(&home_dir(), &cwd, &fork_session),
+        "BANANA",
+        interrupted_prompt,
+    );
+
+    // The child file exists, so the next send resumes it rather than forking
+    // again, and the resumed fork must still know the parent's context.
     let (recovery_events, text) = fork_turn(
         &adapter,
         &fork,
@@ -2097,6 +2307,11 @@ async fn live_claude_slash_leading_prompt_reaches_model() {
 }
 
 // --- Codex live tests ---
+//
+// The adapter passes `--trust`, so a Codex live test that runs in a git repo or
+// a folder with `.codex/`, using the developer's real `CODEX_HOME`, writes a
+// permanent trust entry into their `config.toml`. Use an isolated `CODEX_HOME`
+// where the test allows. A plain temporary folder gets no entry.
 
 fn live_codex_agent() -> AgentRecord {
     AgentRecord {
@@ -2568,7 +2783,7 @@ async fn live_codex_astra_dispatches_and_hydrates() {
     let agent_id = Uuid::now_v7();
     let mut agent = live_codex_agent();
     agent.id = agent_id;
-    agent.model = Some("gpt-6-astra".to_owned());
+    agent.model = Some("gpt-6.2-astra".to_owned());
     agent.effort = Some("low".to_owned());
 
     let events: Vec<AdapterEvent> = adapter
@@ -2585,7 +2800,7 @@ async fn live_codex_astra_dispatches_and_hydrates() {
         .await;
 
     let (model, effort) = turn_end_model_effort(&events).expect("Astra TurnEnd");
-    assert_eq!(model.as_deref(), Some("gpt-6-astra"));
+    assert_eq!(model.as_deref(), Some("gpt-6.2-astra"));
     assert_eq!(effort.as_deref(), Some("low"));
     assert!(
         events.iter().any(|event| matches!(
@@ -2611,7 +2826,7 @@ async fn live_codex_astra_dispatches_and_hydrates() {
         .collect();
     assert_eq!(
         hydrated_model_effort,
-        vec![(Some("gpt-6-astra".to_owned()), Some("low".to_owned()))]
+        vec![(Some("gpt-6.2-astra".to_owned()), Some("low".to_owned()))]
     );
 }
 
@@ -2770,6 +2985,10 @@ async fn live_codex_compressed_rollout_loads_forks_and_resumes() {
         tmp.path(),
         &thread_id,
         &agent.selection(),
+        &CodexRunFlags {
+            own_server_overrides: Vec::new(),
+            trust: true,
+        },
         CODEX_FORK_TIMEOUT,
     )
     .await
@@ -2851,6 +3070,10 @@ async fn live_codex_fork_without_a_prompt_creates_an_idle_session_that_inherits_
         tmp.path(),
         &parent_thread_id,
         &agent.selection(),
+        &CodexRunFlags {
+            own_server_overrides: Vec::new(),
+            trust: true,
+        },
         CODEX_FORK_TIMEOUT,
     )
     .await
@@ -2974,6 +3197,10 @@ async fn live_codex_fork_loads_the_parents_history_up_to_the_fork_point() {
         tmp.path(),
         &parent_thread_id,
         &parent.selection(),
+        &CodexRunFlags {
+            own_server_overrides: Vec::new(),
+            trust: true,
+        },
         CODEX_FORK_TIMEOUT,
     )
     .await
@@ -3767,8 +3994,11 @@ async fn live_antigravity_dash_leading_prompt_completes() {
 /// ever shifts, tool results start attaching to the wrong call — silently, and
 /// with plausible-looking output — so this is worth a live turn.
 ///
-/// Uses a multi-tool prompt because a single-call turn cannot distinguish
-/// `P + 1 + call_index` from a simple "next step" rule.
+/// Needs both calls in one planner step, because a single call, or one call per
+/// step, has index 0 and cannot distinguish `P + 1 + call_index` from a simple
+/// "next step" rule. Also checks that each call's result step holds that call's
+/// own output, because the step lists alone would match if the two calls traded
+/// results.
 #[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
@@ -3780,28 +4010,47 @@ async fn live_antigravity_tool_result_steps_follow_the_call_index() {
         let (outcome, content) = run_multi_tool_step_probe().await;
         let (expected, observed) = step_pairs(&content);
 
-        if expected.len() < 2 {
-            if attempt == 1 && is_benign_merge(&outcome, &content) {
-                eprintln!(
-                    "live_antigravity: model merged both jobs into one run_command; \
-                     retrying once to exercise the multi-call invariant"
-                );
-                continue;
-            }
-            panic!(
-                "multi-tool precondition not exercised after retry \
-                 (expected >= 2 tool calls, saw {}; outcome {outcome:?}); transcript: {content}",
-                expected.len()
+        if expected.len() >= 2 {
+            assert_eq!(
+                observed, expected,
+                "tool result steps must be `planner_step + 1 + call_index`; if this fails, \
+                 agy's step numbering changed and tool results will attach to the wrong call. \
+                 transcript: {content}"
             );
+            match check_call_outputs(&content) {
+                CallOutputs::Paired => return,
+                CallOutputs::Mismatch(mismatch) => panic!(
+                    "each tool result must hold its own call's output, or tool results attach \
+                     to the wrong call; {mismatch}. transcript: {content}"
+                ),
+                // Every call's result is on its step and the turn completed, so
+                // the model chose other tools, or separate steps, for the two
+                // jobs. A turn that didn't complete falls through and fails at
+                // once.
+                CallOutputs::NotExercised
+                    if attempt == 1 && matches!(outcome, TurnOutcome::Completed) =>
+                {
+                    eprintln!(
+                        "live_antigravity: no step held both an echo command and a file \
+                         read; retrying once to exercise the multi-call invariant"
+                    );
+                    continue;
+                }
+                CallOutputs::NotExercised => {}
+            }
+        } else if attempt == 1 && is_benign_merge(&outcome, &content) {
+            eprintln!(
+                "live_antigravity: model merged both jobs into one run_command; \
+                 retrying once to exercise the multi-call invariant"
+            );
+            continue;
         }
-
-        assert_eq!(
-            observed, expected,
-            "tool result steps must be `planner_step + 1 + call_index`; if this fails, \
-             agy's step numbering changed and tool results will attach to the wrong call. \
-             transcript: {content}"
+        panic!(
+            "multi-tool precondition not exercised: needs an echo command and a file read as \
+             separate tool calls in one step, saw {} tool calls; outcome {outcome:?}; \
+             transcript: {content}",
+            expected.len()
         );
-        return;
     }
     unreachable!("loop returns or panics on the final attempt")
 }
@@ -3854,6 +4103,7 @@ fn planner_tool_calls(content: &str) -> impl Iterator<Item = serde_json::Value> 
 /// neither can satisfy the other's check.
 const STEP_PROBE_ECHO_TOKEN: &str = "STEP_PROBE_ONE";
 const STEP_PROBE_FILE: &str = "STEP_PROBE.txt";
+const STEP_PROBE_FILE_TEXT: &str = "step probe fixture";
 
 /// Guards `is_benign_merge`'s discipline. **Not `#[ignore]`d**: this classifier
 /// decides whether the live drift alarm is allowed to re-arm, so it must not be
@@ -3942,21 +4192,24 @@ fn benign_merge_requires_positive_evidence_of_both_jobs() {
     assert!(!is_benign_merge(&TurnOutcome::Completed, ""));
 }
 
-/// Asks for one shell command and one file read, each as its own tool call.
+/// Asks for one shell command and one file read, each as its own tool call,
+/// issued together in one step.
 ///
-/// **This does not guarantee two calls, and must not be described as if it
-/// did.** `agy` has no flag to restrict which tools the model may use
+/// **This does not guarantee two calls in one step, and must not be described
+/// as if it did.** `agy` has no flag to restrict which tools the model may use
 /// (checked @ 1.1.20: only `--dangerously-skip-permissions` and
 /// `--disable-slash-commands` exist), so the model can always satisfy both
 /// jobs with a single `run_command` running `echo …; cat STEP_PROBE.txt` — the
 /// same merge that made an earlier "two shell commands" version flaky. Naming
 /// the tools and forbidding the shell read makes the merge unlikely, not
-/// impossible; the caller retries once and then fails loudly.
+/// impossible, and the model can still issue the two calls in separate steps;
+/// the caller retries once and then fails loudly.
 ///
 /// The deterministic proof of the step invariant lives in the fixture tests
 /// (`tool-failure-cross-planner`, `tool-vocabulary`). This live test exists
 /// only to catch the real CLI renumbering its steps.
-const MULTI_TOOL_PROMPT: &str = "Do exactly two things, using a separate tool call for each. \
+const MULTI_TOOL_PROMPT: &str = "Do exactly two things, using a separate tool call for each, \
+     and issue both tool calls together in the same step. \
      First, use your shell-command tool to run: echo STEP_PROBE_ONE \
      Second, use your file-reading tool to read the file STEP_PROBE.txt in the workspace \
      directory. Do not read that file with the shell. \
@@ -3972,8 +4225,11 @@ async fn run_multi_tool_step_probe() -> (TurnOutcome, String) {
         .prefix("agy-step-probe")
         .tempdir()
         .expect("tempdir");
-    std::fs::write(tmp.path().join("STEP_PROBE.txt"), "step probe fixture\n")
-        .expect("seed the file the second tool call reads");
+    std::fs::write(
+        tmp.path().join(STEP_PROBE_FILE),
+        format!("{STEP_PROBE_FILE_TEXT}\n"),
+    )
+    .expect("seed the file the second tool call reads");
     let adapter = AntigravityAdapter::new();
     let agent = live_antigravity_agent();
 
@@ -4027,6 +4283,186 @@ fn step_pairs(content: &str) -> (Vec<i64>, Vec<i64>) {
     expected.sort_unstable();
     observed.sort_unstable();
     (expected, observed)
+}
+
+/// Which of the two probe jobs a call does. Read from the call's command or
+/// path argument only, because the model-written `toolSummary` can name both
+/// sentinels.
+#[derive(Debug, Clone, Copy)]
+enum ProbeJob {
+    /// A `run_command` that echoes the token and doesn't touch the file.
+    Echo,
+    /// A file-read tool call on the probe file.
+    Read,
+}
+
+fn probe_job(call: &serde_json::Value) -> Option<ProbeJob> {
+    let arg = |name: &str| call["args"][name].as_str().unwrap_or_default();
+    match call["name"].as_str()? {
+        "run_command" => {
+            let command = arg("CommandLine");
+            (command.contains(STEP_PROBE_ECHO_TOKEN) && !command.contains(STEP_PROBE_FILE))
+                .then_some(ProbeJob::Echo)
+        }
+        "read_file" => arg("Path")
+            .contains(STEP_PROBE_FILE)
+            .then_some(ProbeJob::Read),
+        "view_file" => arg("AbsolutePath")
+            .contains(STEP_PROBE_FILE)
+            .then_some(ProbeJob::Read),
+        _ => None,
+    }
+}
+
+/// What `check_call_outputs` found.
+#[derive(Debug)]
+enum CallOutputs {
+    /// The echo and the read each show their own output at their result step.
+    Paired,
+    /// A call's result lacks its own output or holds the other call's.
+    Mismatch(String),
+    /// No planner step holds both an echo call and a read call, so no second
+    /// call of a step was checked.
+    NotExercised,
+}
+
+/// Checks the result at `planner_step + 1 + call_index` of each echo and read
+/// call: the echo's must show the echo token and not the file's text, the
+/// read's the reverse. Paired needs one planner step holding both calls.
+fn check_call_outputs(content: &str) -> CallOutputs {
+    let records: Vec<serde_json::Value> = transcript_records(content).collect();
+    let output_at = |step: i64| {
+        records
+            .iter()
+            .find(|r| {
+                r["source"] == "MODEL"
+                    && r["type"] != "PLANNER_RESPONSE"
+                    && r["step_index"].as_i64() == Some(step)
+            })
+            .and_then(|r| r["content"].as_str())
+            .unwrap_or_default()
+    };
+    let mut batched = false;
+    for record in records.iter().filter(|r| r["type"] == "PLANNER_RESPONSE") {
+        let (mut echo_checked, mut read_checked) = (false, false);
+        let step = record["step_index"].as_i64().unwrap_or_default();
+        let calls = record["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for (index, call) in calls.iter().enumerate() {
+            let (own, other) = match probe_job(call) {
+                Some(ProbeJob::Echo) => {
+                    echo_checked = true;
+                    (STEP_PROBE_ECHO_TOKEN, STEP_PROBE_FILE_TEXT)
+                }
+                Some(ProbeJob::Read) => {
+                    read_checked = true;
+                    (STEP_PROBE_FILE_TEXT, STEP_PROBE_ECHO_TOKEN)
+                }
+                None => continue,
+            };
+            let result_step = step + 1 + i64::try_from(index).unwrap();
+            let output = output_at(result_step);
+            if !output.contains(own) || output.contains(other) {
+                return CallOutputs::Mismatch(format!(
+                    "{} called at step {step} should show {own:?} at step {result_step}, \
+                     which holds {output:?}",
+                    call["name"]
+                ));
+            }
+        }
+        batched |= echo_checked && read_checked;
+    }
+    if batched {
+        CallOutputs::Paired
+    } else {
+        CallOutputs::NotExercised
+    }
+}
+
+/// Guards `check_call_outputs`, which the live step test relies on to notice
+/// traded results. Not `#[ignore]`d, for the reason given on
+/// `benign_merge_requires_positive_evidence_of_both_jobs`.
+#[test]
+fn check_call_outputs_catches_traded_results() {
+    // Every call carries a summary naming both sentinels, as a model may write.
+    const SUMMARY: &str = "\"Echo STEP_PROBE_ONE and read STEP_PROBE.txt\"";
+    fn transcript(calls: &serde_json::Value, outputs: &[&str]) -> String {
+        let planner = json!({
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": calls,
+        });
+        std::iter::once(planner.to_string())
+            .chain((3..).zip(outputs).map(|(step, output)| {
+                json!({"step_index": step, "source": "MODEL", "type": "GENERIC", "content": output})
+                    .to_string()
+            }))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let echo_and_read = json!([
+        {"name": "run_command", "args": {"CommandLine": "\"echo STEP_PROBE_ONE\"", "toolSummary": SUMMARY}},
+        {"name": "read_file", "args": {"Path": "\"/w/STEP_PROBE.txt\"", "toolSummary": SUMMARY}},
+    ]);
+    let echo_output = "Output:\nSTEP_PROBE_ONE\n";
+    let read_output = "1: step probe fixture\n";
+
+    let paired = check_call_outputs(&transcript(&echo_and_read, &[echo_output, read_output]));
+    assert!(matches!(paired, CallOutputs::Paired), "{paired:?}");
+    let traded = check_call_outputs(&transcript(&echo_and_read, &[read_output, echo_output]));
+    assert!(
+        matches!(traded, CallOutputs::Mismatch(_)),
+        "traded results must be caught: {traded:?}"
+    );
+    let missing = check_call_outputs(&transcript(&echo_and_read, &["Output:\n\n", read_output]));
+    assert!(
+        matches!(missing, CallOutputs::Mismatch(_)),
+        "a result missing its own output must be caught: {missing:?}"
+    );
+
+    let echo_only = json!([
+        {"name": "run_command", "args": {"CommandLine": "\"echo STEP_PROBE_ONE\"", "toolSummary": SUMMARY}},
+    ]);
+    let nothing = check_call_outputs(&transcript(&echo_only, &[echo_output]));
+    assert!(
+        matches!(nothing, CallOutputs::NotExercised),
+        "a turn with no read call has nothing to compare: {nothing:?}"
+    );
+    let merged = json!([
+        {"name": "run_command", "args": {"CommandLine": "\"echo STEP_PROBE_ONE; cat STEP_PROBE.txt\""}},
+        {"name": "list_dir", "args": {"DirectoryPath": "\"/w\""}},
+    ]);
+    let nothing = check_call_outputs(&transcript(
+        &merged,
+        &["STEP_PROBE_ONE\nstep probe fixture\n", "STEP_PROBE.txt"],
+    ));
+    assert!(
+        matches!(nothing, CallOutputs::NotExercised),
+        "a merged command is neither an echo nor a read: {nothing:?}"
+    );
+
+    // Each call alone in its own step has index 0, so the batch rule went
+    // unchecked even though both outputs are right.
+    let separate_steps = [
+        json!({
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"echo STEP_PROBE_ONE\""}}],
+        }),
+        json!({"step_index": 3, "source": "MODEL", "type": "GENERIC", "content": echo_output}),
+        json!({
+            "step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "\"/w/STEP_PROBE.txt\""}}],
+        }),
+        json!({"step_index": 5, "source": "MODEL", "type": "GENERIC", "content": read_output}),
+    ]
+    .map(|record| record.to_string())
+    .join("\n");
+    let unbatched = check_call_outputs(&separate_steps);
+    assert!(
+        matches!(unbatched, CallOutputs::NotExercised),
+        "calls in separate steps don't exercise the batch rule: {unbatched:?}"
+    );
 }
 
 fn transcript_records(content: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
@@ -4660,7 +5096,11 @@ async fn live_codex_compact_succeeds_and_the_conversation_continues() {
     };
     assert_eq!(compaction["model"], "gpt-6-luna");
     assert_eq!(compaction["effort"], "medium");
-    assert_eq!(compaction["sandbox_policy"], reply["sandbox_policy"]);
+    // Checked against the expected value rather than between the two turns, so
+    // the test fails if Codex stops recording `sandbox_policy` at all.
+    for turn in [reply, compaction] {
+        assert_eq!(turn["sandbox_policy"]["type"], "danger-full-access");
+    }
     assert_eq!(compaction["approval_policy"], reply["approval_policy"]);
 
     let transcript = load_codex_transcript(
@@ -4803,6 +5243,10 @@ async fn live_codex_compact_of_a_fork_keeps_its_inherited_context() {
         tmp.path(),
         &parent_thread_id,
         &parent.selection(),
+        &CodexRunFlags {
+            own_server_overrides: Vec::new(),
+            trust: true,
+        },
         CODEX_FORK_TIMEOUT,
     )
     .await
@@ -4877,8 +5321,8 @@ async fn live_antigravity_model_change_announced_on_resume() {
     // Antigravity's per-turn model history is a *carry-forward* of the
     // `USER_SETTINGS_CHANGE` sentence, which `agy` writes on the first turn and
     // whenever the model changes. Each turn passes its model with `--model`,
-    // the way Switchboard does; probed @ 1.4.3, a resume on a different model
-    // writes "from Gemini 3.8 Flash (Low) to Claude Sonnet 5.5 (Low)" and leaves
+    // the way Switchboard does; probed @ 1.5.12, a resume on a different model
+    // writes "from Gemini 4 Hydrogen (Low) to Gemini 4 Neon (Low)" and leaves
     // `~/.gemini/antigravity-cli/settings.json` untouched. The test therefore
     // never writes the developer's global `agy` settings.
     let cwd = tempfile::TempDir::new().unwrap();
@@ -4886,7 +5330,7 @@ async fn live_antigravity_model_change_announced_on_resume() {
     let agent_id = Uuid::now_v7();
     // Turn 1 on model X.
     let mut agent = AgentRecord {
-        model: Some("gemini-3.8-flash".to_owned()),
+        model: Some("gemini-4-hydrogen".to_owned()),
         effort: Some("low".to_owned()),
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
@@ -4912,14 +5356,14 @@ async fn live_antigravity_model_change_announced_on_resume() {
     let (m1, _) = turn_end_model_effort(&events1).expect("turn 1 TurnEnd");
     assert!(
         m1.as_deref()
-            .is_some_and(|m| m.contains("Gemini 3.8 Flash")),
-        "turn 1 per-turn model = Gemini 3.8 Flash; got {m1:?}"
+            .is_some_and(|m| m.contains("Gemini 4 Hydrogen")),
+        "turn 1 per-turn model = Gemini 4 Hydrogen; got {m1:?}"
     );
     let conversation_id = antigravity_capture(&events1).expect("captured conversation id");
 
     // Turn 2: resume on model Y.
     agent.session_locator = Some(SessionLocator::Uuid(conversation_id));
-    agent.model = Some("claude-sonnet-5-5".to_owned());
+    agent.model = Some("gemini-4-neon".to_owned());
     agent.effort = Some("low".to_owned());
     let events2 = antigravity_live_turn(
         &adapter,
@@ -4936,9 +5380,8 @@ async fn live_antigravity_model_change_announced_on_resume() {
     .await;
     let (m2, _) = turn_end_model_effort(&events2).expect("turn 2 TurnEnd");
     assert!(
-        m2.as_deref()
-            .is_some_and(|m| m.contains("Claude Sonnet 5.5")),
-        "turn 2 per-turn model = Claude Sonnet 5.5; got {m2:?}"
+        m2.as_deref().is_some_and(|m| m.contains("Gemini 4 Neon")),
+        "turn 2 per-turn model = Gemini 4 Neon; got {m2:?}"
     );
 
     // Hydration reconstructs the carry-forward from the transcript.
@@ -4950,16 +5393,304 @@ async fn live_antigravity_model_change_announced_on_resume() {
         models
             .first()
             .and_then(Option::as_deref)
-            .is_some_and(|m| m.contains("Gemini 3.8 Flash")),
-        "hydrated turn 1 = Gemini 3.8 Flash; got {models:?}"
+            .is_some_and(|m| m.contains("Gemini 4 Hydrogen")),
+        "hydrated turn 1 = Gemini 4 Hydrogen; got {models:?}"
     );
     assert!(
         models
             .last()
             .and_then(Option::as_deref)
-            .is_some_and(|m| m.contains("Claude Sonnet 5.5")),
-        "hydrated last turn = Claude Sonnet 5.5; got {models:?}"
+            .is_some_and(|m| m.contains("Gemini 4 Neon")),
+        "hydrated last turn = Gemini 4 Neon; got {models:?}"
     );
+}
+
+/// `agy -p` waits for a background command before it exits, then writes a
+/// wake-up `SYSTEM_MESSAGE` and lets the model reply again in the same turn.
+/// The prompt asks for `ack` at the start and `done` after the wake-up, each as
+/// its own reply, so this fails if the follow-up is lost or arrives after
+/// `TurnEnd`, if reopening shows the turn differently (a user message for the
+/// wake-up, a split turn, a lost or doubled reply), or if `agy` stops waiting,
+/// which README and harness-behavior §6 describe. Pinned to Gemini 4 Hydrogen,
+/// which starts the command in the background when asked.
+#[tokio::test]
+#[ignore = "requires antigravity installed — run with: make test-live"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_background_task_reopens_as_it_streamed() {
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::new();
+    let agent = AgentRecord {
+        model: Some("gemini-4-hydrogen".to_owned()),
+        effort: Some("medium".to_owned()),
+        ..live_antigravity_agent()
+    };
+    let prompt = "Start the shell command `sleep 10 && echo BG_DONE > bg_done.txt` as a \
+                  background command, so you do not wait for it. As soon as it has started, \
+                  reply with only the word ack. When the command finishes, reply with only \
+                  the word done.";
+    let events = antigravity_live_turn(
+        &adapter,
+        &agent,
+        cwd.path(),
+        prompt,
+        Uuid::now_v7(),
+        // The command writes into the workspace and the test hydrates the
+        // transcript, so a retried turn would corrupt what it measures.
+        RetryPolicy::Never,
+    )
+    .await;
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::ToolCompleted { output, .. } if output.contains("running as a background task")
+        )),
+        "the model started no background task, so this run tested nothing; events: {events:?}"
+    );
+    let outcome = events.iter().find_map(|event| match event {
+        AdapterEvent::TurnEnd { outcome, .. } => Some(outcome),
+        _ => None,
+    });
+    assert!(
+        matches!(outcome, Some(TurnOutcome::Completed)),
+        "expected the turn to complete; events: {events:?}"
+    );
+    assert!(
+        cwd.path().join("bg_done.txt").exists(),
+        "agy -p ended the turn before its background command finished, so the README and \
+         harness-behavior §6 description of the wait is stale; events: {events:?}"
+    );
+
+    let turn_end = events
+        .iter()
+        .position(|event| matches!(event, AdapterEvent::TurnEnd { .. }))
+        .expect("a TurnEnd");
+    assert!(
+        !events[turn_end..]
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ContentChunk { .. })),
+        "content arrived after TurnEnd, which the dispatcher drops; events: {events:?}"
+    );
+    // The adapter emits each reply record's text as one chunk, and reopening
+    // keeps one text item per record, so separate items are separate replies.
+    let live_items: Vec<&str> = events[..turn_end]
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::ContentChunk {
+                kind: ContentKind::Text,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        ack_then_done_in_separate_replies(&live_items),
+        "the live turn must say ack, then done in a later reply; got {live_items:?}"
+    );
+    let conversation_id = antigravity_capture(&events).expect("captured conversation id");
+    let hydrated =
+        load_antigravity_transcript(&home_dir(), cwd.path(), Some(conversation_id), agent.id)
+            .expect("hydrate");
+    let user_turns = hydrated
+        .turns
+        .iter()
+        .filter(|turn| matches!(turn, Turn::User { .. }))
+        .count();
+    let agent_turns: Vec<&[TurnItem]> = hydrated
+        .turns
+        .iter()
+        .filter_map(|turn| match turn {
+            Turn::Agent { items, .. } => Some(items.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        (user_turns, agent_turns.len()),
+        (1, 1),
+        "reopening must show one message and one reply turn; turns: {:?}",
+        hydrated.turns
+    );
+    let reopened_items: Vec<&str> = agent_turns[0]
+        .iter()
+        .filter_map(|item| match item {
+            TurnItem::Text {
+                kind: ContentKind::Text,
+                text,
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reopened_items, live_items,
+        "reopening must show the replies the live view showed, with the same text, \
+         count and order"
+    );
+}
+
+/// How long the background-command live tests' command sleeps: well past
+/// the wait they ask for, so `agy` moves the command to the background.
+const BACKGROUNDED_COMMAND_SECONDS: u64 = 25;
+
+/// The wait the background-command live tests ask the call for, within the
+/// 10,000 ms cap in `agy`'s `run_command` schema, so the command is moved to
+/// the background when that wait runs out.
+const BACKGROUNDED_COMMAND_WAIT_MS: u64 = 5000;
+
+/// A Stop must end a command `agy` has moved to the background (G52 in
+/// `docs/harness-behavior.md`). The command's shell writes its pid and runs a
+/// worker, a second shell that writes its own pid, sleeps, and then touches a
+/// marker. The trailing `echo done` keeps `zsh` from running the worker in its
+/// own place, so a kill that reaches only the shell fails this too. The Stop
+/// comes once `agy` reports the command running as a background task. Before
+/// the fix the shell outlived the Stop, reparented to launchd, and the marker
+/// appeared.
+#[tokio::test]
+#[ignore = "requires antigravity installed — run with: make test-live"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_cancel_ends_a_command_moved_to_the_background() {
+    let cwd = tempfile::TempDir::new().unwrap();
+    let shell_file = cwd.path().join("shell.pid");
+    let worker_file = cwd.path().join("worker.pid");
+    let marker = cwd.path().join("marker");
+    let prompt = format!(
+        "Use the run_command tool to run exactly this command, with WaitMsBeforeAsync set to \
+         {BACKGROUNDED_COMMAND_WAIT_MS}: echo $$ > {}; sh -c 'echo $$ > {}; sleep \
+         {BACKGROUNDED_COMMAND_SECONDS}; touch {}'; echo done\nThen reply with the single word \
+         ack.",
+        shell_file.display(),
+        worker_file.display(),
+        marker.display()
+    );
+    let token = tokio_util::sync::CancellationToken::new();
+    let options = DispatchOptions {
+        cancel_token: token.clone(),
+        ..Default::default()
+    };
+    let mut stream = AntigravityAdapter::new()
+        .dispatch(
+            &live_antigravity_agent(),
+            cwd.path(),
+            &prompt,
+            Uuid::now_v7(),
+            options,
+        )
+        .await
+        .expect("dispatch should succeed with real agy");
+    let (moved_tx, moved_rx) = tokio::sync::oneshot::channel();
+    let command = shell_file.display().to_string();
+    let collector = tokio::spawn(async move {
+        let mut events = Vec::new();
+        let mut moved_tx = Some(moved_tx);
+        while let Some(event) = stream.next().await {
+            if let AdapterEvent::ToolCompleted { output, .. } = &event
+                && output.contains("running as a background task")
+                && output.contains(&command)
+                && let Some(moved) = moved_tx.take()
+            {
+                let _ = moved.send(());
+            }
+            events.push(event);
+        }
+        events
+    });
+
+    let moved = tokio::time::timeout(std::time::Duration::from_mins(2), moved_rx).await;
+    if !matches!(moved, Ok(Ok(()))) {
+        token.cancel();
+        let events = collector.await.unwrap();
+        panic!(
+            "agy never reported the command running as a background task, so this run tested \
+             nothing; events: {events:?}"
+        );
+    }
+    let (Some(shell), Some(worker)) = (live_pid(&shell_file).await, live_pid(&worker_file).await)
+    else {
+        token.cancel();
+        let events = collector.await.unwrap();
+        panic!("the command never wrote both pids; events: {events:?}");
+    };
+    if shell == worker {
+        token.cancel();
+        let _ = collector.await;
+        panic!("the worker ran in the shell's place, so this run tested nothing");
+    }
+    let found = std::time::Instant::now();
+    let alive = |pid| nix::sys::signal::kill(pid, None).is_ok();
+    let running_at_stop = alive(shell) && alive(worker);
+    token.cancel();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), collector)
+        .await
+        .expect("the stopped turn ended within 30 s")
+        .unwrap();
+    let mut ended = (false, false);
+    for _ in 0..300 {
+        ended = (!alive(shell), !alive(worker));
+        if ended == (true, true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let finishes_at = found + std::time::Duration::from_secs(BACKGROUNDED_COMMAND_SECONDS + 3);
+    tokio::time::sleep_until(finishes_at.into()).await;
+    let finished = marker.exists();
+
+    assert!(
+        running_at_stop,
+        "the command ended before the Stop, so this run tested nothing; events: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::TurnEnd { .. })),
+        "a stopped turn ends with no terminal; events: {events:?}"
+    );
+    assert_eq!(
+        ended,
+        (true, true),
+        "(shell ended, worker ended) after the Stop (marker touched: {finished})"
+    );
+    assert!(
+        !finished,
+        "the command ran on after the Stop and touched its marker"
+    );
+}
+
+/// The pid the live command wrote to `pid_file`, or `None` if it is not there
+/// within two minutes. A pid of 0 or 1 counts as none: signalling either
+/// would reach far beyond the command.
+async fn live_pid(pid_file: &Path) -> Option<nix::unistd::Pid> {
+    for _ in 0..1200 {
+        if let Some(pid) = std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .filter(|&pid| pid > 1)
+        {
+            return Some(nix::unistd::Pid::from_raw(pid));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    None
+}
+
+/// Lowercased words with punctuation trimmed, so `Ack.` reads as `ack`.
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// A reply says `ack`, and a later reply says `done`.
+fn ack_then_done_in_separate_replies(replies: &[&str]) -> bool {
+    let says = |reply: &&str, word: &str| words(reply).iter().any(|w| w == word);
+    replies
+        .iter()
+        .position(|reply| says(reply, "ack"))
+        .is_some_and(|ack| replies[ack + 1..].iter().any(|reply| says(reply, "done")))
 }
 
 // ---------------------------------------------------------------------------
@@ -5174,7 +5905,7 @@ async fn live_codex_apply_patch_emits_edit_facet() {
     std::fs::write(cwd.path().join("alpha.txt"), "foo\n").unwrap();
     let adapter = CodexAdapter::new();
     let mut agent = live_codex_agent();
-    agent.model = Some("gpt-6.1-sol".to_owned());
+    agent.model = Some("gpt-6.2-sol".to_owned());
     agent.effort = Some("medium".to_owned());
 
     let events: Vec<AdapterEvent> = adapter

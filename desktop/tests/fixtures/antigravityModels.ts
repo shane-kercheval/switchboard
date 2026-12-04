@@ -1,7 +1,8 @@
 /**
  * Stand-in Antigravity models for tests that need a kind of model rather than
  * a particular one: two that take low, medium and high, one that takes only
- * medium, and one that takes no effort at all, plus one left out of the
+ * medium, one that takes low and high but not medium, and one that takes no
+ * effort at all, plus one left out of the
  * pickers and one retired, each taking low, medium and high. Google adds and retires
  * Antigravity models without a CLI release, and tests that used real models as
  * examples had to be rewritten each time. Real ids belong only in tests about
@@ -22,6 +23,7 @@ export const STAND_IN_ANTIGRAVITY_MODELS = [
     efforts: ["low", "medium", "high"],
   },
   { value: "medium-only-model", label: "Medium Only Model", efforts: ["medium"] },
+  { value: "low-high-model", label: "Low High Model", efforts: ["low", "high"] },
   { value: "no-effort-model", label: "No Effort Model", efforts: null },
 ];
 

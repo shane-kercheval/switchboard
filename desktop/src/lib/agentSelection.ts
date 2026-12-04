@@ -268,6 +268,12 @@ export function activatableEffortValues(
   return new Set(selection.effort_choices.filter((effort) => valid.has(effort)));
 }
 
+/// Every level `agy`'s `--effort` parser knows, lowest first, matching
+/// `EFFORT_LEVELS` in `crates/harness/src/antigravity/mod.rs`. The picker offers
+/// only the levels some model takes; `max` is here so an agent set to it over
+/// MCP ranks above `xhigh`.
+const ANTIGRAVITY_LEVEL_ORDER: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+
 export type ModelChangeResolution =
   | { ok: true; selection: AgentSelection }
   | { ok: false; reason: string };
@@ -289,13 +295,15 @@ export function resolveModelChange(
   }
   // The nearest accepted quick choice at or below the current level, else the
   // lowest: a switch to a model that stops at `high` should not drop an `xhigh`
-  // agent to `low`. A level the picker doesn't offer has no rank.
-  const levels = EFFORT_OPTIONS.antigravity.map((option) => option.value);
-  const accepted = levels.filter(
+  // agent to `low`. An unset or unknown level has no rank.
+  const accepted = ANTIGRAVITY_LEVEL_ORDER.filter(
     (level) => valid.has(level) && selection.effort_choices.includes(level),
   );
-  const current = selection.effort === null ? -1 : levels.indexOf(selection.effort);
-  const effort = accepted.filter((level) => levels.indexOf(level) <= current).at(-1) ?? accepted[0];
+  const current =
+    selection.effort === null ? -1 : ANTIGRAVITY_LEVEL_ORDER.indexOf(selection.effort);
+  const effort =
+    accepted.filter((level) => ANTIGRAVITY_LEVEL_ORDER.indexOf(level) <= current).at(-1) ??
+    accepted[0];
   if (effort === undefined) {
     return {
       ok: false,

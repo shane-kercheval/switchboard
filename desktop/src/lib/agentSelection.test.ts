@@ -220,6 +220,20 @@ describe("selectionForNewAgent", () => {
     });
   });
 
+  it("starts a default the model lacks on the nearest configured effort below it", () => {
+    expect(
+      selectionForNewAgent(
+        {
+          model_choices: ["low-high-model"],
+          effort_choices: ["low", "medium", "high"],
+          default_model: "low-high-model",
+          default_effort: "medium",
+        },
+        "antigravity",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "low-high-model", effort: "low" } });
+  });
+
   it("resolves an incompatible effort and reports a configuration with no valid choice", () => {
     expect(
       selectionForNewAgent(
@@ -283,6 +297,27 @@ describe("resolveModelChange", () => {
     ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "high" } });
   });
 
+  it("never picks a configured effort above the current one when a lower one fits", () => {
+    // low-high-model skips `medium`, so `high` is accepted but above the agent.
+    expect(
+      resolveModelChange(
+        { ...configured, effort: "medium", effort_choices: ["low", "medium", "high"] },
+        "antigravity",
+        "low-high-model",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "low-high-model", effort: "low" } });
+  });
+
+  it("ranks max above xhigh", () => {
+    expect(
+      resolveModelChange(
+        { ...configured, model: "future-model", effort: "max", effort_choices: ["high", "low"] },
+        "antigravity",
+        "three-level-model",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "high" } });
+  });
+
   it("falls back to the lowest compatible configured effort when none is at or below the current one", () => {
     // Every quick choice medium-only-model accepts is above `low`.
     expect(
@@ -292,8 +327,8 @@ describe("resolveModelChange", () => {
         "medium-only-model",
       ),
     ).toMatchObject({ ok: true, selection: { model: "medium-only-model", effort: "medium" } });
-    // No level to measure from: an unset effort, or one the picker doesn't offer.
-    for (const effort of [null, "max"]) {
+    // No level to measure from: an unset effort, or one agy does not know.
+    for (const effort of [null, "ultra"]) {
       expect(
         resolveModelChange(
           {

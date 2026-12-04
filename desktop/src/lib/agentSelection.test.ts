@@ -129,10 +129,11 @@ describe("Antigravity effort support", () => {
     }
   });
 
-  it("offers every effort level the model table lists, for offered and left-out models", () => {
+  it("offers every effort level the model table lists, for offered, left-out and retired models", () => {
     const models: readonly { value: string; efforts: readonly string[] | null }[] = [
       ...antigravityModels.models,
       ...antigravityModels.left_out,
+      ...antigravityModels.retired,
     ];
     for (const { value, efforts } of models) {
       expect(values(value), value).toEqual(efforts ?? []);
@@ -161,6 +162,20 @@ describe("Antigravity effort support", () => {
     expect(effortIsRequired("antigravity", "left-out-model")).toBe(true);
     expect([...activatableEffortValues(onLeftOut, "antigravity")]).toEqual(["medium"]);
     expect(selectionIsValid({ ...onLeftOut, effort: "xhigh" }, "antigravity")).toBe(false);
+  });
+
+  it("keeps a retired model's levels, so an agent saved on it shows the levels it had", () => {
+    const onRetired = selection({
+      model: "retired-table-model",
+      effort: "medium",
+      model_choices: ["retired-table-model"],
+      effort_choices: ["medium", "xhigh"],
+    });
+    expect(MODEL_OPTIONS.antigravity.map(({ value }) => value)).not.toContain(
+      "retired-table-model",
+    );
+    expect(effortSupportFor("antigravity", "retired-table-model").kind).toBe("known");
+    expect([...activatableEffortValues(onRetired, "antigravity")]).toEqual(["medium"]);
   });
 
   it("requires effort only for known effort-bearing Antigravity models", () => {
@@ -361,7 +376,11 @@ describe("modelLabel", () => {
     expect(modelLabel("antigravity", "left-out-model")).toBe("Left Out Model");
   });
 
-  it("returns a value in neither list verbatim", () => {
+  it("names a retired Antigravity model by its table label", () => {
+    expect(modelLabel("antigravity", "retired-table-model")).toBe("Retired Table Model");
+  });
+
+  it("returns a value the table does not know verbatim", () => {
     expect(modelLabel("antigravity", "retired-model")).toBe("retired-model");
     expect(modelLabel("codex", "left-out-model")).toBe("left-out-model");
   });

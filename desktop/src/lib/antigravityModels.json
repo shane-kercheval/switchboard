@@ -1,10 +1,15 @@
 {
-  "$comment": "The Antigravity models `agy` lists for this account, each with the levels `agy` accepts for `--effort` (null: the model takes no effort). `models` are the ones the window's pickers offer; `left_out` are the ones Switchboard leaves out on purpose, each with its reason. agentSelection.ts reads both: the pickers offer `models`, and an agent or saved quick choice already on a left-out model keeps its label and its correct effort levels. live_antigravity_model_table_matches_the_cli_model_list (desktop/src-tauri/src/antigravity_models.rs) compares the two lists together with `agy --output-format json models`, so a model Google adds, retires or re-levels fails `make test-live-antigravity`. A model `agy` does not list can be in neither list; harness-behavior.md §3.3 records why Gemini 4 Carbon is absent. The list is the signed-in account's (Business and Google Cloud sign-ins can hide models), so before deleting a model the test reports missing, confirm it is gone: dispatch it bare, `agy -p ack --model <id>` without `--effort`, which reports `not recognized as a known model` (with `--effort` agy misreports an unknown model as `--effort is not supported`), or check from a second account. Matches agy 1.5.12 (2026-11-19), where both offered models dispatched at every listed level.",
+  "$comment": "The Antigravity models Switchboard knows, each with the levels `agy` accepts for `--effort` (null: the model takes no effort). `models` are the ones the window's pickers offer; `left_out` are models `agy` lists that Switchboard leaves out on purpose, each with its reason; `retired` are models `agy` used to list and now refuses, each with when it went. agentSelection.ts reads all three: the pickers offer `models`, and an agent or saved quick choice already on a left-out or retired model keeps its label and its levels. live_antigravity_model_table_matches_the_cli_model_list (desktop/src-tauri/src/antigravity_models.rs) requires `models` and `left_out` together to equal `agy --output-format json models` and no `retired` model to be listed, so a model Google adds, retires, restores or re-levels fails `make test-live-antigravity`. The list is the signed-in account's (Business and Google Cloud sign-ins can hide models), so before moving a model the test reports missing into `retired`, confirm it is gone: dispatch it bare, `agy -p ack --model <id>` without `--effort`, which reports `not recognized as a known model` (with `--effort` agy misreports an unknown model as `--effort is not supported`), or check from a second account. Matches agy's list on 2026-12-03 (agy 1.5.23, and the 1.5.13 binary lists the same).",
   "models": [
     {
       "value": "gemini-4-neon",
       "label": "Gemini 4 Neon",
       "efforts": ["low", "medium", "high", "xhigh"]
+    },
+    {
+      "value": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
+      "efforts": ["low", "medium", "high"]
     },
     {
       "value": "gemini-4-hydrogen",
@@ -13,18 +18,6 @@
     }
   ],
   "left_out": [
-    {
-      "value": "gemini-4-argon",
-      "label": "Gemini 4 Argon",
-      "efforts": ["low", "medium", "high"],
-      "reason": "Gemini 4 Neon is its stronger successor."
-    },
-    {
-      "value": "gemini-3.8-flash",
-      "label": "Gemini 3.8 Flash",
-      "efforts": ["low", "medium", "high"],
-      "reason": "Gemini 4 Hydrogen, Gemini 4's fast, cheap model, does its job better."
-    },
     {
       "value": "claude-opus-5-5",
       "label": "Claude Opus 5.5",
@@ -38,22 +31,48 @@
       "reason": "Claude models run better as Claude Code agents, which Switchboard can fork, compact and pin."
     },
     {
-      "value": "gpt-oss-120b",
-      "label": "GPT-OSS 120B",
-      "efforts": ["medium"],
-      "reason": "The picker offers only current Google models, and GPT-OSS 120B is not a Google model."
-    },
-    {
       "value": "gemini-pro-orchestrator-neon",
       "label": "Orchestrator (Neon)",
       "efforts": null,
       "reason": "It takes no effort level, so it does not fit the picker's model-plus-effort shape."
     },
     {
-      "value": "gemini-pro-orchestrator-g1-pro",
+      "value": "gemini-pro-orchestrator",
+      "label": "Orchestrator (Carbon)",
+      "efforts": null,
+      "reason": "It takes no effort level, so it does not fit the picker's model-plus-effort shape."
+    },
+    {
+      "value": "gemini-pro-orchestrator-argon",
       "label": "Orchestrator (Argon)",
       "efforts": null,
       "reason": "It takes no effort level, so it does not fit the picker's model-plus-effort shape."
+    }
+  ],
+  "retired": [
+    {
+      "value": "gemini-4-argon",
+      "label": "Gemini 4 Argon",
+      "efforts": ["low", "medium", "high"],
+      "reason": "agy stopped listing it by 2026-12-03 and refuses it as an unknown model."
+    },
+    {
+      "value": "gemini-3.8-flash",
+      "label": "Gemini 3.8 Flash",
+      "efforts": ["low", "medium", "high"],
+      "reason": "agy stopped listing it by 2026-12-03 and refuses it as an unknown model."
+    },
+    {
+      "value": "gpt-oss-120b",
+      "label": "GPT-OSS 120B",
+      "efforts": ["medium"],
+      "reason": "agy stopped listing it by 2026-12-03 and refuses it as an unknown model."
+    },
+    {
+      "value": "gemini-pro-orchestrator-g1-pro",
+      "label": "Orchestrator (Argon)",
+      "efforts": null,
+      "reason": "agy stopped listing it by 2026-12-03 and refuses it as an unknown model; agy now lists Orchestrator (Argon) as gemini-pro-orchestrator-argon."
     }
   ]
 }

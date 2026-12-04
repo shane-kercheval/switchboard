@@ -2,7 +2,7 @@
  * Stand-in Antigravity models for tests that need a kind of model rather than
  * a particular one: two that take low, medium and high, one that takes only
  * medium, and one that takes no effort at all, plus one left out of the
- * pickers that takes low, medium and high. Google adds and retires
+ * pickers and one retired, each taking low, medium and high. Google adds and retires
  * Antigravity models without a CLI release, and tests that used real models as
  * examples had to be rewritten each time. Real ids belong only in tests about
  * the built-in defaults.
@@ -34,8 +34,21 @@ export const STAND_IN_LEFT_OUT_ANTIGRAVITY_MODELS = [
   },
 ];
 
+export const STAND_IN_RETIRED_ANTIGRAVITY_MODELS = [
+  {
+    value: "retired-table-model",
+    label: "Retired Table Model",
+    efforts: ["low", "medium", "high"],
+    reason: "A stand-in for a model agy no longer accepts.",
+  },
+];
+
 type ModelTableModule = {
-  default: { models: readonly unknown[]; left_out: readonly unknown[] };
+  default: {
+    models: readonly unknown[];
+    left_out: readonly unknown[];
+    retired: readonly unknown[];
+  };
 };
 
 /** The real model table with the stand-ins appended after each list's own models. */
@@ -47,6 +60,7 @@ export async function withStandIns(importOriginal: <T>() => Promise<T>): Promise
       ...actual.default,
       models: [...actual.default.models, ...STAND_IN_ANTIGRAVITY_MODELS],
       left_out: [...actual.default.left_out, ...STAND_IN_LEFT_OUT_ANTIGRAVITY_MODELS],
+      retired: [...actual.default.retired, ...STAND_IN_RETIRED_ANTIGRAVITY_MODELS],
     },
   };
 }

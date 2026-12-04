@@ -1406,6 +1406,30 @@ describe("Sidebar", () => {
     });
   });
 
+  // Real ids on purpose: this pins Carbon's table entry, which lacks the
+  // `xhigh` that Neon and Hydrogen take, against the switch rule.
+  it("moves a Neon agent at XHigh to a level Carbon takes when it switches to Carbon", async () => {
+    const state = await loadState();
+    const agent: AgentRecord = {
+      ...ANTIGRAVITY_AGENT,
+      model: "gemini-4-neon",
+      effort: "xhigh",
+      model_choices: ["gemini-4-neon", "gemini-4-carbon"],
+      effort_choices: ["high", "xhigh"],
+    };
+    await state.registerAgent(agent);
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+
+    const modelChip = screen.getByTestId("agent-model-chip");
+    expect(modelChip).toHaveAccessibleName(/Switch to Gemini 4 Carbon — effort becomes High/);
+    await fireEvent.click(modelChip);
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(agent.id, {
+      model: "gemini-4-carbon",
+      effort: "high",
+    });
+  });
+
   it("names an agent's left-out Antigravity model and disables levels it lacks", async () => {
     const state = await loadState();
     const agent: AgentRecord = {

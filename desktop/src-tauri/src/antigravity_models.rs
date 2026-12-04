@@ -3,11 +3,13 @@
 //! The table is `desktop/src/lib/antigravityModels.json`. The frontend reads it
 //! for the model and effort pickers, and these tests read the same file, so
 //! there is one list and nothing here can drift from what the window offers.
-//! The file holds the models the pickers offer and the models left out on
-//! purpose. Google adds and retires Antigravity models without a CLI release,
-//! so the live test compares the two lists together with `agy`'s own list: a
-//! model Google adds or retires fails `make test-live-antigravity` instead of
-//! a user's new agent.
+//! The file holds the models the pickers offer, the models left out on
+//! purpose, and the retired models `agy` no longer accepts, which the window
+//! still names for agents saved on them. Google adds and retires Antigravity
+//! models without a CLI release, so the live test compares the offered and
+//! left-out lists together with `agy`'s own list and checks that `agy` lists no
+//! retired model: a model Google adds, retires or restores fails
+//! `make test-live-antigravity` instead of a user's new agent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -36,6 +38,9 @@ struct Table {
     models: Vec<TableModel>,
     /// Models `agy` lists that Switchboard leaves out on purpose.
     left_out: Vec<LeftOutModel>,
+    /// Models `agy` no longer lists or accepts. The window keeps their labels
+    /// for agents saved on them.
+    retired: Vec<LeftOutModel>,
 }
 
 #[derive(Deserialize)]
@@ -66,8 +71,8 @@ fn as_catalog<'a>(models: impl IntoIterator<Item = &'a TableModel>) -> Catalog {
         .collect()
 }
 
-/// The offered and the left-out models together: every model the table
-/// accounts for, which is what must equal `agy`'s list.
+/// The offered and the left-out models together: every model `agy` should
+/// list, which is what must equal `agy`'s list.
 fn table() -> Catalog {
     let table = parsed_table();
     as_catalog(
@@ -156,6 +161,20 @@ fn differences(table: &Catalog, cli: &Catalog) -> Vec<String> {
     lines
 }
 
+/// The retired models `cli` lists again, one line each.
+fn restored(retired: &[LeftOutModel], cli: &Catalog) -> Vec<String> {
+    retired
+        .iter()
+        .filter(|retired| cli.contains_key(&retired.model.value))
+        .map(|retired| {
+            format!(
+                "{}: retired in the table, but agy lists it again",
+                retired.model.value
+            )
+        })
+        .collect()
+}
+
 fn catalog(entries: &[(&str, Option<&[&str]>)]) -> Catalog {
     entries
         .iter()
@@ -214,15 +233,34 @@ fn every_difference_names_the_model_and_what_changed() {
     assert!(differences(&table, &table).is_empty());
 }
 
+#[test]
+fn a_retired_model_agy_lists_again_is_reported() {
+    let retired = |value: &str| LeftOutModel {
+        model: TableModel {
+            value: value.to_owned(),
+            label: value.to_owned(),
+            efforts: None,
+        },
+        reason: "gone".to_owned(),
+    };
+    let cli = catalog(&[("restored", Some(&["low"])), ("listed", None)]);
+
+    assert_eq!(
+        restored(&[retired("restored"), retired("still-gone")], &cli),
+        ["restored: retired in the table, but agy lists it again"]
+    );
+}
+
 /// The pickers key their buttons by model id, and [`table`] folds the file into
-/// a map, so a repeated id, including one in both lists, would pass the live
+/// a map, so a repeated id, including one in two lists, would pass the live
 /// comparison while breaking the window.
 #[test]
 fn each_model_id_appears_once_in_the_table() {
     let table = parsed_table();
     let mut seen = BTreeSet::new();
     let left_out = table.left_out.iter().map(|left_out| &left_out.model);
-    for model in table.models.iter().chain(left_out) {
+    let retired = table.retired.iter().map(|retired| &retired.model);
+    for model in table.models.iter().chain(left_out).chain(retired) {
         assert!(
             seen.insert(model.value.as_str()),
             "{} appears more than once in antigravityModels.json",
@@ -232,14 +270,15 @@ fn each_model_id_appears_once_in_the_table() {
 }
 
 /// Leaving a model out is a product decision, and the file is where a reader
-/// of the table finds out why.
+/// of the table finds out why and when a retired model went.
 #[test]
-fn every_left_out_model_says_why() {
-    for left_out in parsed_table().left_out {
+fn every_left_out_or_retired_model_says_why() {
+    let table = parsed_table();
+    for entry in table.left_out.iter().chain(&table.retired) {
         assert!(
-            !left_out.reason.trim().is_empty(),
-            "{} is left out of antigravityModels.json with no reason",
-            left_out.model.value
+            !entry.reason.trim().is_empty(),
+            "{} is left out of or retired in antigravityModels.json with no reason",
+            entry.model.value
         );
     }
 }
@@ -292,17 +331,19 @@ fn live_antigravity_model_table_matches_the_cli_model_list() {
             String::from_utf8_lossy(&output.stderr)
         )
     });
-    let differences = differences(&table(), &cli);
+    let mut differences = differences(&table(), &cli);
+    differences.extend(restored(&parsed_table().retired, &cli));
     assert!(
         differences.is_empty(),
         "desktop/src/lib/antigravityModels.json no longer matches agy's model list for the \
          signed-in account. Business and Google Cloud sign-ins can hide models, so before \
-         deleting a model reported missing, confirm it is gone: dispatch it bare with \
-         `agy -p ack --model <id>` and no `--effort` (it then reports `not recognized as a \
-         known model`; with `--effort` agy misreports an unknown model as `--effort is not \
-         supported`), or check from a second account. A model agy newly lists goes in \
-         `models` (offered) or `left_out` (with a reason); which is a product decision. \
-         Then update the file, and any default that names a model agy dropped \
+         moving a model reported missing into `retired`, confirm it is gone: dispatch it bare \
+         with `agy -p ack --model <id>` and no `--effort` (it then reports `not recognized as \
+         a known model`; with `--effort` agy misreports an unknown model as `--effort is not \
+         supported`), or check from a second account. Keep a retired model's label and \
+         levels, so agents saved on it still show them. A model agy newly lists, or lists \
+         again, goes in `models` (offered) or `left_out` (with a reason); which is a product \
+         decision. Then update the file, and any default that names a model agy dropped \
          (DEFAULT_AGENT_SELECTIONS in agentSelection.ts, default_agent_defaults in \
          preferences.rs), and record the change in harness-behavior.md §3.3/§3.4:\n{}",
         differences.join("\n")
@@ -392,8 +433,8 @@ async fn dispatch_ack(
 /// picker label and the level the agent was set to. `agy` announces the pair as
 /// one display name, `Gemini 4 Neon (XHigh)`, and the adapter splits the level
 /// off only when it names a real one, so a level the split does not know, or a
-/// label that drifts from agy's name, shows here. Eight `ack` turns at
-/// agy 1.5.12; every mismatch is collected so one run reports them all.
+/// label that drifts from agy's name, shows here. Eleven `ack` turns since
+/// 2026-12-03; every mismatch is collected so one run reports them all.
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
 #[serial_test::serial(antigravity)]

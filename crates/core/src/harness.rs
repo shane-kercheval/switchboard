@@ -54,7 +54,7 @@ impl HarnessKind {
     /// any level for any model and silently degrades, `agy` validates
     /// client-side before dispatch: a model without an axis *rejects* one, and
     /// the valid set differs by model (Gemini 4 Neon and Hydrogen take low
-    /// through xhigh; GPT-OSS 120B takes only medium). The window's
+    /// through xhigh; Gemini 4 Carbon takes low through high). The window's
     /// pickers always store a level for a model that has them
     /// (`effortIsRequired`); core does not enforce it, so an agent whose effort
     /// was cleared through MCP dispatches a bare model, for which `agy` has

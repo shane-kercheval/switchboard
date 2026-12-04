@@ -39,6 +39,17 @@ const ANTIGRAVITY_MODELS: readonly AntigravityModel[] = antigravityModels.models
 /// level, and a level the model lacks fails the dispatch.
 const ANTIGRAVITY_LEFT_OUT: readonly AntigravityModel[] = antigravityModels.left_out;
 
+/// Models `agy` used to list and now refuses. Every turn on one fails, but an
+/// agent saved on one still shows the model by name, with the levels it had,
+/// until the user picks another.
+const ANTIGRAVITY_RETIRED: readonly AntigravityModel[] = antigravityModels.retired;
+
+/// Every Antigravity model the window can name but does not offer.
+const ANTIGRAVITY_NOT_OFFERED: readonly AntigravityModel[] = [
+  ...ANTIGRAVITY_LEFT_OUT,
+  ...ANTIGRAVITY_RETIRED,
+];
+
 /// Per-harness model options. Every harness has a real list — Antigravity's
 /// arrived with agy 1.1.19, which made `--model` a per-invocation flag.
 export const MODEL_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
@@ -60,7 +71,8 @@ export const MODEL_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
   ],
   /// The `models` list of `antigravityModels.json`: the models `agy` lists
   /// that Switchboard offers. The file's `left_out` list holds the rest, and
-  /// why each is left out. **Effort-bearing models are listed by their base
+  /// why each is left out; its `retired` list holds models `agy` no longer
+  /// accepts. **Effort-bearing models are listed by their base
   /// slug**, not the effort-folded variant `agy models` prints
   /// (`gemini-4-neon`, not `gemini-4-neon-high`): the folded form conflicts
   /// with `--effort`, and the two-control shape is what matches every other
@@ -86,15 +98,15 @@ export const MODEL_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
   antigravity: ANTIGRAVITY_MODELS.map(({ label, value }) => ({ label, value })),
 };
 
-/// Display label for a model value: the picker's own label, else a left-out
-/// Antigravity model's label, else the value itself (a model in neither list,
-/// such as one Google retired).
+/// Display label for a model value: the picker's own label, else a left-out or
+/// retired Antigravity model's label, else the value itself (a model the table
+/// does not know, such as one retired before the table kept retired models).
 export function modelLabel(harness: HarnessKind, value: string): string {
   const offered = MODEL_OPTIONS[harness].find((option) => option.value === value);
   if (offered !== undefined) return offered.label;
   if (harness === "antigravity") {
-    const leftOut = ANTIGRAVITY_LEFT_OUT.find((model) => model.value === value);
-    if (leftOut !== undefined) return leftOut.label;
+    const notOffered = ANTIGRAVITY_NOT_OFFERED.find((model) => model.value === value);
+    if (notOffered !== undefined) return notOffered.label;
   }
   return value;
 }
@@ -146,20 +158,20 @@ export const EFFORT_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
   ],
 };
 
-/// Antigravity effort levels **per model**, for the offered and the left-out
-/// models alike. `agy` validates the pair client-side before dispatch, so a
-/// wrong entry fails loudly and quota-free with the CLI naming the valid set,
-/// unlike Claude, which silently degrades.
+/// Antigravity effort levels **per model**, for the offered, left-out and
+/// retired models alike. `agy` validates the pair client-side before dispatch,
+/// so a wrong entry fails loudly and quota-free with the CLI naming the valid
+/// set, unlike Claude, which silently degrades.
 ///
-/// The sets differ per model (Neon and Hydrogen take `xhigh`, Argon stops at
-/// `high`, GPT-OSS takes only `medium`, and the orchestrators take none), which
-/// is why this is a per-model map rather than one list. `null` explicitly means
-/// no effort axis; absence means a model in neither list, whose persisted
-/// effort must survive. A single-valued entry renders as one already-selected
-/// option, which states what the turn will run at, so the picker and the turn
-/// footer describe the model the same way.
+/// The sets differ per model (Neon and Hydrogen take `xhigh`, Carbon stops at
+/// `high`, the retired GPT-OSS took only `medium`, and the orchestrators take
+/// none), which is why this is a per-model map rather than one list. `null`
+/// explicitly means no effort axis; absence means a model the table does not
+/// know, whose persisted effort must survive. A single-valued entry renders as
+/// one already-selected option, which states what the turn will run at, so the
+/// picker and the turn footer describe the model the same way.
 const ANTIGRAVITY_MODEL_EFFORTS: Record<string, readonly string[] | null> = Object.fromEntries(
-  [...ANTIGRAVITY_MODELS, ...ANTIGRAVITY_LEFT_OUT].map(({ value, efforts }) => [value, efforts]),
+  [...ANTIGRAVITY_MODELS, ...ANTIGRAVITY_NOT_OFFERED].map(({ value, efforts }) => [value, efforts]),
 );
 
 export type EffortSupport =

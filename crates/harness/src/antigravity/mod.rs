@@ -1104,8 +1104,8 @@ async fn run_producer(ctx: ProducerCtx) {
     // 1. **First-turn missed capture** — a very fast turn can break on
     //    `stdout_eof && exited` before a correlate tick ran. Without this the
     //    UUID is never persisted and the agent is silently unresumable.
-    // 2. **Stale-resume fork-and-heal** — when a resume's `--conversation`
-    //    UUID no longer exists server-side, `agy` prints "conversation not
+    // 2. **Stale-resume fork-and-heal** (agy before 1.5.20) — when a resume's
+    //    `--conversation` UUID no longer exists, `agy` prints "conversation not
     //    found", mints a *fresh* conversation under a new `brain/<uuid>/`, and
     //    answers. The in-loop tail was pointed at the stale dir (no records),
     //    so we re-correlate the new dir (the stale one is filtered by the
@@ -1117,7 +1117,20 @@ async fn run_producer(ctx: ProducerCtx) {
     // log loudly. Surfacing that to the user would need a non-fatal warning
     // event the wire vocabulary doesn't have — out of scope here. The turn
     // still completed (a real answer streamed), so it is not failed.
-    let resume_forked = is_resume && conversation_not_found(&stdout_buf, &stderr_tail);
+    //
+    // agy 1.5.20 and later refuse such a resume instead of forking, and a
+    // refusal must not reach the recapture: no conversation was made, so the
+    // brain-dir fallback could only bind another dispatch's conversation.
+    let resume_refused = stream_result.as_ref().is_some_and(|result| {
+        !result.succeeded
+            && result
+                .error
+                .as_deref()
+                .and_then(refused_conversation)
+                .is_some()
+    });
+    let resume_forked =
+        is_resume && !resume_refused && conversation_not_found(&stdout_buf, &stderr_tail);
     // On a confirmed fork, prefer the id the control stream itself reported
     // when it differs from the one we resumed — that is a direct statement of
     // the replacement, where the fallbacks below infer it from a
@@ -1750,9 +1763,10 @@ struct OutcomeSignals {
 
 /// True if a line reports the resume target conversation was not found
 /// (`Warning: conversation "<uuid>" not found.`). Drives the producer's
-/// fork-and-heal recapture path on resume — it does **not** fail the turn
-/// (`agy` produced a real answer in a fresh conversation; we heal the
-/// registry locator to the new id so future turns continue it).
+/// fork-and-heal recapture path on resume for `agy` before 1.5.20 — it does
+/// **not** fail the turn (`agy` produced a real answer in a fresh
+/// conversation; we heal the registry locator to the new id so future turns
+/// continue it).
 fn is_conversation_not_found(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("conversation") && l.contains("not found")
@@ -1769,6 +1783,29 @@ fn conversation_not_found(stdout_lines: &[String], stderr_tail: &Mutex<VecDeque<
     stderr_tail
         .lock()
         .is_ok_and(|buf| buf.iter().any(|l| is_conversation_not_found(l)))
+}
+
+/// The conversation id in `agy`'s refusal to resume a conversation it does not
+/// have: a stream `result.error` of exactly `conversation "<uuid>" not found`
+/// (agy 1.5.20 and later, probed @ 1.5.24; exit 1, no model call, no new
+/// conversation). `None` for any other error.
+fn refused_conversation(error: &str) -> Option<Uuid> {
+    let id = error
+        .trim()
+        .strip_prefix("conversation \"")?
+        .strip_suffix("\" not found")?;
+    Uuid::parse_str(id).ok()
+}
+
+/// The failure message for a resume `agy` refused because it no longer has
+/// the conversation. The agent keeps its conversation id, so every later send
+/// fails the same way; the message says how to go on.
+fn conversation_gone_message(agy_error: &str) -> String {
+    format!(
+        "Antigravity no longer has this agent's conversation ({agy_error}), so the agent \
+         cannot continue it. It may have been deleted, for example with `agy conversations \
+         clean`. Add a new Antigravity agent to start a new conversation."
+    )
 }
 
 /// Scan a per-dispatch `agy` CLI log for the first RPC/status error line —
@@ -1922,9 +1959,11 @@ fn extract_rpc_descriptive_tail(detail: &str) -> String {
 /// fork-can't-heal). The producer gives the post-exit drain a bounded retry
 /// first, so this can't misfire on a normal flush lag.
 ///
-/// Stale-resume (conversation-not-found) is intentionally **not** a failure
-/// here — the producer heals it (recaptures the forked conversation, whose
-/// transcript carries the terminal answer) and the turn completes.
+/// Stale-resume (conversation-not-found) on `agy` before 1.5.20 is
+/// intentionally **not** a failure here — the producer heals it (recaptures
+/// the forked conversation, whose transcript carries the terminal answer) and
+/// the turn completes. 1.5.20 and later refuse the resume, and that stream
+/// failure gets an authored message saying how to go on.
 ///
 /// `stream_result` is the terminal `result` event when `agy` emitted one. It
 /// is the most direct statement of what happened, so a failure there wins over
@@ -2035,6 +2074,8 @@ fn classify_outcome(
                 FailureKind::AuthFailure,
                 ANTIGRAVITY_AUTH_MESSAGE.to_owned(),
             )
+        } else if refused_conversation(error).is_some() {
+            (FailureKind::HarnessError, conversation_gone_message(error))
         } else {
             (FailureKind::HarnessError, error.to_owned())
         };
@@ -2937,6 +2978,26 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
         assert!(is_conversation_not_found("CONVERSATION NOT FOUND"));
         assert!(!is_conversation_not_found("ack"));
         assert!(!is_conversation_not_found("Error: empty prompt."));
+    }
+
+    /// Only `agy`'s exact refusal shape names a refused conversation; the
+    /// older fork warning and other errors that mention a conversation do not.
+    #[test]
+    fn refused_conversation_reads_only_the_exact_refusal() {
+        let id = Uuid::parse_str("3f1b2c4d-0000-4000-8000-000000000001").unwrap();
+        assert_eq!(
+            refused_conversation("conversation \"3f1b2c4d-0000-4000-8000-000000000001\" not found"),
+            Some(id)
+        );
+        for other in [
+            "Warning: conversation \"3f1b2c4d-0000-4000-8000-000000000001\" not found.",
+            "error: conversation \"3f1b2c4d-0000-4000-8000-000000000001\" not found",
+            "conversation \"abc\" not found",
+            "conversation not found",
+            "interrupted",
+        ] {
+            assert_eq!(refused_conversation(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -1290,6 +1290,63 @@ async fn stream_init_heals_a_forked_resume_without_the_log_line() {
     );
 }
 
+/// `agy` 1.5.20 and later refuse a `--conversation` they no longer have
+/// (probed @ 1.5.24): the stream's `result` fails with `conversation "<id>"
+/// not found`, the same line goes to stderr, `agy` exits 1, and no
+/// conversation is made. The turn fails with a message saying how to go on,
+/// and the agent's conversation id is left alone.
+///
+/// The fake also leaves another conversation in the brain dir whose
+/// `USER_INPUT` echoes this prompt and whose id is in no log, as a fan-out's
+/// first turn on another agent would. The stderr line matches the pre-1.5.20
+/// fork warning, so treating the refusal as a fork would bind that
+/// conversation through the brain-dir fallback.
+#[tokio::test]
+async fn a_refused_resume_fails_with_guidance_and_keeps_the_conversation_id() {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    let gone = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let agent = agy_agent_resuming(gone);
+    let refusal = format!("conversation \"{gone}\" not found");
+
+    write_script(
+        cwd.path(),
+        &json!({
+            "conversation_uuid": other.to_string(),
+            "suppress_conversation_log": true,
+            "records": [
+                {"json": user_record("hi", "2026-12-04T16:14:08Z"), "delay_ms": 0},
+            ],
+            "stream": [result_event("ERROR", Some(&refusal))],
+            "stderr": [drip(&format!("error: {refusal}"), 0)],
+            "exit_code": 1,
+        }),
+    );
+
+    let events = dispatch(&adapter, &agent, cwd.path(), "hi").await;
+    assert_eq!(
+        captured_uuid(&events),
+        None,
+        "a refusal makes no conversation to capture"
+    );
+    match outcome(&events) {
+        TurnOutcome::Failed {
+            kind: FailureKind::HarnessError,
+            message,
+        } => assert_eq!(
+            message,
+            &format!(
+                "Antigravity no longer has this agent's conversation ({refusal}), so the agent \
+                 cannot continue it. It may have been deleted, for example with `agy \
+                 conversations clean`. Add a new Antigravity agent to start a new conversation."
+            )
+        ),
+        other => panic!("expected HarnessError, got {other:?}"),
+    }
+}
+
 /// The reason the stream is load-bearing rather than a nicety: agy 1.1.19
 /// writes **no transcript record** for a tool call it rejects, so the tool
 /// would otherwise stay pending forever and a later tool's result would

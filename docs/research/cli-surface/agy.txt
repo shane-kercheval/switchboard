@@ -1,4 +1,4 @@
-version: 1.5.13
+version: 1.5.24
 
 ===== agy --help
 Usage of agy:
@@ -24,8 +24,10 @@ Usage of agy:
   --project                       Project ID or project name for the current CLI session
   --prompt                        Alias for --print
   --prompt-interactive            Run an initial prompt interactively and continue the session
+  -r                              Short alias for --conversation
   --remote-agent                  Run this session's conversations using remote agents; --project then names a remote project by ID or name, otherwise they open in this machine's default remote project
   --remote-control                Create a remote connection for the CLI session on start up
+  --resume                        Alias for --conversation
   --sandbox                       Run in a sandbox with terminal restrictions enabled
   --settings                      Settings for this session only, never saved: a JSON object of settings.json keys, inline or as a file path
 
@@ -34,6 +36,7 @@ Available subcommands:
   agent           List available agents
   agents          List available agents
   changelog       Show changelog and release notes
+  conversations   Manage saved conversations (list, clean, compact)
   help            Show help for subcommands
   install         Configure environment paths and shell settings
   mcp             Manage MCP servers (add, remove, list, enable, disable)
@@ -43,6 +46,7 @@ Available subcommands:
   plugins         Alias for plugin
   remote-control  Manage the remote-control background daemon (start, status, stop)
   update          Update CLI
+  usage           Show account quota usage
 
 ===== agy help acp
 Usage: agy acp [flags]
@@ -104,6 +108,56 @@ Show changelog and release notes
 Flags:
   -h      Show help
   --help  Show help
+
+===== agy help conversations
+Usage: agy conversations <subcommand> [flags] [args]
+
+Available subcommands:
+  list     List saved conversations and disk usage
+  clean    Delete old or specific saved conversations
+  compact  Shrink idle conversations, keeping the originals as backups
+
+Run "agy conversations <subcommand> --help" for flags and examples.
+
+===== agy conversations list --help
+Usage: agy conversations list [flags]
+
+List saved conversations and disk usage
+
+Flags:
+  -h       Show help
+  --help   Show help
+  --limit  Maximum conversations to show (0 for all) (default 20)
+  --sort   Sort order: size or age (default size)
+
+===== agy conversations clean --help
+Usage: agy conversations clean [flags] [id...]
+
+Delete old or specific saved conversations
+
+Flags:
+  --dry-run      Preview matched conversations without modifying disk
+  -h             Show help
+  --help         Show help
+  --keep-recent  Always keep the N most recently modified conversations (default 0)
+  --min-size     Match conversations at least this size (e.g. 50MB, 1GB)
+  --older-than   Match conversations older than duration (e.g. 30d, 2w, 24h)
+  -y             Short alias for --yes
+  --yes          Skip confirmation prompt
+
+===== agy conversations compact --help
+Usage: agy conversations compact [flags] [id...]
+
+Shrink idle conversations, keeping the originals as backups
+
+Flags:
+  --delete-backups  Delete pre-compact backups (all, or only the given IDs)
+  --dry-run         Preview matched conversations without modifying disk
+  -h                Show help
+  --help            Show help
+  --undo            Restore the given conversations from their pre-compact backups
+  -y                Short alias for --yes
+  --yes             Skip confirmation prompt
 
 ===== agy help install
 Usage: agy install [flags]
@@ -289,6 +343,17 @@ Flags:
 
 ===== agy help update
 Usage of update:
+
+===== agy help usage
+Usage: agy usage [flags]
+
+Show account quota usage
+
+Flags:
+  -h               Show help
+  --help           Show help
+  --json           Shorthand for --output-format json
+  --output-format  Output format (text, json, stream-json)
 
 ===== agy slash commands (/help)
 /agents	List available custom agents

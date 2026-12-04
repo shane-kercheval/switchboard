@@ -11,6 +11,7 @@ use std::path::Path;
 use futures::StreamExt;
 use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
+use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, CODEX_FORK_TIMEOUT, ClaudeCodeAdapter, CodexAdapter,
     CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, FailureKind,
@@ -3932,6 +3933,50 @@ async fn live_antigravity_resume_reuses_session() {
     );
 }
 
+/// `agy` 1.5.20 and later refuse a `--conversation` they do not have, where
+/// older `agy` forked a new conversation. The adapter matches the refusal's
+/// exact text, `conversation "<id>" not found`, so this fails if `agy` rewords
+/// it. The refusal comes before any model call.
+#[tokio::test]
+#[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_resume_of_a_missing_conversation_fails_with_guidance() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let missing = Uuid::now_v7();
+    let agent = AgentRecord {
+        session_locator: Some(SessionLocator::Uuid(missing)),
+        ..live_antigravity_agent()
+    };
+    let events = antigravity_live_turn(
+        &AntigravityAdapter::new(),
+        &agent,
+        tmp.path(),
+        "Reply with the single word 'ack' and nothing else.",
+        Uuid::now_v7(),
+        RetryPolicy::Never,
+    )
+    .await;
+
+    let refusal = format!("conversation \"{missing}\" not found");
+    let outcome = events.iter().find_map(|event| match event {
+        AdapterEvent::TurnEnd { outcome, .. } => Some(outcome),
+        _ => None,
+    });
+    assert!(
+        matches!(
+            outcome,
+            Some(TurnOutcome::Failed { kind: FailureKind::HarnessError, message })
+                if message.contains(&refusal) && message.contains("Add a new Antigravity agent")
+        ),
+        "expected the refusal with guidance; events: {events:?}"
+    );
+    assert_eq!(
+        antigravity_capture(&events),
+        None,
+        "a refused resume makes no conversation to capture; events: {events:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
@@ -5653,6 +5698,94 @@ async fn live_antigravity_cancel_ends_a_command_moved_to_the_background() {
     assert!(
         !finished,
         "the command ran on after the Stop and touched its marker"
+    );
+}
+
+/// A Stop during a foreground command must reopen with the call failed.
+/// `agy` 1.5.22 and later save the stopped call's result with status
+/// `CANCELED` and no `error`; older `agy` saved no result, and the call
+/// reopened as failed only through the missing-result fallback, which the
+/// output check rules out.
+#[tokio::test]
+#[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_stopped_command_reopens_as_failed() {
+    let cwd = tempfile::TempDir::new().unwrap();
+    let agent = live_antigravity_agent();
+    let prompt = "Use the run_command tool to run exactly this command, with WaitMsBeforeAsync \
+                  set to 10000: sleep 20\nThen reply with the single word ack.";
+    let token = tokio_util::sync::CancellationToken::new();
+    let options = DispatchOptions {
+        cancel_token: token.clone(),
+        ..Default::default()
+    };
+    let mut stream = AntigravityAdapter::new()
+        .dispatch(&agent, cwd.path(), prompt, Uuid::now_v7(), options)
+        .await
+        .expect("dispatch should succeed with real agy");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let collector = tokio::spawn(async move {
+        let mut events = Vec::new();
+        let mut started_tx = Some(started_tx);
+        while let Some(event) = stream.next().await {
+            if let AdapterEvent::ToolStarted { name, input, .. } = &event
+                && name == "run_command"
+                && input.to_string().contains("sleep 20")
+                && let Some(started) = started_tx.take()
+            {
+                let _ = started.send(());
+            }
+            events.push(event);
+        }
+        events
+    });
+
+    let started = tokio::time::timeout(std::time::Duration::from_mins(2), started_rx).await;
+    if !matches!(started, Ok(Ok(()))) {
+        token.cancel();
+        let events = collector.await.unwrap();
+        panic!("the model never ran the command, so this run tested nothing; events: {events:?}");
+    }
+    // The command sleeps 20 s and `agy` waits 10 s before moving it to the
+    // background, so at 3 s it still runs in the foreground.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    token.cancel();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), collector)
+        .await
+        .expect("the stopped turn ended within 30 s")
+        .unwrap();
+
+    let conversation_id = antigravity_capture(&events).expect("captured conversation id");
+    let reopened =
+        load_antigravity_transcript(&home_dir(), cwd.path(), Some(conversation_id), agent.id)
+            .expect("reopen");
+    let calls: Vec<(Option<&str>, Option<bool>)> = reopened
+        .turns
+        .iter()
+        .filter_map(|turn| match turn {
+            Turn::Agent { items, .. } => Some(items),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|item| match item {
+            TurnItem::Tool {
+                name,
+                output,
+                is_error,
+                ..
+            } if name == "run_command" => Some((output.as_deref(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    let [(Some(output), Some(true))] = calls.as_slice() else {
+        panic!(
+            "expected one run_command call reopened as failed; calls: {calls:?}; events: \
+             {events:?}"
+        );
+    };
+    assert_ne!(
+        *output, MISSING_TOOL_RESULT_OUTPUT,
+        "agy saved no result for the stopped call; events: {events:?}"
     );
 }
 

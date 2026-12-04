@@ -1125,8 +1125,90 @@ mod tests {
         assert!(transcript.warnings.is_empty(), "{:?}", transcript.warnings);
     }
 
-    /// Synthetic, a shape no transcript has shown: each listed failure status
-    /// with no reason (`error` missing, empty or blank). Reopening must show
+    /// Captured @ agy 1.5.24 (2026-12-04, Gemini 4 Neon at low effort, the
+    /// adapter's dispatch flags, compact transcript; the prompt's metadata is
+    /// left out): Stop 3 seconds into `sleep 20`. `agy` writes the call's
+    /// result `status:"CANCELED"` with no `error` (1.5.21 and older wrote
+    /// none), and reopening shows the call as failed with that text.
+    #[test]
+    fn a_stopped_command_reopens_as_failed() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T16:16:36Z","content":"<USER_REQUEST>\nUse your run_command tool to run exactly: sleep 20 ; then reply with only the word done.\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T16:16:36Z","model":"gemini-4-neon-low","input_tokens":11105,"cache_read_tokens":0,"output_tokens":164,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"sleep 20\"","WaitMsBeforeAsync":"10000","toolSummary":"\"Sleep for 20 seconds\""}}]}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"CANCELED","created_at":"2026-12-04T16:16:39Z","content":"Created At: 2026-12-04T10:16:39-06:00\nCompleted At: 2026-12-04T10:16:43-06:00\nStep was canceled"}"#,
+            "\n",
+        );
+
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+
+        assert!(transcript.warnings.is_empty(), "{:?}", transcript.warnings);
+        let tools: Vec<(&str, &str, bool)> = agent_items(&transcript.turns[1])
+            .iter()
+            .filter_map(|item| match item {
+                TurnItem::Tool {
+                    name,
+                    output: Some(output),
+                    is_error: Some(is_error),
+                    ..
+                } => Some((name.as_str(), output.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![(
+                "run_command",
+                "Created At: 2026-12-04T10:16:39-06:00\nCompleted At: 2026-12-04T10:16:43-06:00\nStep was canceled",
+                true,
+            )]
+        );
+    }
+
+    /// Captured @ agy 1.5.24 (2026-12-04, Gemini 4 Neon at low effort, the
+    /// adapter's dispatch flags, compact transcript; `content` and `thinking`
+    /// cut short): Stop while the model was writing its reply. `agy` writes the
+    /// partial reply `status:"CANCELED"` (1.5.21 and older wrote nothing), and
+    /// reopening shows it as the turn's reply. The journal's cancelled marker
+    /// follows it, as `system-design.md` §7 example 5 describes.
+    #[test]
+    fn a_stopped_reply_reopens_with_its_partial_text() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T16:20:40Z","content":"<USER_REQUEST>\nWithout using any tools, write a 700-word essay about rivers.\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-12-04T16:20:47Z","model":"gemini-4-neon-low","input_tokens":11108,"cache_read_tokens":0,"output_tokens":1398,"content":"Rivers are the arteries of the planet, carrying water, sediment, and nutrients f","thinking":"Request specifies avoiding external tools and generating an "}"#,
+            "\n",
+        );
+
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+
+        assert!(transcript.warnings.is_empty(), "{:?}", transcript.warnings);
+        assert_eq!(transcript.turns.len(), 2);
+        let texts: Vec<(ContentKind, &str)> = agent_items(&transcript.turns[1])
+            .iter()
+            .filter_map(|item| match item {
+                TurnItem::Text { kind, text } => Some((*kind, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                (
+                    ContentKind::Thinking,
+                    "Request specifies avoiding external tools and generating an "
+                ),
+                (
+                    ContentKind::Text,
+                    "Rivers are the arteries of the planet, carrying water, sediment, and nutrients f"
+                ),
+            ]
+        );
+    }
+
+    /// Synthetic: each listed failure status with no reason (`error` missing,
+    /// empty or blank), the way `agy` writes `CANCELED`. Reopening must show
     /// it as failed on the status alone, as the live view does.
     #[test]
     fn a_listed_failure_status_without_an_error_reopens_as_failed() {
@@ -1134,7 +1216,7 @@ mod tests {
         let planner = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-28T22:28:47Z","tool_calls":[{"name":"frobnicate_widget","args":{"x":"1"}}]}"#;
         let answer = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-28T22:28:58Z","content":"ack"}"#;
         let mut verdicts = Vec::new();
-        for status in ["FAILED", "ERROR", "INVALID"] {
+        for status in ["FAILED", "ERROR", "INVALID", "CANCELED", "INTERRUPTED"] {
             for error in [None, Some(""), Some("  ")] {
                 let error_field = match error {
                     Some(text) => format!(r#","error":"{text}""#),

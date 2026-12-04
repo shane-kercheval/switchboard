@@ -120,6 +120,12 @@ impl TranscriptRecord {
     ///   check spelling`) or a `run_command` with no arguments (`invalid
     ///   arguments:` and a list of the missing properties). The stream reports
     ///   the same step `state:"ERROR"`.
+    /// - 1.5.22 (probed @ 1.5.24): a call stopped while it runs, as by
+    ///   Switchboard's Stop, as a `MODEL` result with `status:"CANCELED"`, the
+    ///   text `Step was canceled` and no `error`. Older `agy` wrote no record,
+    ///   and the reopened call closed as failed for lack of a result. The
+    ///   changelog names interrupted steps as well, so `INTERRUPTED` counts too
+    ///   (unprobed).
     ///
     /// **A non-empty `error` is a failure whatever the status**, so a failure
     /// status `agy` adds later still reads as failed when it gives a reason;
@@ -135,7 +141,10 @@ impl TranscriptRecord {
     pub(crate) fn tool_result_failure(&self) -> ResultFailure {
         ResultFailure {
             structured: self.is_invalid_tool_call_error()
-                || matches!(self.status.as_deref(), Some("FAILED" | "ERROR" | "INVALID"))
+                || matches!(
+                    self.status.as_deref(),
+                    Some("FAILED" | "ERROR" | "INVALID" | "CANCELED" | "INTERRUPTED")
+                )
                 || self
                     .error
                     .as_deref()
@@ -197,8 +206,8 @@ const COMMAND_TOOL: &str = "run_command";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResultFailure {
     /// A failure the record states whatever the tool: `status:"FAILED"`,
-    /// `"ERROR"` or `"INVALID"`, a non-empty `error`, or the 1.1.2
-    /// invalid-tool-call shape.
+    /// `"ERROR"`, `"INVALID"`, `"CANCELED"` or `"INTERRUPTED"`, a non-empty
+    /// `error`, or the 1.1.2 invalid-tool-call shape.
     structured: bool,
     /// The header says a command exited non-zero. A failure only for a
     /// command call.
@@ -1403,6 +1412,29 @@ mod tests {
         r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-10-28T23:00:23Z","content":"Created At: 2026-10-28T17:00:23-06:00\nTool is running as a background task with task id: ee4a8cf1-b893-4085-8408-0978e1e88788/task-2\nTask Description: sleep 25; echo LATE_MARKER\nTask logs are available at: file:///tmp/agyprobe/brain/ee4a8cf1-b893-4085-8408-0978e1e88788/.system_generated/tasks/task-2.log\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other relevant work (if any) or, B) simply update the user with a short message (that you have launched the command and will wait for it to finish) and end the turn.\n DO NOTHING ELSE."}"#,
     ];
 
+    /// Captured @ agy 1.5.24 (2026-12-04, Gemini 4 Neon at low effort, the
+    /// adapter's dispatch flags, compact transcript): Stop (SIGTERM) 3 seconds
+    /// into `sleep 20`. The result is written `status:"CANCELED"` with no
+    /// `error`.
+    const STOPPED_COMMAND_1_5_24: [&str; 2] = [
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T16:16:36Z","model":"gemini-4-neon-low","input_tokens":11105,"cache_read_tokens":0,"output_tokens":164,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"sleep 20\"","WaitMsBeforeAsync":"10000","toolSummary":"\"Sleep for 20 seconds\""}}]}"#,
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"CANCELED","created_at":"2026-12-04T16:16:39Z","content":"Created At: 2026-12-04T10:16:39-06:00\nCompleted At: 2026-12-04T10:16:43-06:00\nStep was canceled"}"#,
+    ];
+
+    #[test]
+    fn a_stopped_command_written_canceled_completes_as_failed() {
+        let completions = completions_of(
+            &STOPPED_COMMAND_1_5_24,
+            &mut AntigravityParserState::default(),
+        );
+
+        assert_eq!(completions.len(), 1, "{completions:?}");
+        let (id, output, is_error) = &completions[0];
+        assert_eq!(id, "1:0:run_command");
+        assert!(*is_error, "a canceled call did not succeed");
+        assert!(output.ends_with("Step was canceled"), "{output}");
+    }
+
     #[test]
     fn a_result_with_an_unlisted_status_and_an_error_completes_as_failed() {
         let completions = completions_of(
@@ -1421,13 +1453,13 @@ mod tests {
         );
     }
 
-    /// Synthetic, a shape no transcript has shown: each listed failure status
-    /// with no reason (`error` missing, empty or blank). The status alone must
+    /// Synthetic: each listed failure status with no reason (`error` missing,
+    /// empty or blank), the way `agy` writes `CANCELED`. The status alone must
     /// make it a failure, so a rule that read only `error` fails here.
     #[test]
     fn a_listed_failure_status_without_an_error_completes_as_failed() {
         let mut verdicts = Vec::new();
-        for status in ["FAILED", "ERROR", "INVALID"] {
+        for status in ["FAILED", "ERROR", "INVALID", "CANCELED", "INTERRUPTED"] {
             for error in [None, Some(""), Some("  ")] {
                 let error_field = match error {
                     Some(text) => format!(r#","error":"{text}""#),

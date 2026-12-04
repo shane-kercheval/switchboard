@@ -308,7 +308,7 @@ describe("resolveModelChange", () => {
     ).toMatchObject({ ok: true, selection: { model: "low-high-model", effort: "low" } });
   });
 
-  it("ranks max above xhigh", () => {
+  it("ranks max above the levels the model takes", () => {
     expect(
       resolveModelChange(
         { ...configured, model: "future-model", effort: "max", effort_choices: ["high", "low"] },

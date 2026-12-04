@@ -258,7 +258,7 @@ describe("resolveModelChange", () => {
     effort_choices: ["high", "medium", "low"],
   });
 
-  it("preserves valid effort and otherwise chooses the first compatible configured effort", () => {
+  it("preserves valid effort and otherwise chooses the nearest compatible configured effort below it", () => {
     expect(resolveModelChange(configured, "antigravity", "other-three-level-model")).toMatchObject({
       ok: true,
       selection: { model: "other-three-level-model", effort: "high" },
@@ -267,19 +267,47 @@ describe("resolveModelChange", () => {
       ok: true,
       selection: { model: "medium-only-model", effort: "medium" },
     });
-    // "First" is in level order, not quick-choice order: `low` before `high`.
+    // "Nearest" is in level order, not quick-choice order: `high`, not the
+    // `low` listed after `xhigh`.
     expect(
       resolveModelChange(
         {
           ...configured,
           model: "future-model",
-          effort: "max",
-          effort_choices: ["max", "high", "low"],
+          effort: "xhigh",
+          effort_choices: ["xhigh", "low", "high", "medium"],
         },
         "antigravity",
         "three-level-model",
       ),
-    ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "low" } });
+    ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "high" } });
+  });
+
+  it("falls back to the lowest compatible configured effort when none is at or below the current one", () => {
+    // Every quick choice medium-only-model accepts is above `low`.
+    expect(
+      resolveModelChange(
+        { ...configured, effort: "low", effort_choices: ["low", "medium", "high"] },
+        "antigravity",
+        "medium-only-model",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "medium-only-model", effort: "medium" } });
+    // No level to measure from: an unset effort, or one the picker doesn't offer.
+    for (const effort of [null, "max"]) {
+      expect(
+        resolveModelChange(
+          {
+            ...configured,
+            model: "future-model",
+            effort,
+            effort_choices: ["high", "low"],
+          },
+          "antigravity",
+          "three-level-model",
+        ),
+        String(effort),
+      ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "low" } });
+    }
   });
 
   it("clears effort only for an explicitly known no-effort model", () => {

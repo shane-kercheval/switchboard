@@ -287,9 +287,15 @@ export function resolveModelChange(
   if (selection.effort !== null && valid.has(selection.effort)) {
     return { ok: true, selection: { ...selection, model } };
   }
-  const effort = EFFORT_OPTIONS.antigravity.find(
-    (option) => valid.has(option.value) && selection.effort_choices.includes(option.value),
-  )?.value;
+  // The nearest accepted quick choice at or below the current level, else the
+  // lowest: a switch to a model that stops at `high` should not drop an `xhigh`
+  // agent to `low`. A level the picker doesn't offer has no rank.
+  const levels = EFFORT_OPTIONS.antigravity.map((option) => option.value);
+  const accepted = levels.filter(
+    (level) => valid.has(level) && selection.effort_choices.includes(level),
+  );
+  const current = selection.effort === null ? -1 : levels.indexOf(selection.effort);
+  const effort = accepted.filter((level) => levels.indexOf(level) <= current).at(-1) ?? accepted[0];
   if (effort === undefined) {
     return {
       ok: false,

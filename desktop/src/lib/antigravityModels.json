@@ -70,7 +70,7 @@
     },
     {
       "value": "gemini-pro-orchestrator-g1-pro",
-      "label": "Orchestrator (Argon)",
+      "label": "Orchestrator (Argon, old id)",
       "efforts": null,
       "reason": "agy stopped listing it by 2026-12-03 and refuses it as an unknown model; agy now lists Orchestrator (Argon) as gemini-pro-orchestrator-argon."
     }

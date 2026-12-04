@@ -37,10 +37,10 @@ struct Table {
     /// The models the pickers offer.
     models: Vec<TableModel>,
     /// Models `agy` lists that Switchboard leaves out on purpose.
-    left_out: Vec<LeftOutModel>,
+    left_out: Vec<NotOfferedModel>,
     /// Models `agy` no longer lists or accepts. The window keeps their labels
     /// for agents saved on them.
-    retired: Vec<LeftOutModel>,
+    retired: Vec<NotOfferedModel>,
 }
 
 #[derive(Deserialize)]
@@ -50,8 +50,9 @@ struct TableModel {
     efforts: Option<Vec<String>>,
 }
 
+/// A left-out or retired model, with why it is not offered.
 #[derive(Deserialize)]
-struct LeftOutModel {
+struct NotOfferedModel {
     #[serde(flatten)]
     model: TableModel,
     reason: String,
@@ -162,7 +163,7 @@ fn differences(table: &Catalog, cli: &Catalog) -> Vec<String> {
 }
 
 /// The retired models `cli` lists again, one line each.
-fn restored(retired: &[LeftOutModel], cli: &Catalog) -> Vec<String> {
+fn restored(retired: &[NotOfferedModel], cli: &Catalog) -> Vec<String> {
     retired
         .iter()
         .filter(|retired| cli.contains_key(&retired.model.value))
@@ -235,7 +236,7 @@ fn every_difference_names_the_model_and_what_changed() {
 
 #[test]
 fn a_retired_model_agy_lists_again_is_reported() {
-    let retired = |value: &str| LeftOutModel {
+    let retired = |value: &str| NotOfferedModel {
         model: TableModel {
             value: value.to_owned(),
             label: value.to_owned(),

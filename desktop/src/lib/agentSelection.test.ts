@@ -129,10 +129,11 @@ describe("Antigravity effort support", () => {
     }
   });
 
-  it("offers every effort level the model table lists, for offered and left-out models", () => {
+  it("offers every effort level the model table lists, for offered, left-out and retired models", () => {
     const models: readonly { value: string; efforts: readonly string[] | null }[] = [
       ...antigravityModels.models,
       ...antigravityModels.left_out,
+      ...antigravityModels.retired,
     ];
     for (const { value, efforts } of models) {
       expect(values(value), value).toEqual(efforts ?? []);
@@ -161,6 +162,20 @@ describe("Antigravity effort support", () => {
     expect(effortIsRequired("antigravity", "left-out-model")).toBe(true);
     expect([...activatableEffortValues(onLeftOut, "antigravity")]).toEqual(["medium"]);
     expect(selectionIsValid({ ...onLeftOut, effort: "xhigh" }, "antigravity")).toBe(false);
+  });
+
+  it("keeps a retired model's levels, so an agent saved on it shows the levels it had", () => {
+    const onRetired = selection({
+      model: "retired-table-model",
+      effort: "medium",
+      model_choices: ["retired-table-model"],
+      effort_choices: ["medium", "xhigh"],
+    });
+    expect(MODEL_OPTIONS.antigravity.map(({ value }) => value)).not.toContain(
+      "retired-table-model",
+    );
+    expect(effortSupportFor("antigravity", "retired-table-model").kind).toBe("known");
+    expect([...activatableEffortValues(onRetired, "antigravity")]).toEqual(["medium"]);
   });
 
   it("requires effort only for known effort-bearing Antigravity models", () => {
@@ -205,6 +220,20 @@ describe("selectionForNewAgent", () => {
     });
   });
 
+  it("starts a default the model lacks on the nearest configured effort below it", () => {
+    expect(
+      selectionForNewAgent(
+        {
+          model_choices: ["low-high-model"],
+          effort_choices: ["low", "medium", "high"],
+          default_model: "low-high-model",
+          default_effort: "medium",
+        },
+        "antigravity",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "low-high-model", effort: "low" } });
+  });
+
   it("resolves an incompatible effort and reports a configuration with no valid choice", () => {
     expect(
       selectionForNewAgent(
@@ -243,7 +272,7 @@ describe("resolveModelChange", () => {
     effort_choices: ["high", "medium", "low"],
   });
 
-  it("preserves valid effort and otherwise chooses the first compatible configured effort", () => {
+  it("preserves valid effort and otherwise chooses the nearest compatible configured effort below it", () => {
     expect(resolveModelChange(configured, "antigravity", "other-three-level-model")).toMatchObject({
       ok: true,
       selection: { model: "other-three-level-model", effort: "high" },
@@ -252,19 +281,68 @@ describe("resolveModelChange", () => {
       ok: true,
       selection: { model: "medium-only-model", effort: "medium" },
     });
-    // "First" is in level order, not quick-choice order: `low` before `high`.
+    // "Nearest" is in level order, not quick-choice order: `high`, not the
+    // `low` listed after `xhigh`.
     expect(
       resolveModelChange(
         {
           ...configured,
           model: "future-model",
-          effort: "max",
-          effort_choices: ["max", "high", "low"],
+          effort: "xhigh",
+          effort_choices: ["xhigh", "low", "high", "medium"],
         },
         "antigravity",
         "three-level-model",
       ),
-    ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "low" } });
+    ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "high" } });
+  });
+
+  it("never picks a configured effort above the current one when a lower one fits", () => {
+    // low-high-model skips `medium`, so `high` is accepted but above the agent.
+    expect(
+      resolveModelChange(
+        { ...configured, effort: "medium", effort_choices: ["low", "medium", "high"] },
+        "antigravity",
+        "low-high-model",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "low-high-model", effort: "low" } });
+  });
+
+  it("ranks max above the levels the model takes", () => {
+    expect(
+      resolveModelChange(
+        { ...configured, model: "future-model", effort: "max", effort_choices: ["high", "low"] },
+        "antigravity",
+        "three-level-model",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "high" } });
+  });
+
+  it("falls back to the lowest compatible configured effort when none is at or below the current one", () => {
+    // Every quick choice medium-only-model accepts is above `low`.
+    expect(
+      resolveModelChange(
+        { ...configured, effort: "low", effort_choices: ["low", "medium", "high"] },
+        "antigravity",
+        "medium-only-model",
+      ),
+    ).toMatchObject({ ok: true, selection: { model: "medium-only-model", effort: "medium" } });
+    // No level to measure from: an unset effort, or one agy does not know.
+    for (const effort of [null, "ultra"]) {
+      expect(
+        resolveModelChange(
+          {
+            ...configured,
+            model: "future-model",
+            effort,
+            effort_choices: ["high", "low"],
+          },
+          "antigravity",
+          "three-level-model",
+        ),
+        String(effort),
+      ).toMatchObject({ ok: true, selection: { model: "three-level-model", effort: "low" } });
+    }
   });
 
   it("clears effort only for an explicitly known no-effort model", () => {
@@ -361,7 +439,11 @@ describe("modelLabel", () => {
     expect(modelLabel("antigravity", "left-out-model")).toBe("Left Out Model");
   });
 
-  it("returns a value in neither list verbatim", () => {
+  it("names a retired Antigravity model by its table label", () => {
+    expect(modelLabel("antigravity", "retired-table-model")).toBe("Retired Table Model");
+  });
+
+  it("returns a value the table does not know verbatim", () => {
     expect(modelLabel("antigravity", "retired-model")).toBe("retired-model");
     expect(modelLabel("codex", "left-out-model")).toBe("left-out-model");
   });

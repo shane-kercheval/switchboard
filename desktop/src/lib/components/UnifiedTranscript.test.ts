@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import type { AgentRecord, ConversationItem, NormalizedEvent } from "$lib/types";
+import type {
+  AgentRecord,
+  ConversationItem,
+  NormalizedEvent,
+  ProjectConversation,
+} from "$lib/types";
 import { HEARTBEAT_TIMEOUT_MS } from "$lib/types";
 import { agentCopy } from "$lib/agentCopy.svelte";
 // Static import so the component-tree transform happens at module collection,
@@ -18,6 +23,7 @@ import {
 import type { Turn } from "$lib/state/index.svelte";
 import { EXPANDED_RECENT_SENDS, INITIAL_WINDOW, REVEAL_BATCH } from "$lib/state/unified";
 import { WORKFLOW_AUTHORING_GUIDE_URL } from "$lib/workflowAuthoring";
+import stoppedAntigravityReply from "../../../tests/fixtures/stopped-antigravity-reply.json";
 
 const listeners = new Map<string, (e: { payload: NormalizedEvent }) => void>();
 vi.mock("@tauri-apps/api/event", () => ({
@@ -1523,27 +1529,55 @@ describe("UnifiedTranscript — standalone cancelled turns", () => {
 
   it("shows no contradictory failed chip on a reopened failed-on-disk cancelled turn", async () => {
     const state = await loadState();
-    // CODEX_AGENT stands in for a harness that persists a killed turn as `failed`.
-    await state.registerAgent(CODEX_AGENT);
-    seedSolo(state, CODEX_AGENT, "failed");
+    const ws = await import("$lib/state/workspace.svelte");
+    const conversation = stoppedAntigravityReply as ProjectConversation;
+    const promptItem = conversation.items[0];
+    const agentId = promptItem?.kind === "user_message" ? promptItem.agent_ids[0] : undefined;
+    if (agentId === undefined) throw new Error("expected a journal prompt with an agent");
+    const agent: AgentRecord = {
+      ...CLAUDE_AGENT,
+      id: agentId,
+      harness: "antigravity",
+    };
+    await state.registerAgent(agent);
+    ws.agentsByProject[PROJECT_ID] = [agent];
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "load_project_conversation" ? conversation : null,
+    );
+    await ws.hydrateProject(PROJECT_ID);
 
-    render(UnifiedTranscript, {
+    const { container } = render(UnifiedTranscript, {
       props: {
         projectId: PROJECT_ID,
-        agents: [CODEX_AGENT],
-        overlay: cancelledOverlay(CODEX_AGENT),
+        agents: [agent],
+        overlay: ws.conversations[PROJECT_ID]?.items,
       },
     });
 
-    expect(screen.getByTestId("outcome-cancelled")).toBeInTheDocument();
+    const prompt = screen.getByText(
+      "Without using any tools, write a 700-word essay about rivers.",
+    );
+    const reply = screen.getByText(
+      "Rivers are the arteries of the planet, carrying water, sediment, and nutrients f",
+    );
+    const cancelled = screen.getByTestId("outcome-cancelled");
+    const agentTurn = reply.closest('[data-testid="turn"]');
+    expect([
+      ...container.querySelectorAll('[data-testid="turn"], [data-testid="turn-outcome"]'),
+    ]).toEqual([
+      prompt.closest('[data-testid="turn"]'),
+      agentTurn,
+      cancelled.closest('[data-testid="turn-outcome"]'),
+    ]);
+    expect(cancelled).toBeInTheDocument();
     expect(screen.queryByTestId("outcome-failed")).toBeNull();
-    // The agent row's own `failed` chip is suppressed — only the marker's
-    // `cancelled` badge remains, no double/contradictory status.
-    const agentTurn = screen
-      .getAllByTestId("turn")
-      .find((el) => el.getAttribute("data-role") === "agent");
-    expect(agentTurn).toBeDefined();
     expect(agentTurn).not.toHaveTextContent(/failed/i);
+    expect(screen.queryByTestId("message-model")).toBeNull();
+
+    await fireEvent.click(screen.getByTestId("thinking-row"));
+    expect(screen.getByTestId("thinking-body")).toHaveTextContent(
+      /^Request specifies avoiding external tools and generating an$/,
+    );
   });
 });
 

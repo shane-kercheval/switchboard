@@ -365,7 +365,7 @@ impl Reconstruction {
                 builder.saw_terminal = true;
                 builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
-            if rec.status.as_deref() == Some("FAILED") {
+            if matches!(rec.status.as_deref(), Some("FAILED" | "CANCELED")) {
                 builder.failed = true;
                 builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
@@ -1147,20 +1147,12 @@ mod tests {
         );
     }
 
-    /// Captured @ agy 1.5.24 (2026-12-04, Gemini 4 Neon at low effort, the
-    /// adapter's dispatch flags, compact transcript; `content` and `thinking`
-    /// cut short): Stop while the model was writing its reply. `agy` writes the
-    /// partial reply `status:"CANCELED"` (1.5.21 and older wrote nothing), and
-    /// reopening shows it as the turn's reply. The journal's cancelled marker
-    /// follows it, as `system-design.md` §7 example 5 describes.
+    /// The `agy` 1.5.24 capture (2026-12-04, Gemini 4 Neon at low effort) records
+    /// Stop during a reply. `content` and `thinking` are shortened in the fixture.
     #[test]
     fn a_stopped_reply_reopens_with_its_partial_text() {
-        let content = concat!(
-            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T16:20:40Z","content":"<USER_REQUEST>\nWithout using any tools, write a 700-word essay about rivers.\n</USER_REQUEST>"}"#,
-            "\n",
-            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-12-04T16:20:47Z","model":"gemini-4-neon-low","input_tokens":11108,"cache_read_tokens":0,"output_tokens":1398,"content":"Rivers are the arteries of the planet, carrying water, sediment, and nutrients f","thinking":"Request specifies avoiding external tools and generating an "}"#,
-            "\n",
-        );
+        let content =
+            include_str!("../../tests/fixtures/antigravity/stopped-reply.transcript.jsonl");
 
         let transcript = parse_antigravity_transcript_content(content, agent_id());
 
@@ -1186,6 +1178,7 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
     }
 
     /// Synthetic: each listed failure status with no reason (`error` missing,

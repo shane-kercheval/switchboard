@@ -5863,23 +5863,10 @@ fn shell_quote_if_needed(token: &str) -> String {
 /// with the project's per-agent harness transcripts (agent-produced content),
 /// ordered by timestamp. The wire contract the unified-view frontend consumes.
 ///
-/// The three rendered kinds in `items` are disjoint by source (system-design
-/// §3 / §7 "Unified history after restart"): user messages come only from the
-/// journal, agent content only from harness files, failed/cancelled markers only
-/// from the journal — so the two sources are never *de-duped* against each other.
-/// They *are* **correlated**: each agent turn is joined to its send by a durable
-/// `hydration_key` (`TurnLink`) where one exists, and positionally otherwise, so
-/// its `send_id` groups it under the right user message (see
-/// `merge_project_conversation`).
-///
-/// **Same-turn `AgentTurn` + `Outcome` overlap is intentional, not duplication.**
-/// A non-completed turn can legitimately produce *both* an
-/// [`ConversationItem::AgentTurn`] with `status: Failed` and (possibly partial)
-/// harness-persisted `items`, *and* a journal-sourced [`ConversationItem::Outcome`]
-/// marker for the *same* `turn_id` (system-design §7). They are complementary:
-/// the `AgentTurn` carries the partial content, the `Outcome` carries the
-/// authoritative non-completed status that annotates it. Consumers render both;
-/// the merge deliberately does not correlate or de-dup across the two sources.
+/// The merge correlates harness replies to journal sends by a durable
+/// `hydration_key` where available, with positional correlation as a fallback.
+/// A matched partial reply and its journal outcome share an agent and `send_id`
+/// even when their `turn_id` values differ, and both items render.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProjectConversation {
     pub items: Vec<ConversationItem>,
@@ -6010,9 +5997,8 @@ pub enum SendCorrelation {
     Positional,
 }
 
-/// The non-completed terminal kinds the journal records. This is where
-/// `cancelled` enters the rendered model — `TurnStatus` (harness-sourced) has
-/// no `Cancelled` because the harness never persists a cancelled turn.
+/// The non-completed terminal kinds the journal records. Cancellation is a
+/// journal outcome, even when the harness file provides partial reply content.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -20158,6 +20144,68 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             warnings: Vec::new(),
             ..LoadedTranscript::default()
         }
+    }
+
+    #[test]
+    fn merge_reopens_a_stopped_antigravity_reply_under_its_send() {
+        let home = TempDir::new().unwrap();
+        let conversation_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let send_id = Uuid::from_u128(3);
+        let journal_turn_id = Uuid::from_u128(4);
+        let path =
+            switchboard_harness::antigravity::paths::transcript_path(home.path(), conversation_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            include_str!(
+                "../../../crates/harness/tests/fixtures/antigravity/stopped-reply.transcript.jsonl"
+            ),
+        )
+        .unwrap();
+        let transcript = switchboard_harness::load_antigravity_transcript(
+            home.path(),
+            home.path(),
+            Some(conversation_id),
+            agent_id,
+        )
+        .unwrap();
+
+        let sent_at = ts("2026-12-04T16:20:40.250Z");
+        let journal = vec![
+            JournalRecord::Send {
+                send_id,
+                turn_id: journal_turn_id,
+                agent_id,
+                prompt: "Without using any tools, write a 700-word essay about rivers.".to_owned(),
+                attachments: Vec::new(),
+                at: sent_at,
+            },
+            JournalRecord::Outcome {
+                send_id,
+                turn_id: journal_turn_id,
+                agent_id,
+                outcome: serde_json::json!({"status": "cancelled", "source": "user"}),
+                started_at: sent_at,
+                ended_at: ts("2026-12-04T16:20:47Z"),
+            },
+        ];
+        let mut merged = merge_project_conversation(journal, vec![(agent_id, transcript, None)]);
+
+        // The loader regenerates turn IDs. Preserve the distinction from the journal ID.
+        if let Some(ConversationItem::AgentTurn { turn_id, .. }) = merged.items.get_mut(2)
+            && *turn_id != journal_turn_id
+        {
+            *turn_id = Uuid::from_u128(5);
+        }
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/stopped-antigravity-reply.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(merged.items).unwrap(),
+            expected["items"]
+        );
     }
 
     #[test]

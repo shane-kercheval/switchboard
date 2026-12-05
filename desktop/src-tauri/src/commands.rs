@@ -8013,33 +8013,10 @@ pub const RECHECK_CAPTURE_WAIT: std::time::Duration =
 /// missing.
 pub const AUTOCREATE_PATH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long the account quota read waits for the login-shell PATH before
-/// giving up and resolving `codex` against whatever is current.
-///
-/// **Waits out a whole capture, unlike every other caller.** The short budgets
-/// elsewhere buy responsiveness for someone who is watching: dispatch must not
-/// hold Send, auto-create must not freeze a non-dismissible modal. Nothing
-/// waits on this read — it is a background meter refresh whose every failure
-/// already collapses to "no reading" — so there is no spinner to keep short and
-/// no reason to answer before the answer exists.
-///
-/// One attempt rather than [`RECHECK_CAPTURE_WAIT`]'s two: that budget doubles
-/// because Recheck *invalidates* first, so an in-flight capture burns its
-/// timeout being superseded before the replacement starts. This one joins the
-/// capture already running.
-///
-/// Derived from the capture budget rather than written as a literal, so it
-/// cannot silently stop covering the worst case when that timeout is bumped.
-///
-/// **Additive to the read's own bound, which is what a caller budgeting against
-/// either constant needs to know.** This wait (~22s) precedes
-/// `ACCOUNT_USAGE_TIMEOUT` (30s) and its teardown tail (~2.5s), so one
-/// `read_codex_account_usage` occupies the frontend's single refresh slot for up
-/// to ~54s rather than the ~32s that constant documents. That is the sum of the
-/// explicitly bounded stages, not an absolute worst case — `resolve_binary` can
-/// still block on filesystem work outside any async timeout. Paid only while a
-/// capture is in flight: once the PATH resolves this returns immediately, so the
-/// typical cost is zero.
+/// Codex and Antigravity can each wait out a login-shell PATH capture because
+/// their window refresh slots are independent and run in the background.
+/// For Codex, PATH capture, the read and teardown can add up to about 54 seconds,
+/// excluding filesystem work during binary lookup.
 pub const ACCOUNT_USAGE_PATH_WAIT: std::time::Duration =
     switchboard_harness::subprocess::capture_attempt_budget();
 

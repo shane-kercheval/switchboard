@@ -48,10 +48,8 @@
   type Row = {
     harness: HarnessKind;
     windows: UsageWindow[];
-    /// The billing escalation, for either harness. Not a window: it says what
-    /// is being charged rather than how full a quota is, and it is drawn beside
-    /// a spent bar rather than instead of one — the bar says the allowance is
-    /// gone, this line says the work is continuing on paid credits.
+    /// Claude and Codex report paid usage separately from exhaustion, so show
+    /// the billing message beside the spent bar without changing the bar.
     overage: CreditsEscalation | null;
     /// Bare reset line for a Claude payload with no window map at all, dated by
     /// the reading it came from. **The one reading-level instant left**, and it is

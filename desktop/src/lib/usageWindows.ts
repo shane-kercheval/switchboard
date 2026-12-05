@@ -188,39 +188,10 @@ export type StoredUsageWindow = {
   turn_id?: TurnId;
 };
 
-/// Whether this harness's readings are **partial**, so each one contributes
-/// windows to a retained set rather than replacing it.
-///
-/// The governing questions are whether a reading is *complete*, and whether its
-/// parts are identifiable from the reading itself:
-///
-/// | Reading | Complete? | Identity carried in the reading? | Correct policy |
-/// | --- | --- | --- | --- |
-/// | Codex `account/rateLimits/read` | yes | yes — `limit_id` | replace; nothing is missing |
-/// | Claude `rate_limit_event` | **no** | yes — the key *is* the identity | **merge per window** |
-/// | Codex rollout `rate_limits` | no | **no** | neither; the source was replaced |
-///
-/// Claude's `unifiedWindows` omits the model-gated weekly window unless the turn
-/// ran on one of the models it gates, so an Opus turn's reading is a complete
-/// statement about the windows it names and silent about the rest. Replacing on
-/// it deleted a cap that was still blocking work, which is the defect this exists
-/// to fix.
-///
-/// **The third row fails the first column regardless of how the second resolves,
-/// and that is the argument to lean on**: one bucket of N can never be a complete
-/// reading. The second column says "carried in the reading" rather than
-/// "knowable" deliberately — a rollout's neighbouring records *do* co-vary with
-/// the bucket, so a future reader checking this table against one would find a
-/// model slug there and conclude the table is wrong. The honest claim is that
-/// identity would have to be reconstructed from an adjacent record by a rule
-/// nothing establishes.
-///
-/// **The first row's premise is the one with no detection if it is wrong.** It
-/// rests on the schema's own wording plus a single capture on a single plan, and
-/// `replace` silently drops a bucket that stops appearing.
-///
-/// This table lives in the code, not only in a plan, because it is what stops a
-/// future reader making one harness match the other.
+/// Codex and Antigravity account reads are treated as complete snapshots, so a
+/// limit missing from the new reading drops out of the store.
+/// Claude's `rate_limit_event` omits model-gated windows on other models, so it
+/// must merge by window key to preserve limits that still apply.
 export function reportsPartialUsageWindows(harness: HarnessKind | undefined): boolean {
   return harness === "claude_code";
 }

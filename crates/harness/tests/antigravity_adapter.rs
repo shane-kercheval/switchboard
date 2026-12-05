@@ -118,10 +118,7 @@ fn write_script(cwd: &Path, script: &Value) {
     std::fs::write(cwd.join(FAKE_AGY_SCRIPT_FILE), script.to_string()).unwrap();
 }
 
-/// Stage a user-scope MCP config (one server "tiddly") and one plugin skill
-/// (`chrome-devtools-plugin/troubleshooting`) under `home`'s `~/.gemini/config`,
-/// so the registry loaders have something to surface.
-fn stage_registries(home: &Path) {
+fn stage_registries(home: &Path, cwd: &Path) {
     std::fs::create_dir_all(paths::config_root(home)).unwrap();
     std::fs::write(
         paths::mcp_config_path(home),
@@ -134,6 +131,15 @@ fn stage_registries(home: &Path) {
         .join("troubleshooting");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "# troubleshooting").unwrap();
+    for (base, name) in [
+        (home, "troubleshooting"),
+        (cwd, "troubleshooting"),
+        (cwd, "workspace-only"),
+    ] {
+        let standalone = base.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(standalone.join("SKILL.md"), "# standalone troubleshooting").unwrap();
+    }
 }
 
 async fn dispatch(
@@ -1516,7 +1522,7 @@ async fn dispatch_session_meta_carries_loaded_registries() {
     let agent = agy_agent();
     let uuid = Uuid::new_v4();
 
-    stage_registries(home.path());
+    stage_registries(home.path(), cwd.path());
     write_script(
         cwd.path(),
         &json!({
@@ -1549,6 +1555,15 @@ async fn dispatch_session_meta_carries_loaded_registries() {
                     .any(|s| s.name == "chrome-devtools-plugin/troubleshooting"),
                 "qualified skill reached SessionMeta; got {skills:?}"
             );
+            assert_eq!(
+                skills
+                    .iter()
+                    .filter(|s| s.name == "troubleshooting")
+                    .count(),
+                1,
+                "standalone skill reached SessionMeta once"
+            );
+            assert!(skills.iter().any(|s| s.name == "workspace-only"));
         }
         other => panic!("expected SessionMeta, got {other:?}"),
     }
@@ -1563,7 +1578,7 @@ async fn hydration_meta_carries_loaded_registries() {
     let agent = agy_agent();
     let uuid = Uuid::new_v4();
 
-    stage_registries(home.path());
+    stage_registries(home.path(), cwd.path());
     let dest = paths::transcript_path(home.path(), uuid);
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1592,7 +1607,7 @@ async fn hydration_none_conversation_still_surfaces_registries() {
     let cwd = tempfile::TempDir::new().unwrap();
     let agent = agy_agent();
 
-    stage_registries(home.path());
+    stage_registries(home.path(), cwd.path());
     let loaded = load_antigravity_transcript(home.path(), cwd.path(), None, agent.id).unwrap();
     assert!(loaded.turns.is_empty(), "never dispatched → no turns");
     let meta = loaded
@@ -1616,6 +1631,15 @@ fn assert_registries_loaded(meta: &switchboard_harness::SessionMetaInfo) {
             .iter()
             .any(|s| s.name == "chrome-devtools-plugin/troubleshooting")
     );
+    assert_eq!(
+        skills
+            .iter()
+            .filter(|s| s.name == "troubleshooting")
+            .count(),
+        1,
+        "standalone skill reached hydrated meta once"
+    );
+    assert!(skills.iter().any(|s| s.name == "workspace-only"));
 }
 
 #[tokio::test]

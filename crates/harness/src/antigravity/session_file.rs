@@ -46,9 +46,8 @@ use super::{extract_model_from_record, paths, user_request_body};
 /// degrading display, never blocking project open. Only an I/O error on a file
 /// that *does* exist raises [`LoadTranscriptError`].
 ///
-/// `cwd` is the agent's bound working directory, forwarded to the MCP / skills
-/// loaders (currently user-scope only, so it is reserved for a future
-/// workspace scope).
+/// `cwd` is the agent's bound working directory. The skills loader uses it to
+/// include the project's `.agents/skills` directory.
 pub fn load_antigravity_transcript(
     home_dir: &Path,
     cwd: &Path,

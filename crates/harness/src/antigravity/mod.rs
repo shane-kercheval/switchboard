@@ -254,9 +254,7 @@ impl HarnessAdapter for AntigravityAdapter {
         let home_dir = resolve_home_dir(self.home_dir_override.as_deref());
         let harness_version = self.resolve_version();
 
-        // Display-only registries, read fresh per dispatch (config can change
-        // between turns). User scope only — `cwd` is passed for the future
-        // workspace scope but unused by the loaders today.
+        // Read the display registries fresh so changes between turns show up.
         let mcp_servers = config::load_mcp_servers(&home_dir, cwd);
         let skills = skills::load_skills(&home_dir, cwd);
 

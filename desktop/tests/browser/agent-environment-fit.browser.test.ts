@@ -89,6 +89,25 @@ test("the full inventory moves to the bounded detail popover", async () => {
   expect(detail.getBoundingClientRect().left).toBeGreaterThanOrEqual(0);
 });
 
+test("Environment shows the standalone and qualified plugin skills together", async () => {
+  render(AgentEnvironmentHost, {
+    props: {
+      width: DEFAULT_WIDTH,
+      inventory: { skills: [{ name: "fixture-plugin/shared-skill" }, { name: "shared-skill" }] },
+    },
+  });
+
+  await page.getByTestId("agent-env-toggle").click();
+  await page.getByTestId("agent-env-skills-toggle").click();
+  const skills = page.getByTestId("agent-env-skills");
+  const standalone = skills.getByText("shared-skill", { exact: true });
+  await expect.element(standalone).toBeVisible();
+  expect(standalone.elements()).toHaveLength(1);
+  await expect
+    .element(skills.getByText("fixture-plugin/shared-skill", { exact: true }))
+    .toBeVisible();
+});
+
 test("keyboard opening announces a dialog and Escape restores the trigger", async () => {
   render(AgentEnvironmentHost, { props: { width: DEFAULT_WIDTH, inventory: BUSY } });
 

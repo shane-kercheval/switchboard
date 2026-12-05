@@ -3711,14 +3711,47 @@ async fn live_antigravity_reads_account_usage() {
     );
 }
 
+async fn assert_antigravity_cli_lists_workspace_skill(cwd: &Path, skill: &str) {
+    let mut command = tokio::process::Command::new("agy");
+    command
+        .args(["-p", "/skills", "--output-format", "json"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+        .await
+        .expect("agy /skills must finish within 30 seconds")
+        .expect("agy /skills should launch");
+    assert!(output.status.success(), "agy /skills: {}", output.status);
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("/skills JSON");
+    assert_eq!(response["num_turns"].as_u64(), Some(0));
+    let skills = response["command"]["data"]["skills"]
+        .as_array()
+        .expect("/skills must return command.data.skills");
+    assert!(
+        skills
+            .iter()
+            .any(|entry| entry["name"].as_str() == Some(skill)),
+        "agy /skills must list the staged workspace skill {skill}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
 async fn live_antigravity_basic_turn_completes() {
-    // cwd is a tempdir so the sidecar lands in a clean location. Note: `agy`
-    // also writes a `.antigravitycli/` dir into cwd as a side effect — fine
-    // here because the tempdir is discarded.
+    const SKILL: &str = "switchboard-live-workspace-skill";
     let tmp = tempfile::TempDir::new().unwrap();
+    let skill_dir = tmp.path().join(".agents/skills").join(SKILL);
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: {SKILL}\ndescription: An inert inventory test fixture.\n---\n\nNo actions.\n"),
+    )
+    .unwrap();
+    assert_antigravity_cli_lists_workspace_skill(tmp.path(), SKILL).await;
+
     let adapter = AntigravityAdapter::new();
     let agent = live_antigravity_agent();
     let turn_id = Uuid::now_v7();
@@ -3765,27 +3798,28 @@ async fn live_antigravity_basic_turn_completes() {
         "expected TurnEnd(Completed), got: {terminal:?}"
     );
 
-    // SessionMeta fires post-terminal. Model is best-effort from the user
-    // settings envelope; mcp_servers / skills come from the dispatch-time
-    // loader injection (`~/.gemini/config/mcp_config.json` and
-    // `~/.gemini/config/plugins/*/skills/*`). Structural-only checks — the
-    // dev env varies, so we assert presence and types, not values (matching
-    // Codex live discipline).
-    let session_meta = events
+    let inventory = events
         .iter()
-        .find(|e| matches!(e, AdapterEvent::SessionMeta { .. }))
+        .find_map(|e| match e {
+            AdapterEvent::SessionMeta { inventory, .. } => Some(inventory),
+            _ => None,
+        })
         .expect("Antigravity must emit SessionMeta post-terminal");
-    match session_meta {
-        AdapterEvent::SessionMeta { inventory, .. } => {
-            assert!(
-                inventory.tools.is_none(),
-                "Antigravity announces no tool inventory — absent, not empty"
-            );
-            let _: &Option<Vec<_>> = &inventory.mcp_servers;
-            let _: &Option<Vec<_>> = &inventory.skills;
-        }
-        other => panic!("expected SessionMeta, got {other:?}"),
-    }
+    assert!(
+        inventory.tools.is_none(),
+        "Antigravity announces no tool inventory — absent, not empty"
+    );
+    let _: &Option<Vec<_>> = &inventory.mcp_servers;
+    let assert_workspace_skill = |inventory: &switchboard_harness::SessionInventory,
+                                  source: &str| {
+        let skills = inventory.skills.as_ref().expect("skills inventory present");
+        assert_eq!(
+            skills.iter().filter(|s| s.name == SKILL).count(),
+            1,
+            "{source} must list the staged workspace skill once"
+        );
+    };
+    assert_workspace_skill(inventory, "SessionMeta");
 
     // The first turn emits a capture event carrying the conversation UUID (the
     // dispatcher persists it to the registry; no sidecar is written).
@@ -3795,6 +3829,11 @@ async fn live_antigravity_basic_turn_completes() {
         !conversation_id.is_nil(),
         "captured conversation UUID must be non-nil"
     );
+    let loaded =
+        load_antigravity_transcript(&home_dir(), tmp.path(), Some(conversation_id), agent.id)
+            .expect("load the saved Antigravity conversation");
+    assert!(!loaded.turns.is_empty(), "the saved transcript must load");
+    assert_workspace_skill(&loaded.meta.expect("reopened meta").inventory, "reopen");
 
     let sidecar = tmp
         .path()

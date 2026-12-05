@@ -863,13 +863,13 @@ For each `SessionMeta` field, where each harness sources the value live (from th
 | `model` | `system/init` stream event | session-file `system/init` record | session-file first `turn_context` record | parsed from the `USER_INPUT` record's `<USER_SETTINGS_CHANGE>` envelope (only present when the model changed — empty otherwise; the reducer keeps the prior model on empty) |
 | `harness_version` | `system/init.claude_code_version` | session-file `system/init` | session-file `session_meta.cli_version` | live: lazy `agy --version` (cached `OnceLock`); rehydration: empty |
 | `mcp_servers` | `system/init.mcp_servers` (Claude pre-merges scopes) | Switchboard reads `~/.claude.json` (user + local) + `<cwd>/.mcp.json` (project) | Switchboard reads `~/.codex/config.toml` + `<cwd>/.codex/config.toml` | Switchboard reads `~/.gemini/config/mcp_config.json` (user scope only) |
-| `skills` | `system/init.skills` (Claude pre-merges scopes) | Switchboard directory-scans `~/.claude/skills/` + `<cwd>/.claude/skills/` | Switchboard directory-scans `~/.agents/skills/` + `<cwd>/.agents/skills/` | Switchboard scans `~/.gemini/config/plugins/<plugin>/skills/<skill>/SKILL.md`, displayed as `<plugin>/<skill>` (user scope only) |
+| `skills` | `system/init.skills` (Claude pre-merges scopes) | Switchboard directory-scans `~/.claude/skills/` + `<cwd>/.claude/skills/` | Switchboard directory-scans `~/.agents/skills/` + `<cwd>/.agents/skills/` | Switchboard scans `~/.agents/skills/`, `~/.gemini/config/skills/`, `~/.gemini/skills/`, `~/.gemini/antigravity-cli/skills/` and `<cwd>/.agents/skills/` for standalone folder names. Skills under `~/.gemini/config/plugins/` keep the `<plugin>/<skill>` name. |
 | `tools` | `system/init.tools` (merged builtin + MCP + dynamic list) | empty | empty | empty |
 
 **Cross-harness invariants** that apply to both `mcp_servers` and `skills`:
 
-- **Project / workspace scope wins on name collision.** Consistent with `git`, `npm`, every other config-stacking system, and the more-specific-scope-wins convention used by every registry-style loader in Switchboard. Tests pin direction (not just dedup) in each loader.
-- **`~/.agents/skills/` is a shared multi-harness user-scope path** used by Codex. Retained as a shared path in case another harness adopts it.
+- **Project / workspace scope wins where Switchboard merges records by name.** Antigravity's skill scan only merges names, so it lists a standalone name once without choosing which file Antigravity loads.
+- **Codex and Antigravity share `~/.agents/skills/` for user-scope discovery.** Both also scan `<cwd>/.agents/skills/` for project skills.
 - **Display-only.** Failures to read config files / scan directories emit empty lists with a warning. Loader errors never propagate as `Result::Err`; dispatch is unaffected.
 
 The `tools` field is preserved across the wire for the populated Claude-live path; it's reserved for a future symmetric registry surface across harnesses (Codex has no `init`-event tools list to draw from).

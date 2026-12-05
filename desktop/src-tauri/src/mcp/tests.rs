@@ -1194,6 +1194,15 @@ fn assert_saved_selection(
     record
 }
 
+fn backdate_registry(project: &Project) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&project.registry_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+}
+
 fn registry_snapshot(project: &Project) -> (Vec<u8>, std::time::SystemTime) {
     let path = &project.registry_path;
     (
@@ -1281,6 +1290,7 @@ async fn mcp_selection_rejects_explicit_incompatible_effort_without_writing() {
     let mut env = TestEnv::new();
     let project = selection_project(&mut env);
     let original = seed_antigravity_selection(&env, &project, "gemini-4-carbon", "high");
+    backdate_registry(&project);
     let before = registry_snapshot(&project);
     let (router, _shutdown) = in_process(&env);
     let session = open_session(&router).await;
@@ -1308,12 +1318,7 @@ async fn mcp_selection_empty_update_leaves_an_incompatible_pair_untouched() {
     let mut env = TestEnv::new();
     let project = selection_project(&mut env);
     let original = seed_antigravity_selection(&env, &project, "gemini-4-carbon", "xhigh");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&project.registry_path)
-        .unwrap()
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
+    backdate_registry(&project);
     let before = registry_snapshot(&project);
     let (router, _shutdown) = in_process(&env);
     let session = open_session(&router).await;
@@ -1456,24 +1461,32 @@ async fn mcp_selection_validates_after_the_concurrent_window_write() {
             },
         )
     });
-    barrier.entered.notified().await;
+    let wait_limit = Duration::from_secs(5);
+    if tokio::time::timeout(wait_limit, barrier.entered.notified())
+        .await
+        .is_err()
+    {
+        env.clear_seam(TestSeam::SelectionUpdate);
+        barrier.release.notify_one();
+        panic!("the window did not reach its locked merge");
+    }
+    let before_lock = env.seam(TestSeam::BeforeSelectionLock);
     let args = json!({"project_id": project.id, "agent_id": agent_id, "effort": "xhigh"});
-    let mut mcp = std::pin::pin!(call_in_process(
-        &router,
-        &session,
-        2,
-        "set_agent_model_and_effort",
-        &args,
-    ));
-    let pending = futures::poll!(mcp.as_mut()).is_pending();
+    let mcp = tokio::spawn(async move {
+        call_in_process(&router, &session, 2, "set_agent_model_and_effort", &args).await
+    });
+    let finished_while_locked = tokio::time::timeout(wait_limit, before_lock.entered.notified())
+        .await
+        .map(|()| mcp.is_finished());
+    env.clear_seam(TestSeam::BeforeSelectionLock);
     env.clear_seam(TestSeam::SelectionUpdate);
     barrier.release.notify_one();
-    let window_record = window.await.unwrap().unwrap();
     assert!(
-        pending,
-        "MCP cannot finish while the window holds the registry lock"
+        !finished_while_locked.expect("MCP did not reach the selection write lock"),
+        "MCP finished while the window still held the selection write lock"
     );
-    let (is_error, body) = mcp.await;
+    let window_record = window.await.unwrap().unwrap();
+    let (is_error, body) = mcp.await.unwrap();
     assert!(is_error, "the latest model is Carbon, not Neon: {body}");
     assert_eq!(body["code"], "invalid_argument");
     assert_eq!(body["message"], CARBON_EFFORT_ERROR);

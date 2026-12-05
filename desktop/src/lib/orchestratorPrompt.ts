@@ -212,7 +212,7 @@ These are my defaults; change them to yours. Weigh them against how much usage i
 - Codex suits fast, tactical, well-scoped work: UI changes, targeted fixes, code reviews. Claude suits work that needs judgment across a lot of context: design questions, larger changes, plans, ambiguous problems. When it isn't clear, pick one and say which in your report.
 - Reviews: one Codex agent and one Claude agent, since the two catch different things.
 - Models: Sol for Codex and Opus for Claude, the newest of each. Fable is the best at planning and writing implementation plans; use it for important milestones and plans, not routine work, because it uses up usage faster.
-- Effort: xhigh by default. High is often better for small, well-defined tasks.
+- Effort: xhigh by default, where the model accepts it. High is often better for small, well-defined tasks.
 - Antigravity, rarely: when you are struggling to explain something to me, when drafting text I will pass on to other people (a Slack message, an email), or as a third opinion on an important plan. Never for code reviews or implementation.
 - When an account is close to its limit, ask me and wait before starting work that could run it out.
 

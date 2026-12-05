@@ -3146,6 +3146,10 @@ pub fn update_agent_selection_impl(
     agent_id: AgentId,
     merge: impl FnOnce(&AgentRecord) -> Result<AgentSelection, AppError>,
 ) -> Result<AgentRecord, AppError> {
+    #[cfg(test)]
+    if let Some(signal) = test_seam(state, crate::state::TestSeam::BeforeSelectionLock) {
+        signal.entered.notify_one();
+    }
     let _write = lock(&state.registry_write);
     let (project, current) = lookup_agent(state, agent_id)?;
     // Between the read and the write, while the lock is held: a test parks

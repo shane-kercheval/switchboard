@@ -395,26 +395,37 @@ tools! {
          the project as list_projects lists it but without status, with changed: false when it \
          was not archived.";
     CreateAgent = "create_agent" (CreateAgentArgs) [Additive, SetUp]
-        "Add an agent to a project. harness is claude_code, codex, or antigravity. The model and \
-         effort inherit Settings when omitted or null. Pass a harness-native value to set it \
-         or a blank string to clear it. For an Antigravity model in the callable catalog, an incompatible explicit \
-         effort returns invalid_argument with the accepted levels or says the model takes no \
-         effort. Switchboard adjusts an incompatible inherited effort to an accepted level, \
-         or clears it for a model that takes none. The returned record shows what was saved. \
-         Unknown or retired model IDs can still fail on the next turn. list_agents shows the \
-         quick choices, which do not restrict MCP. To change the model or effort later, use \
+        "Add an agent to a project. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
+         inherit Settings. A blank string clears a field, which leaves that choice to the harness. \
+         For Antigravity, clearing the model while effort remains returns invalid_argument. \
+         Pass a blank effort too, since null \
+         inherits Settings. For a current Antigravity model that Switchboard knows, the tool refuses \
+         incompatible explicit effort with invalid_argument and lists accepted levels or says \
+         the model takes no effort. Switchboard replaces an incompatible inherited effort \
+         with the highest accepted level at or below it, or the lowest accepted level if none \
+         qualifies. It clears inherited effort for a model that takes none. After trimming, Switchboard passes \
+         model and effort values for Claude Code, Codex, and unknown or retired Antigravity \
+         models to the harness as given, without checking those values. The next turn can fail \
+         with the harness's error. The returned record shows what was saved. list_agents shows \
+         the quick choices, which do not restrict MCP. To change the selection later, use \
          set_agent_model_and_effort.";
     RenameAgent = "rename_agent" (RenameAgentArgs) [Additive, SetUp]
         "Rename an agent. Its id does not change.";
     SetAgentModelAndEffort = "set_agent_model_and_effort" (SetAgentModelAndEffortArgs) [Additive, SetUp]
         "Change the model, effort, or both for the agent's next turn. Omit a field to keep it, \
-         or pass null or a blank string to clear it. With neither field, return the current \
-         record without writing. For an Antigravity model in the callable catalog, an incompatible \
-         explicit effort returns invalid_argument with accepted levels or says the model takes no effort. \
-         Setting only the model adjusts an incompatible kept effort to an accepted level, or \
-         clears it for a model that takes none. The returned record shows what was saved. \
-         Unknown or retired model IDs can still fail on the next turn. list_agents shows the \
-         quick choices, which do not restrict MCP.";
+         or pass null or a blank string to clear it, which leaves that choice to the harness. \
+         With neither field, it returns the current record and leaves the saved selection as it is. \
+         For Antigravity, clearing the model while effort remains \
+         returns invalid_argument. Clear the effort too with null or a blank string. For a current \
+         Antigravity model that Switchboard knows, the tool refuses incompatible explicit effort with \
+         invalid_argument and lists accepted levels or says the model takes no effort. On a \
+         model-only update, Switchboard replaces an incompatible kept effort with the highest \
+         accepted level at or below it, or the lowest accepted level if none qualifies. It clears \
+         kept effort for a model that takes none. After trimming, Switchboard passes model and effort values for \
+         Claude Code, Codex, and unknown or retired Antigravity models to the harness as given, \
+         without checking those values. The next turn can fail with the harness's error. The \
+         returned record shows what was saved. list_agents shows the quick choices, which do \
+         not restrict MCP.";
     RemoveAgent = "remove_agent" (AgentArgs) [Acts, SetUp]
         "Remove an agent from its project for good: Switchboard's record of it goes, and its \
          card and conversation leave the window. Nothing brings it back; only the harness's own \

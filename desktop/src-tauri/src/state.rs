@@ -156,6 +156,8 @@ pub enum TestSeam {
     /// two concurrent selection changes open so a test can prove the second
     /// waits for it and merges onto its result rather than a stale read.
     SelectionUpdate,
+    /// Signals arrival at the selection write lock without parking the caller.
+    BeforeSelectionLock,
     /// Inside the attachment-reclaim worker, before it scans. Holds the worker
     /// open so a test can prove a second caller — a reloaded page — waits for
     /// the worker to stop rather than being released on "already claimed", and

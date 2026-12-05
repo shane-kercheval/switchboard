@@ -14,10 +14,11 @@ use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, CODEX_FORK_TIMEOUT, ClaudeCodeAdapter, CodexAdapter,
-    CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, FailureKind,
-    HarnessAdapter, RateLimitSource, ToolFacet, Turn, TurnItem, TurnOutcome, TurnUsage,
-    UserPromptSource, claude_session_file_path, find_codex_session_file_for_attach,
-    fork_codex_session, load_antigravity_transcript, load_claude_transcript, load_codex_transcript,
+    CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, EditPair,
+    EditedFile, FailureKind, HarnessAdapter, RateLimitSource, ToolFacet, Turn, TurnItem,
+    TurnOutcome, TurnUsage, UserPromptSource, claude_session_file_path,
+    find_codex_session_file_for_attach, fork_codex_session, load_antigravity_transcript,
+    load_claude_transcript, load_codex_transcript,
 };
 use uuid::Uuid;
 
@@ -6372,6 +6373,147 @@ async fn live_antigravity_file_tools_emit_read_edit_and_write_facets() {
     assert_eq!(
         reopened, live,
         "reopening must show the same file displays as the live turn"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_multi_edit_draws_both_changes() {
+    for attempt in 1..=2 {
+        let tmp = tempfile::Builder::new()
+            .prefix("agy-multi-edit")
+            .tempdir()
+            .unwrap();
+        let cwd = tmp.path().canonicalize().unwrap();
+        let path = cwd.join("EDIT_ME.txt");
+        std::fs::write(&path, "alpha\nbravo\ncharlie\ndelta\n").unwrap();
+        let adapter = AntigravityAdapter::new();
+        let agent = AgentRecord {
+            model: Some("gemini-4-neon".to_owned()),
+            effort: Some("low".to_owned()),
+            ..live_antigravity_agent()
+        };
+        let prompt = format!(
+            "Use one edit_file call with Edits to replace alpha with ALPHA and delta with DELTA, in that order, in {}. Do not use the shell or subagents. Reply only ack.",
+            path.display()
+        );
+        let events = antigravity_live_turn(
+            &adapter,
+            &agent,
+            &cwd,
+            &prompt,
+            Uuid::now_v7(),
+            RetryPolicy::Never,
+        )
+        .await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AdapterEvent::TurnEnd {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )),
+            "attempt {attempt}: the turn must complete"
+        );
+        let edits: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::ToolStarted {
+                    tool_use_id,
+                    name,
+                    input,
+                    facet,
+                    ..
+                } if name == "edit_file" => Some((tool_use_id, input, facet)),
+                _ => None,
+            })
+            .collect();
+        let applied = |id: &str| {
+            events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::ToolCompleted { tool_use_id, is_error: false, .. } if tool_use_id == id
+        ))
+        };
+        let first = ("alpha", "ALPHA");
+        let second = ("delta", "DELTA");
+        let file_matches =
+            || std::fs::read_to_string(&path).unwrap() == "ALPHA\nbravo\ncharlie\nDELTA\n";
+
+        if edits
+            .iter()
+            .any(|(_, input, _)| input.get("Edits").is_some())
+        {
+            let [(id, _, facet)] = edits.as_slice() else {
+                panic!("attempt {attempt}: expected exactly one edit_file call with Edits");
+            };
+            let expected = antigravity_expected_edit(&path, &[first, second]);
+            assert!(
+                **facet == expected,
+                "attempt {attempt}: live facet must show both ordered pairs for the edited file"
+            );
+            assert!(applied(id), "attempt {attempt}: multi-edit must succeed");
+            assert_antigravity_multi_edit_reopens(&events, &cwd, agent.id, id, &expected);
+            assert!(
+                file_matches(),
+                "attempt {attempt}: both edits must be on disk"
+            );
+            eprintln!("live_antigravity_multi_edit: Edits passed on attempt {attempt}");
+            return;
+        }
+
+        let single_first = antigravity_expected_edit(&path, &[first]);
+        let single_second = antigravity_expected_edit(&path, &[second]);
+        assert!(
+            matches!(edits.as_slice(), [(id_a, _, a), (id_b, _, b)]
+                if applied(id_a) && applied(id_b) &&
+                    ((**a == single_first && **b == single_second) ||
+                     (**b == single_first && **a == single_second)))
+                && file_matches(),
+            "attempt {attempt}: without Edits, expected exactly two successful single edits and both substitutions on disk"
+        );
+        eprintln!("live_antigravity_multi_edit: attempt {attempt} used two single edits");
+    }
+    panic!(
+        "The model did not send `Edits` in either attempt, so this run did not exercise multi-edit."
+    );
+}
+
+fn antigravity_expected_edit(path: &Path, pairs: &[(&str, &str)]) -> ToolFacet {
+    ToolFacet::Edit {
+        files: vec![EditedFile {
+            path: path.display().to_string(),
+            change: EditChange::Modified,
+            edits: pairs
+                .iter()
+                .map(|(old, new)| EditPair {
+                    old: (*old).to_owned(),
+                    new: (*new).to_owned(),
+                })
+                .collect(),
+            truncated: false,
+            moved_to: None,
+        }],
+    }
+}
+
+fn assert_antigravity_multi_edit_reopens(
+    events: &[AdapterEvent],
+    cwd: &Path,
+    agent_id: Uuid,
+    tool_use_id: &str,
+    expected: &ToolFacet,
+) {
+    let conversation_id = antigravity_capture(events).expect("captured conversation id");
+    let hydrated = load_antigravity_transcript(&home_dir(), cwd, Some(conversation_id), agent_id)
+        .expect("hydrate");
+    assert!(
+        hydrated_tool_facets(&hydrated)
+            .iter()
+            .find(|(id, _)| id == tool_use_id)
+            .is_some_and(|(_, facet)| facet == expected),
+        "reopened facet must show both ordered pairs for the edited file"
     );
 }
 

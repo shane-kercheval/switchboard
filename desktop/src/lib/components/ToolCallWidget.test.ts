@@ -327,6 +327,38 @@ describe("ToolCallWidget status glyphs", () => {
 });
 
 describe("ToolCallWidget failed and cancelled output", () => {
+  it.each([
+    ["tool-error", { ...done, is_error: true, output: "Target not found." }, "Target not found."],
+    ["tool-cancelled", cancelled, "Tool cancelled before completion."],
+  ] as const)(
+    "shows %s without drawing an unapplied multi-edit",
+    async (status, outcome, message) => {
+      const tool = {
+        ...outcome,
+        name: "edit_file",
+        facet: {
+          facet_kind: "edit",
+          files: [
+            {
+              path: "/tmp/f.txt",
+              change: "modified",
+              edits: [
+                { old: "alpha", new: "ALPHA" },
+                { old: "delta", new: "DELTA" },
+              ],
+              truncated: false,
+            },
+          ],
+        },
+      } satisfies ToolCall;
+      const { getByTestId, queryByTestId } = render(ToolCallWidget, { tool });
+      expect(getByTestId(status)).toBeInTheDocument();
+      expect(getByTestId("tool-status-preview")).toHaveTextContent(message);
+      await fireEvent.click(getByTestId("tool-row"));
+      expect(queryByTestId("tool-edit-file")).toBeNull();
+    },
+  );
+
   it("shows a one-line failed-output preview and reveals the full error on expand", async () => {
     const { getByTestId, queryByTestId, getByLabelText } = render(ToolCallWidget, {
       tool: {
@@ -924,6 +956,36 @@ describe("ToolCallWidget facet bodies", () => {
     finishSecond();
     await waitFor(() => expect(getAllByTestId("diff-view")).toHaveLength(2));
     expect(structuredPatchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows the unavailable message without a truncation notice when a truncated file cannot be diffed", async () => {
+    structuredPatchSpy.mockReturnValueOnce(undefined);
+    const { getByTestId, queryByTestId } = render(ToolCallWidget, {
+      tool: withFacet({
+        facet_kind: "edit",
+        files: [
+          {
+            path: "/tmp/f.txt",
+            change: "modified",
+            edits: [
+              { old: "x".repeat(256 * 1024), new: "ALPHA" },
+              { old: "delta", new: "DELTA" },
+            ],
+            truncated: true,
+          },
+        ],
+      }),
+    });
+
+    const finish = mockAsyncPatchResult("unavailable");
+    await fireEvent.click(getByTestId("tool-edit-deferred"));
+    finish();
+    await waitFor(() =>
+      expect(getByTestId("tool-edit-async-unavailable")).toHaveTextContent(
+        "This edit is too complex to render inline.",
+      ),
+    );
+    expect(queryByTestId("diff-truncated")).toBeNull();
   });
 
   it("shows a pending placeholder for a content-less edit on a live turn", async () => {

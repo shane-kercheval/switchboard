@@ -189,6 +189,7 @@ struct AgentBuilder {
     /// follows the same exact-step pairing as the live transcript tail.
     pending_tool_results: VecDeque<PendingToolResult>,
     saw_terminal: bool,
+    canceled_reply: bool,
     failed: bool,
 }
 
@@ -218,6 +219,7 @@ impl AgentBuilder {
             pending_tools: VecDeque::new(),
             pending_tool_results: VecDeque::new(),
             saw_terminal: false,
+            canceled_reply: false,
             failed: false,
         }
     }
@@ -355,7 +357,9 @@ impl Reconstruction {
                     }
                 }
             }
-            if rec.is_terminal_answer() {
+            let terminal = rec.is_terminal_answer();
+            let status = rec.status.as_deref();
+            if terminal {
                 if let Some(content) = &rec.content {
                     builder.items.push(TurnItem::Text {
                         kind: ContentKind::Text,
@@ -363,10 +367,14 @@ impl Reconstruction {
                     });
                 }
                 builder.saw_terminal = true;
-                builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
-            if matches!(rec.status.as_deref(), Some("FAILED" | "CANCELED")) {
-                builder.failed = true;
+            match status {
+                Some("FAILED") => builder.failed = true,
+                Some("CANCELED") => builder.canceled_reply = true,
+                _ if terminal => builder.canceled_reply = false,
+                _ => {}
+            }
+            if terminal || matches!(status, Some("FAILED" | "CANCELED")) {
                 builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
         } else if rec.is_tool_result() {
@@ -413,10 +421,8 @@ impl Reconstruction {
         self.current = Some(builder);
     }
 
-    /// Close the open agent turn (if any). Status is `Complete` only when a
-    /// terminal answer was observed and no failure record arrived; otherwise
-    /// `Failed` — covering both harness-reported failures and a transcript
-    /// truncated before its terminal record.
+    /// A completed answer clears an earlier cancellation, but not a planner
+    /// failure. A turn without a terminal answer reopens as incomplete.
     fn close_current(&mut self) {
         let Some(mut b) = self.current.take() else {
             return;
@@ -464,7 +470,7 @@ impl Reconstruction {
                 *completed_at = Some(turn_ended_at);
             }
         }
-        let status = if b.failed {
+        let status = if b.failed || b.canceled_reply {
             TurnStatus::Failed
         } else if b.saw_terminal {
             TurnStatus::Complete
@@ -1178,6 +1184,54 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
+    }
+
+    #[test]
+    fn a_reply_completed_after_a_canceled_planner_step_reopens_as_complete() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Reply with ack."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","thinking":"Preparing a reply"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ack","model":"gemini-4-neon-high"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        let reply = &transcript.turns[1];
+        assert_eq!(agent_status(reply), TurnStatus::Complete);
+        assert!(matches!(
+            agent_items(reply),
+            [TurnItem::Text { kind: ContentKind::Thinking, text: thinking },
+             TurnItem::Text { kind: ContentKind::Text, text: answer }]
+                if thinking == "Preparing a reply" && answer == "ack"
+        ));
+        assert!(matches!(
+            reply,
+            Turn::Agent { model: Some(model), effort: Some(effort), .. }
+                if model == "Gemini 4 Neon" && effort == "high"
+        ));
+
+        let failed = content.replace(r#""CANCELED""#, r#""FAILED""#);
+        let transcript = parse_antigravity_transcript_content(&failed, agent_id());
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
+    }
+
+    #[test]
+    fn a_reply_followed_by_a_canceled_planner_step_reopens_as_failed() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Reply with ack."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ack","model":"gemini-4-neon-high"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","thinking":"Preparing a reply"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
         assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
     }
 

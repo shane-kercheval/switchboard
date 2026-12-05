@@ -923,7 +923,7 @@ impl Drop for CaptureGuard {
 /// PATH consumer — including turn dispatch — for the whole timeout. Callers that
 /// need the final answer use [`await_capture`] or [`ensure_path_settled`].
 #[cfg(target_os = "macos")]
-pub(crate) fn resolved_path() -> String {
+fn resolved_path() -> String {
     let mut cache = lock_path_cache();
     if let CaptureState::Resolved { path } = &cache.state {
         return path.clone();

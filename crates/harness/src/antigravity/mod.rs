@@ -394,10 +394,8 @@ fn resolve_home_dir(override_path: Option<&Path>) -> PathBuf {
 /// an effort alone cannot be dispatched. The persistence boundary already
 /// refuses to store that combination (`CoreError::EffortWithoutModel`); this
 /// guard means even a record that reached us some other way cannot produce an
-/// invocation the CLI would reject. The mirror case, a model whose axis
-/// *requires* an effort, is deliberately left to `agy`: it rejects that
-/// pre-dispatch, quota-free, naming the valid levels, and duplicating its model
-/// catalog here to pre-empt that would give the catalog two sources of truth.
+/// invocation the CLI would reject. Since 1.3.4, `agy` accepts a base model
+/// without `--effort` and uses the model's default level.
 fn build_args(
     agent: &AgentRecord,
     prompt: &str,

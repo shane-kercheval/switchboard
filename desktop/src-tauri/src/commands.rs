@@ -5937,7 +5937,7 @@ pub enum ConversationItem {
         /// parser (same source + meaning as [`switchboard_harness::Turn`]'s
         /// fields). Carried through here so the transcript footer's model/effort
         /// survives restart — without this, the project-conversation path drops
-        /// them and only live turns show a model. `effort` is Codex-only.
+        /// them and only live turns show a model. Claude Code, Codex and Antigravity can report `effort`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -114,11 +114,9 @@ export type Turn =
       /// when `spend.real_spend`. Absent on non-Claude turns and on
       /// hydrated turns — both render nothing.
       spend?: TurnSpend;
-      /// The model this turn ran on and (Codex-only) the reasoning effort —
-      /// per-turn *history*, distinct from the agent's *selected* model/effort
-      /// on its sidebar card. Stamped at turn end (live) or from the harness
-      /// session file (hydrate). Rendered in the transcript footer; absent
-      /// → render nothing.
+      /// The transcript footer uses per-turn history, not the sidebar selection.
+      /// Claude Code, Codex and Antigravity can report reasoning effort at turn
+      /// end or on reopen. Absent fields do not render.
       model?: string;
       effort?: string;
       /// Stable hydration key — the dedup identity the `hydrate` merge keys on

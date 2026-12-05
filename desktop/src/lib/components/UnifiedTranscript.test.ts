@@ -1131,6 +1131,40 @@ describe("UnifiedTranscript — fan-out groups", () => {
     );
   });
 
+  it("hides the model and effort footer only in the cancelled fan-out column", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    await state.registerAgent(CODEX_AGENT);
+    seedFanout(
+      state,
+      { status: "complete", text: "alice reply", model: "claude-opus-5", effort: "high" },
+      { status: "complete", text: "bob reply", model: "gpt-5.5", effort: "high" },
+    );
+
+    render(UnifiedTranscript, {
+      props: {
+        projectId: PROJECT_ID,
+        agents: [CLAUDE_AGENT, CODEX_AGENT],
+        overlay: [
+          {
+            kind: "outcome",
+            turn_id: "o-alice",
+            send_id: SEND_1,
+            agent_id: CLAUDE_AGENT.id,
+            status: "cancelled",
+            reason: null,
+            at: "2026-05-16T00:00:05Z",
+          },
+        ],
+      },
+    });
+
+    const [alice, bob] = screen.getAllByTestId("fanout-column");
+    expect(within(alice!).getByTestId("outcome-cancelled")).toBeInTheDocument();
+    expect(within(bob!).getByTestId("message-model")).toHaveTextContent("gpt-5.5 (high)");
+    expect(within(alice!).queryByTestId("message-model")).toBeNull();
+  });
+
   it("withholds a fan-out column's model and effort when that recipient failed", async () => {
     const state = await loadState();
     await state.registerAgent(CLAUDE_AGENT);
@@ -1469,7 +1503,7 @@ describe("UnifiedTranscript — standalone cancelled turns", () => {
   function seedSolo(
     state: Awaited<ReturnType<typeof loadState>>,
     agent: AgentRecord,
-    status: "streaming" | "failed",
+    reply: Pick<Extract<Turn, { role: "agent" }>, "status" | "model" | "effort">,
   ): void {
     state.transcripts[agent.id] = [
       {
@@ -1486,7 +1520,7 @@ describe("UnifiedTranscript — standalone cancelled turns", () => {
         agent_id: agent.id,
         send_id: SEND_1,
         started_at: "2026-05-16T00:00:01Z",
-        status,
+        ...reply,
         items: [{ item_kind: "text", kind: "text", text: "partial work" }],
       },
     ];
@@ -1509,7 +1543,7 @@ describe("UnifiedTranscript — standalone cancelled turns", () => {
   it("shows no phantom live footer on a reopened streaming-on-disk cancelled turn", async () => {
     const state = await loadState();
     await state.registerAgent(CLAUDE_AGENT);
-    seedSolo(state, CLAUDE_AGENT, "streaming");
+    seedSolo(state, CLAUDE_AGENT, { status: "streaming" });
 
     render(UnifiedTranscript, {
       props: {
@@ -1578,6 +1612,91 @@ describe("UnifiedTranscript — standalone cancelled turns", () => {
     expect(screen.getByTestId("thinking-body")).toHaveTextContent(
       /^Request specifies avoiding external tools and generating an$/,
     );
+  });
+
+  it.each(["cancelled", "failed"] as const)(
+    "hides the standalone model and effort footer with a %s marker",
+    async (status) => {
+      const state = await loadState();
+      await state.registerAgent(CLAUDE_AGENT);
+      seedSolo(state, CLAUDE_AGENT, { status: "complete", model: "claude-opus-5", effort: "high" });
+
+      render(UnifiedTranscript, {
+        props: {
+          projectId: PROJECT_ID,
+          agents: [CLAUDE_AGENT],
+          overlay: [
+            {
+              kind: "outcome",
+              turn_id: "o-1",
+              send_id: SEND_1,
+              agent_id: CLAUDE_AGENT.id,
+              status,
+              reason: status === "failed" ? "process exited 1" : null,
+              at: "2026-05-16T00:00:05Z",
+            },
+          ],
+        },
+      });
+
+      expect(screen.getByText("partial work")).toBeInTheDocument();
+      expect(screen.getByTestId(`outcome-${status}`)).toBeInTheDocument();
+      expect(screen.queryByTestId("message-model")).toBeNull();
+    },
+  );
+
+  it("hides the completed reply's footer when a cancelled marker arrives after mount", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    seedSolo(state, CLAUDE_AGENT, { status: "complete", model: "claude-opus-5", effort: "high" });
+
+    const props = { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] };
+    const { rerender } = render(UnifiedTranscript, { props });
+    await tick();
+    expect(screen.getByTestId("message-model")).toHaveTextContent("claude-opus-5 (high)");
+    expect(screen.queryByTestId("outcome-cancelled")).toBeNull();
+
+    await rerender({ ...props, overlay: cancelledOverlay(CLAUDE_AGENT) });
+    await tick();
+    expect(screen.getByText("partial work")).toBeInTheDocument();
+    expect(screen.getByTestId("outcome-cancelled")).toBeInTheDocument();
+    expect(screen.queryByTestId("message-model")).toBeNull();
+  });
+
+  it("keeps the model and effort footer when the marker belongs to another send", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    seedSolo(state, CLAUDE_AGENT, { status: "complete", model: "claude-opus-5", effort: "high" });
+    const otherSend = "00000000-0000-7000-8000-0000000000d2";
+
+    render(UnifiedTranscript, {
+      props: {
+        projectId: PROJECT_ID,
+        agents: [CLAUDE_AGENT],
+        overlay: [
+          {
+            kind: "user_message",
+            id: otherSend,
+            send_id: otherSend,
+            agent_ids: [CLAUDE_AGENT.id],
+            text: "second prompt",
+            at: "2026-05-16T00:00:04Z",
+          },
+          {
+            kind: "outcome",
+            turn_id: "o-2",
+            send_id: otherSend,
+            agent_id: CLAUDE_AGENT.id,
+            status: "cancelled",
+            reason: null,
+            at: "2026-05-16T00:00:05Z",
+          },
+        ],
+      },
+    });
+
+    expect(screen.getByTestId("outcome-cancelled")).toBeInTheDocument();
+    expect(screen.getByTestId("message-model")).toHaveTextContent("claude-opus-5 (high)");
   });
 });
 

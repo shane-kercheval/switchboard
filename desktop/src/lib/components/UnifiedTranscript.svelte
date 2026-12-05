@@ -759,21 +759,16 @@
     return "";
   }
 
-  /// The model footer is shown only for COMPLETED turns: harnesses stamp
-  /// placeholder models on terminal-failure events (Claude records the literal
-  /// `<synthetic>`), so a failed/cancelled turn's model is a leaked sentinel,
-  /// not information.
+  /// Show the model only for a completed turn without a journal outcome marker,
+  /// because the marker determines whether the turn was cancelled or failed.
   function modelOf(turn: AgentTurn): string | undefined {
-    return turn.status === "complete" ? turn.model : undefined;
+    return turn.status === "complete" && !hasOutcomeFor(turn) ? turn.model : undefined;
   }
 
-  /// Same rule as `modelOf`, for the same reason: on a failed or cancelled turn
-  /// the harness's reported execution config is unreliable, so it is withheld
-  /// rather than shown. Gating effort separately matters because a failed turn
-  /// often has no model at all — leaving effort ungated renders a level with
-  /// nothing to qualify (a bare `high` beside the timestamp).
+  /// Show effort only for a completed turn without a journal outcome marker.
+  /// Otherwise effort could render on its own even when the model is hidden.
   function effortOf(turn: AgentTurn): string | undefined {
-    return turn.status === "complete" ? turn.effort : undefined;
+    return turn.status === "complete" && !hasOutcomeFor(turn) ? turn.effort : undefined;
   }
 
   /// A fan-out column's runtime selection footer: latest agent turn wins, matching

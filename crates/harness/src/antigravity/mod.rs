@@ -649,7 +649,7 @@ struct ProducerCtx {
     /// MCP-server registry resolved at dispatch time (display-only). Carried
     /// into the post-`TurnEnd` `SessionMeta` event.
     mcp_servers: Vec<McpServerStatus>,
-    /// Skills registry (`<plugin>/<skill>` names) resolved at dispatch time.
+    /// Standalone and qualified plugin skill names resolved at dispatch time.
     skills: Vec<String>,
     /// The dispatch prompt — used to correlate the captured conversation
     /// directory to *this* dispatch (its `USER_INPUT` record echoes the

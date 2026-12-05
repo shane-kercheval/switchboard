@@ -15,7 +15,7 @@ use switchboard_harness::antigravity::paths;
 use switchboard_harness::antigravity::{FAKE_AGY_INVOCATIONS_FILE, FAKE_AGY_SCRIPT_FILE};
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, DispatchError, DispatchOptions, FailureKind, HarnessAdapter,
-    Turn, TurnItem, TurnOutcome, TurnStatus, load_antigravity_transcript,
+    SessionInventory, Turn, TurnItem, TurnOutcome, TurnStatus, load_antigravity_transcript,
 };
 use uuid::Uuid;
 
@@ -1542,29 +1542,7 @@ async fn dispatch_session_meta_carries_loaded_registries() {
         .find(|e| matches!(e, AdapterEvent::SessionMeta { .. }))
         .expect("SessionMeta emitted post-terminal");
     match meta {
-        AdapterEvent::SessionMeta { inventory, .. } => {
-            let mcp_servers = inventory.mcp_servers.as_ref().expect("MCP servers present");
-            assert!(
-                mcp_servers.iter().any(|s| s.name == "tiddly"),
-                "configured MCP server reached SessionMeta; got {mcp_servers:?}"
-            );
-            let skills = inventory.skills.as_ref().expect("skills present");
-            assert!(
-                skills
-                    .iter()
-                    .any(|s| s.name == "chrome-devtools-plugin/troubleshooting"),
-                "qualified skill reached SessionMeta; got {skills:?}"
-            );
-            assert_eq!(
-                skills
-                    .iter()
-                    .filter(|s| s.name == "troubleshooting")
-                    .count(),
-                1,
-                "standalone skill reached SessionMeta once"
-            );
-            assert!(skills.iter().any(|s| s.name == "workspace-only"));
-        }
+        AdapterEvent::SessionMeta { inventory, .. } => assert_registries_loaded(inventory),
         other => panic!("expected SessionMeta, got {other:?}"),
     }
 }
@@ -1594,7 +1572,7 @@ async fn hydration_meta_carries_loaded_registries() {
     let loaded =
         load_antigravity_transcript(home.path(), cwd.path(), Some(uuid), agent.id).unwrap();
     let meta = loaded.meta.expect("meta present");
-    assert_registries_loaded(&meta);
+    assert_registries_loaded(&meta.inventory);
     // Registries layer onto the parsed turns, not replace them.
     assert_eq!(loaded.turns.len(), 2);
 }
@@ -1613,33 +1591,24 @@ async fn hydration_none_conversation_still_surfaces_registries() {
     let meta = loaded
         .meta
         .expect("registry meta even with no conversation");
-    assert_registries_loaded(&meta);
+    assert_registries_loaded(&meta.inventory);
 }
 
-/// The staged registries as they must appear in hydrated meta — shared by the
-/// with-conversation and never-dispatched wiring seams.
-fn assert_registries_loaded(meta: &switchboard_harness::SessionMetaInfo) {
-    let servers = meta
-        .inventory
-        .mcp_servers
-        .as_ref()
-        .expect("MCP servers present");
-    assert!(servers.iter().any(|s| s.name == "tiddly"));
-    let skills = meta.inventory.skills.as_ref().expect("skills present");
+fn assert_registries_loaded(inventory: &SessionInventory) {
+    let servers = inventory.mcp_servers.as_ref().expect("MCP servers present");
     assert!(
-        skills
-            .iter()
-            .any(|s| s.name == "chrome-devtools-plugin/troubleshooting")
+        servers.iter().any(|s| s.name == "tiddly"),
+        "configured MCP server missing from inventory: {servers:?}"
     );
+    let skills = inventory.skills.as_ref().expect("skills present");
     assert_eq!(
-        skills
-            .iter()
-            .filter(|s| s.name == "troubleshooting")
-            .count(),
-        1,
-        "standalone skill reached hydrated meta once"
+        skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "chrome-devtools-plugin/troubleshooting",
+            "troubleshooting",
+            "workspace-only",
+        ]
     );
-    assert!(skills.iter().any(|s| s.name == "workspace-only"));
 }
 
 #[tokio::test]

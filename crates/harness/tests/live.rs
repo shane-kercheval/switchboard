@@ -3717,14 +3717,28 @@ async fn assert_antigravity_cli_lists_workspace_skill(cwd: &Path, skill: &str) {
         .args(["-p", "/skills", "--output-format", "json"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
         .await
         .expect("agy /skills must finish within 30 seconds")
         .expect("agy /skills should launch");
-    assert!(output.status.success(), "agy /skills: {}", output.status);
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("/skills JSON");
+    let status = output.status;
+    let stdout_empty = output.stdout.is_empty();
+    let stderr_empty = output.stderr.is_empty();
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "agy /skills: {status}, stdout empty: {stdout_empty}, stderr empty: {stderr_empty}, \
+             JSON error: {:?} at line {}, column {}",
+            error.classify(),
+            error.line(),
+            error.column(),
+        );
+    });
+    assert!(
+        status.success(),
+        "agy /skills: {status}, stdout empty: {stdout_empty}, stderr empty: {stderr_empty}, stdout is valid JSON"
+    );
     assert_eq!(response["num_turns"].as_u64(), Some(0));
     let skills = response["command"]["data"]["skills"]
         .as_array()

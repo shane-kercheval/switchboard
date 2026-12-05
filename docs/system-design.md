@@ -533,7 +533,7 @@ Different harnesses expose different telemetry. The sidebar fields below are int
 - **Context breakdown** — what is *in* the context window, per category and per item, as opposed to how full it is. Claude only, on demand; see the per-agent action below.
 - **Context after last turn (%)** — Claude binds the stream's `result.modelUsage.<model>.contextWindow` to the final parent assistant's exact resolved model id and divides the final parent call's post-turn occupancy by it; the usage-map key may add the observed `[1m]` context qualifier, but persisted provenance remains the assistant model used by the transcript. Codex enriches both operands from the session file's per-turn records. Antigravity's transcript carries no token/context data, and while its control stream's `result.usage` does report raw token counts, no **context window** appears anywhere — so it cannot compute the ratio. If upstream telemetry adds a context-window field, the asymmetry closes.
 
-Antigravity's model cell populates from its `SessionMeta` (parsed from the user-settings envelope) and its Environment row from `~/.gemini/config/` — MCP server and skill **names** only, with no runtime status; its cost / quota / context cells clean-hide. Antigravity account quota is available through MCP on request and has no sidebar meter ([Harness behavior](harness-behavior.md) §3).
+Antigravity's model cell comes from `SessionMeta`, parsed from the user-settings envelope. Environment lists MCP server names from `~/.gemini/config/` and skill names from the five standard folders and `~/.gemini/config/plugins/` (see the [SessionMeta source table in §9](#sessionmeta-per-harness-sources)). Neither list reports runtime status. The sidebar hides the cost, quota and context cells. Antigravity account quota is available through MCP on request and has no sidebar meter ([Harness behavior](harness-behavior.md) §3).
 
 Empty rows are not Switchboard-side roadmap items — they reflect what the underlying harness emits. If a harness adds a telemetry field upstream, the sidebar surface follows.
 
@@ -870,7 +870,7 @@ For each `SessionMeta` field, where each harness sources the value live (from th
 
 - **Project / workspace scope wins where Switchboard merges records by name.** Antigravity's skill scan only merges names, so it lists a standalone name once without choosing which file Antigravity loads.
 - **Codex and Antigravity share `~/.agents/skills/` for user-scope discovery.** Both also scan `<cwd>/.agents/skills/` for project skills.
-- **Display-only.** Failures to read config files / scan directories emit empty lists with a warning. Loader errors never propagate as `Result::Err`; dispatch is unaffected.
+- **Display-only.** Registry loader errors do not fail dispatch. The Antigravity skills loader skips a missing folder silently. An unreadable folder logs a warning and contributes no skills. The loader still scans the other folders.
 
 The `tools` field is preserved across the wire for the populated Claude-live path; it's reserved for a future symmetric registry surface across harnesses (Codex has no `init`-event tools list to draw from).
 

@@ -526,13 +526,11 @@ fn terminate_group_then_kill(child: &mut std::process::Child) {
 /// Gatekeeper validation.
 ///
 /// **Routine reads never wait on this window** — [`resolved_path`] returns a
-/// snapshot immediately. Four callers deliberately do wait, each with its own
-/// bound: turn dispatch (~3s, so an agent isn't spawned on a guessed PATH),
-/// auto-create (~5s, so a new project isn't seeded from one), Recheck (the full
-/// derived budget, because the user is watching a spinner), and the Codex
-/// account quota read (one full attempt — nothing waits on it, so there is no
-/// spinner to keep short). So this figure is not free — it is the ceiling those
-/// bounded waits are sized against.
+/// snapshot immediately. Turn dispatch and auto-create wait briefly so they
+/// can act on the login-shell PATH. Codex fork and account quota reads can wait
+/// one [`capture_attempt_budget`]. Recheck budgets two, for the superseded
+/// attempt and its replacement. This timeout is the ceiling for a single shell
+/// capture that those bounded waits are sized against.
 #[cfg(target_os = "macos")]
 pub const PATH_CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -1317,7 +1315,7 @@ pub fn fetch_version_in(
     cwd: Option<&Path>,
 ) -> Result<Option<String>, VersionNotStarted> {
     let resolved = resolve_binary(binary).map_err(|_| VersionNotStarted)?;
-    match fetch_resolved_version(&resolved, cwd, VERSION_PROBE_TIMEOUT) {
+    match fetch_resolved_version(&resolved, cwd, VERSION_PROBE_TIMEOUT, run_bounded) {
         Ok(version) => Ok(version),
         Err(BoundedFailure::Spawn(_)) => Err(VersionNotStarted),
         Err(BoundedFailure::TimedOut | BoundedFailure::Cancelled) => Ok(None),
@@ -1328,6 +1326,7 @@ pub(crate) fn fetch_resolved_version(
     resolved: &Path,
     cwd: Option<&Path>,
     timeout: Duration,
+    run: impl FnOnce(std::process::Command, Duration) -> Result<BoundedOutput, BoundedFailure>,
 ) -> Result<Option<String>, BoundedFailure> {
     let mut command = resolved_command(resolved);
     if let Some(cwd) = cwd {
@@ -1342,7 +1341,7 @@ pub(crate) fn fetch_resolved_version(
     // An *unknown* verdict is accepted rather than rejected — the command ran and
     // produced output, and `parse_cli_version` rejects anything that isn't a
     // version string, so the parse is the real gate in that case.
-    let output = run_bounded(command, timeout)?;
+    let output = run(command, timeout)?;
     if output.success == Some(false) {
         return Ok(None);
     }
@@ -1901,6 +1900,50 @@ pub(crate) fn serialized_path_cache_test() -> tokio::sync::MutexGuard<'static, (
     PATH_CACHE_TEST_LOCK.blocking_lock()
 }
 
+#[cfg(all(test, target_os = "macos"))]
+struct RestoreTestPath(CaptureState);
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for RestoreTestPath {
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut self.0, CaptureState::Idle);
+        transition(&mut lock_path_cache(), state);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn with_resolved_path_for_test(path: String, check: impl FnOnce()) {
+    let _serial = serialized_path_cache_test();
+    with_resolved_path_for_test_locked(path, capture_attempt_budget(), check);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn with_resolved_path_for_test_locked(path: String, timeout: Duration, check: impl FnOnce()) {
+    let (mut cache, _) = CAPTURE_DONE
+        .wait_timeout_while(lock_path_cache(), timeout, |cache| {
+            matches!(cache.state, CaptureState::Capturing { .. })
+        })
+        .unwrap();
+    discard_unfinished_test_capture(&mut cache);
+    let previous = std::mem::replace(&mut cache.state, CaptureState::Resolved { path });
+    bump_revision(&mut cache);
+    drop(cache);
+    let _restore = RestoreTestPath(previous);
+    check();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn discard_unfinished_test_capture(cache: &mut PathCache) {
+    if let CaptureState::Capturing { cancel, .. } = &cache.state {
+        // A test can leave a capture with no owner. Fence off late workers
+        // without keeping or restoring a state that may never settle.
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        cache.generation = cache.generation.wrapping_add(1);
+        transition(cache, CaptureState::Idle);
+        CAPTURE_DONE.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2211,6 +2254,7 @@ mod tests {
         // restarts — reading `prior_failures` straight back out of this state.
         {
             let mut cache = lock_path_cache();
+            discard_unfinished_test_capture(&mut cache);
             let generation = cache.generation;
             cache.state = CaptureState::Capturing {
                 generation,
@@ -2230,6 +2274,50 @@ mod tests {
             "history must clear from Capturing too: {:?}",
             lock_path_cache().state
         );
+        discard_unfinished_test_capture(&mut lock_path_cache());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_test_path_supersedes_an_ownerless_capture() {
+        let _serial = serialized_path_cache_test();
+        // Model Recheck after its real capture finished, just before it
+        // installs the synthetic mid-retry state.
+        {
+            let mut cache = lock_path_cache();
+            cache.generation = cache.generation.wrapping_add(1);
+            let generation = cache.generation;
+            transition(
+                &mut cache,
+                CaptureState::Capturing {
+                    generation,
+                    prior_failures: 4,
+                    cancel: no_cancel(),
+                },
+            );
+        }
+        invalidate_path_cache();
+        let generation = lock_path_cache().generation;
+        let synthetic = "/synthetic-test-path";
+        with_resolved_path_for_test_locked(synthetic.to_owned(), Duration::ZERO, || {
+            let mut cache = lock_path_cache();
+            publish_capture(
+                &mut cache,
+                generation,
+                Some("/late-capture-path".to_owned()),
+                std::time::Instant::now(),
+            );
+            assert!(matches!(&cache.state, CaptureState::Resolved { path } if path == synthetic));
+        });
+        let mut cache = lock_path_cache();
+        assert!(matches!(cache.state, CaptureState::Idle));
+        publish_capture(
+            &mut cache,
+            generation,
+            Some("/late-capture-path".to_owned()),
+            std::time::Instant::now(),
+        );
+        assert!(matches!(cache.state, CaptureState::Idle));
     }
 
     #[cfg(target_os = "macos")]
@@ -2422,6 +2510,8 @@ mod tests {
         let output = run_bounded(command, Duration::from_secs(30)).expect("should complete");
 
         assert_eq!(output.success, Some(true));
+        assert!(output.exceeded_cap, "capture must report discarded stdout");
+        assert!(output.reached_eof, "the reader must drain past the cap");
         // Bounded, not unbounded: the whole point is that a chatty profile can't
         // grow the buffer without limit.
         assert!(
@@ -2438,6 +2528,52 @@ mod tests {
             "expected the tail to survive truncation, got: {:?}",
             String::from_utf8_lossy(&output.stdout[output.stdout.len().saturating_sub(80)..])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_child_can_leave_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("descendant.pid");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"/bin/sleep 30 & printf '%s\n' "$!" > "$1"; printf '%s' '{"groups":[]}'"#,
+            "fake-agy",
+        ]);
+        command.arg(&pid_file);
+
+        let output = run_bounded(command, Duration::from_secs(10));
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .expect("stop the sleep started by this test");
+
+        let output = output.expect("the direct child exited");
+        assert_eq!(output.success, Some(true));
+        assert_eq!(output.stdout, br#"{"groups":[]}"#);
+        assert!(!output.reached_eof);
+        assert!(!output.exceeded_cap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_closes_stdin_even_if_given_readable_input() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(input.path(), b"sentinel\n").unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.stdin(std::fs::File::open(input.path()).unwrap());
+        command.args(["-c", "if read -r line; then exit 3; fi; printf %s eof"]);
+
+        let output = run_bounded(command, Duration::from_secs(10)).unwrap();
+        assert_eq!(output.success, Some(true));
+        assert_eq!(output.stdout, b"eof");
     }
 
     #[cfg(unix)]

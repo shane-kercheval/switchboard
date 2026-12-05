@@ -3697,8 +3697,9 @@ async fn live_antigravity_reads_account_usage() {
                 .as_str()
                 .expect("reset_time must be a string");
             assert!(
-                chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
-                "reset_time must be RFC 3339"
+                matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
+                    && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
+                "reset_time must be RFC 3339 with a T separator"
             );
         }
     }

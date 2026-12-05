@@ -48,8 +48,8 @@ const CLAUDE_WINDOWS: &[(&str, Scope, Option<&str>)] = &[
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HarnessUsageReport {
     pub harness: String,
-    /// When the account's reading was taken (Codex: the whole reading; Claude:
-    /// the newest reading, each window dating itself).
+    /// Dates the whole reading for Codex and Antigravity, or the newest
+    /// individual window reading for Claude.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<DateTime<Utc>>,
     /// Codex's own statement of whether included usage may be drawn on now:
@@ -658,44 +658,52 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn both_readers_start_together_and_share_one_caller_deadline() {
-        let env = TestEnv::new();
-        let (codex_started, codex_release, codex_runs) =
-            park_reader(&env.state.codex_usage_reader, codex_usage(42));
-        let (agy_started, agy_release, agy_runs) =
-            park_reader(&env.state.antigravity_usage_reader, antigravity_usage(0.25));
-        let cancel = CancellationToken::new();
-        let budget = Duration::from_secs(45);
-        let first = get_usage(env.handle(), budget, &cancel);
-        let second = get_usage(env.handle(), budget, &cancel);
-        tokio::pin!(first, second);
-        assert!(futures::poll!(&mut first).is_pending());
-        assert!(futures::poll!(&mut second).is_pending());
-        let started = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(codex_started.notified(), agy_started.notified());
-        })
-        .await
-        .expect("both reads must start before either is released");
-        tokio::time::advance(Duration::from_secs(40)).await;
-        agy_release.notify_one();
-        for report in [first.await.unwrap(), second.await.unwrap()] {
-            assert_eq!(report.len(), 1);
-            assert_eq!(report[0].harness, "antigravity");
-            assert_eq!(report[0].windows[0].scope, Scope::ModelPool);
-        }
-        assert_eq!(started.elapsed(), budget);
-        assert_eq!(codex_runs.load(Ordering::SeqCst), 1);
-        assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+        for ready_harness in ["antigravity", "codex"] {
+            let env = TestEnv::new();
+            let (codex_started, codex_release, codex_runs) =
+                park_reader(&env.state.codex_usage_reader, codex_usage(42));
+            let (agy_started, agy_release, agy_runs) =
+                park_reader(&env.state.antigravity_usage_reader, antigravity_usage(0.25));
+            let cancel = CancellationToken::new();
+            let budget = Duration::from_secs(45);
+            let first = get_usage(env.handle(), budget, &cancel);
+            let second = get_usage(env.handle(), budget, &cancel);
+            tokio::pin!(first, second);
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(codex_started.notified(), agy_started.notified());
+            })
+            .await
+            .expect("both reads must start before either is released");
+            tokio::time::advance(Duration::from_secs(40)).await;
+            let (ready, pending, scope) = if ready_harness == "antigravity" {
+                (&agy_release, &codex_release, Scope::ModelPool)
+            } else {
+                (&codex_release, &agy_release, Scope::Account)
+            };
+            ready.notify_one();
+            for report in [first.await.unwrap(), second.await.unwrap()] {
+                assert_eq!(report.len(), 1);
+                assert_eq!(report[0].harness, ready_harness);
+                assert_eq!(report[0].windows[0].scope, scope);
+            }
+            assert_eq!(started.elapsed(), budget, "{ready_harness} finished first");
+            assert_eq!(codex_runs.load(Ordering::SeqCst), 1);
+            assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
 
-        codex_release.notify_one();
-        let next = get_usage(env.handle(), budget, &cancel).await.unwrap();
-        assert_eq!(
-            next.len(),
-            2,
-            "the pending read survived both callers timing out"
-        );
-        assert_eq!(codex_runs.load(Ordering::SeqCst), 1);
-        assert!(lock(&env.state.harness_usage).harnesses.is_empty());
+            pending.notify_one();
+            let next = get_usage(env.handle(), budget, &cancel).await.unwrap();
+            assert_eq!(
+                next.len(),
+                2,
+                "the pending read survived both callers timing out"
+            );
+            assert_eq!(codex_runs.load(Ordering::SeqCst), 1);
+            assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+            assert!(lock(&env.state.harness_usage).harnesses.is_empty());
+        }
     }
 
     #[tokio::test]

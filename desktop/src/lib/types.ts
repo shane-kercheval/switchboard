@@ -373,7 +373,8 @@ export type NormalizedEvent =
       spend?: TurnSpend | null;
       // The model and reasoning effort this turn ran on, for the per-turn
       // transcript footer. `model` populated for all model-reporting
-      // harnesses; `effort` Codex-only. Absent → render nothing.
+      // harnesses. Claude Code, Codex and Antigravity can report `effort`.
+      // Absent fields do not render.
       model?: string | null;
       effort?: string | null;
       // Stable hydration key — the same per-turn id this turn carries on disk,
@@ -490,7 +491,8 @@ export type LoadedTurn =
       spend?: TurnSpend | null;
       // Per-turn model + effort reconstructed by the backend from the harness
       // session file (not a sidecar — harness-owned). `model` for all
-      // model-reporting harnesses; `effort` Codex-only. Absent → render nothing.
+      // model-reporting harnesses. Claude Code, Codex and Antigravity can report `effort`.
+      // Absent fields do not render.
       model?: string | null;
       effort?: string | null;
       // Stable hydration key (re-parse-invariant): the hydrate merge dedups on

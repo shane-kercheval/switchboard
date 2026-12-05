@@ -17,7 +17,7 @@
 //!   exit behavior varies by failure shape (timeout and empty prompt exit 1, an
 //!   exactly-a-flag-token prompt exits 2) but the full map is unprobed.
 //! - **the conversation transcript** carries one record per "step": user input,
-//!   model planner responses (with `thinking` + `tool_calls`), and tool
+//!   model planner responses (with `model`, `thinking` and `tool_calls`), and tool
 //!   results (`RUN_COMMAND`, `VIEW_FILE`, other `CortexStep*` types). It
 //!   has no top-level metadata record and no terminal "turn complete"
 //!   record — the conversation UUID lives in the directory name, and the
@@ -65,6 +65,35 @@ pub struct TranscriptRecord {
     pub thinking: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// Decode model metadata separately so an unusable field cannot reject the reply.
+pub(super) fn reply_model_from_line(
+    record: &TranscriptRecord,
+    line: &str,
+) -> Option<super::ModelAndEffort> {
+    #[derive(Deserialize)]
+    struct ReplyModel {
+        model: Option<String>,
+    }
+
+    if !record.is_planner_response() {
+        return None;
+    }
+    let metadata = serde_json::from_str::<ReplyModel>(line).ok()?;
+    let id = metadata.model.as_deref()?;
+    if id.trim().is_empty() {
+        return None;
+    }
+    let (id, effort) = id
+        .rsplit_once('-')
+        .filter(|(base, effort)| !base.trim().is_empty() && super::EFFORT_LEVELS.contains(effort))
+        .map_or((id, None), |(id, effort)| (id, Some(effort.to_owned())));
+    let label = super::model_catalog::catalog()
+        .ok()
+        .and_then(|catalog| catalog.label(id))
+        .unwrap_or(id);
+    Some((label.to_owned(), effort))
 }
 
 /// A tool invocation inside a `PLANNER_RESPONSE.tool_calls[]`. Compact
@@ -771,6 +800,52 @@ mod tests {
 
     fn parse(line: &str) -> TranscriptRecord {
         serde_json::from_str(line).expect("valid record")
+    }
+
+    #[test]
+    fn malformed_reply_models_do_not_reject_payload() {
+        let nested = format!("\"model\":{}0{}", "[".repeat(150), "]".repeat(150));
+        let cases = [
+            ("duplicate", r#""model":"gemini-4-neon-high","model":null"#),
+            ("deeply nested", nested.as_str()),
+            ("out of range", r#""model":1e400"#),
+        ];
+        let mut failures = Vec::new();
+        for (kind, model) in cases {
+            let line = format!(
+                r#"{{"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack","thinking":"checking","tool_calls":[{{"name":"read_file"}}],{model}}}"#
+            );
+            match serde_json::from_str::<TranscriptRecord>(&line) {
+                Ok(record) => {
+                    assert_eq!(record.content.as_deref(), Some("ack"), "{kind}");
+                    assert_eq!(record.thinking.as_deref(), Some("checking"), "{kind}");
+                    assert_eq!(reply_model_from_line(&record, &line), None, "{kind}");
+                    assert_eq!(record.tool_calls.unwrap()[0].name, "read_file", "{kind}");
+                }
+                Err(error) => failures.push(format!("{kind}: {error}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn reply_model_effort_suffix_needs_a_nonempty_base() {
+        for (input, model, effort) in [
+            ("gemini-future-high", "gemini-future", Some("high")),
+            ("-high", "-high", None),
+            (" -high", " -high", None),
+            ("high", "high", None),
+        ] {
+            let line = serde_json::json!({
+                "source": "MODEL", "type": "PLANNER_RESPONSE", "model": input,
+            })
+            .to_string();
+            assert_eq!(
+                reply_model_from_line(&parse(&line), &line),
+                Some((model.to_owned(), effort.map(str::to_owned))),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

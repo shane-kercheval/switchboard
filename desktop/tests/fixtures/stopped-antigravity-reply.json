@@ -1,0 +1,49 @@
+{
+  "items": [
+    {
+      "kind": "user_message",
+      "id": "00000000-0000-0000-0000-000000000003",
+      "send_id": "00000000-0000-0000-0000-000000000003",
+      "agent_ids": ["00000000-0000-0000-0000-000000000002"],
+      "text": "Without using any tools, write a 700-word essay about rivers.",
+      "attachments": [],
+      "at": "2026-12-04T16:20:40.250Z"
+    },
+    {
+      "kind": "outcome",
+      "turn_id": "00000000-0000-0000-0000-000000000004",
+      "send_id": "00000000-0000-0000-0000-000000000003",
+      "agent_id": "00000000-0000-0000-0000-000000000002",
+      "status": "cancelled",
+      "reason": "user",
+      "failure_kind": null,
+      "at": "2026-12-04T16:20:40.250Z"
+    },
+    {
+      "kind": "agent_turn",
+      "turn_id": "00000000-0000-0000-0000-000000000005",
+      "send_id": "00000000-0000-0000-0000-000000000003",
+      "agent_id": "00000000-0000-0000-0000-000000000002",
+      "send_correlation": "positional",
+      "started_at": "2026-12-04T16:20:47Z",
+      "ended_at": "2026-12-04T16:20:47Z",
+      "status": "failed",
+      "items": [
+        {
+          "item_kind": "text",
+          "kind": "thinking",
+          "text": "Request specifies avoiding external tools and generating an "
+        },
+        {
+          "item_kind": "text",
+          "kind": "text",
+          "text": "Rivers are the arteries of the planet, carrying water, sediment, and nutrients f"
+        }
+      ],
+      "usage": null,
+      "model": "Gemini 4 Neon",
+      "effort": "low"
+    }
+  ],
+  "agents": []
+}

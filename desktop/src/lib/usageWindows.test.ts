@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   claudeRateLimitView,
   claudeStoredWindows,
+  antigravityAccountWindows,
   codexAccountUsageView,
   type StoredUsageWindow,
 } from "./usageWindows";
@@ -927,7 +928,7 @@ describe("codexAccountUsageView against the recorded credits-covered response", 
 describe("the shared usage fixture", () => {
   type ExpectedWindow = {
     key: string;
-    scope: "account" | "model";
+    scope: "account" | "model" | "model_pool";
     used_fraction: number;
     resets_at: string | null;
     observed_at?: string;
@@ -938,10 +939,12 @@ describe("the shared usage fixture", () => {
     harnesses: {
       claude_code?: { payload: unknown; windows: Record<string, StoredUsageWindow> };
       codex?: { payload: unknown };
+      antigravity?: { payload: unknown };
     };
     expected: {
       claude_code?: { windows: ExpectedWindow[] };
       codex?: { windows: ExpectedWindow[] };
+      antigravity?: { windows: ExpectedWindow[] };
     };
   };
   const fixture = JSON.parse(
@@ -952,6 +955,15 @@ describe("the shared usage fixture", () => {
   it("holds cases", () => {
     expect(fixture.cases.length).toBeGreaterThanOrEqual(2);
   });
+
+  const antigravityLabels: Record<string, string> = {
+    "gemini-5h": "5-hour · Gemini",
+    "gemini-weekly": "Weekly · Gemini",
+    "3p-weekly": "Weekly · Claude/GPT",
+    "research-5h": "5-hour · Research Models",
+    "research-weekly": "Weekly · Research Models",
+    "research-month": "Monthly · Research Models",
+  };
 
   for (const c of fixture.cases) {
     const nowMs = Date.parse(c.now);
@@ -976,6 +988,30 @@ describe("the shared usage fixture", () => {
         );
       });
     }
+    if (c.harnesses.antigravity !== undefined) {
+      it(`${c.name}: draws the named and used Antigravity windows without requiring membership`, () => {
+        const view = antigravityAccountWindows(c.harnesses.antigravity!.payload, nowMs);
+        expect(
+          view.map((w) => ({
+            key: w.key,
+            label: w.label,
+            used_fraction: w.usedFraction,
+            resets_at: w.resetsAtMs === null ? null : iso(w.resetsAtMs),
+            exhausted: w.limitReached === true,
+          })),
+        ).toEqual(
+          c.expected.antigravity?.windows
+            .filter((w) => w.scope === "model_pool" && w.key in antigravityLabels)
+            .map((w) => ({
+              key: w.key,
+              label: antigravityLabels[w.key],
+              used_fraction: w.used_fraction,
+              resets_at: w.resets_at,
+              exhausted: w.used_fraction === 1,
+            })),
+        );
+      });
+    }
     if (c.harnesses.codex !== undefined) {
       it(`${c.name}: draws the account-scoped Codex windows agent access reports, and no reserve`, () => {
         const view = codexAccountUsageView(c.harnesses.codex!.payload, nowMs);
@@ -993,4 +1029,46 @@ describe("the shared usage fixture", () => {
       });
     }
   }
+});
+
+describe("Antigravity meter edge cases", () => {
+  it.each([
+    ["invalid", { remaining_fraction: -1 }],
+    ["expired", { reset_time: "2026-12-04T22:44:00Z" }],
+    ["unused", { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }],
+  ] as const)("keeps the first displayable bucket after an %s copy of its ID", (_, rejected) => {
+    const now = Date.parse("2026-12-04T22:45:00Z");
+    const gemini = { id: "gemini-5h", window: "5h", remaining_fraction: 0.75 };
+    const sibling = { id: "3p-5h", window: "5h", remaining_fraction: 0.5 };
+    const groups = [
+      { buckets: [{ ...gemini, ...rejected }] },
+      { buckets: [gemini] },
+      { buckets: [{ ...gemini, remaining_fraction: 0.1 }, sibling] },
+    ];
+    expect(antigravityAccountWindows({ groups }, now).map((w) => [w.key, w.usedFraction])).toEqual([
+      ["gemini-5h", 0.25],
+      ["3p-5h", 0.5],
+    ]);
+  });
+
+  it("keeps named buckets with invalid resets and warns only at exact exhaustion", () => {
+    const now = Date.parse("2026-12-04T22:45:00Z");
+    const buckets = [
+      { id: "3p-5h", window: "5h", remaining_fraction: 0.001, reset_time: "2026-12-07 01:02:03Z" },
+      { id: "gemini-5h", window: "5h", remaining_fraction: 1, reset_time: "2026-02-30T00:00:00Z" },
+      {
+        id: "gemini-weekly",
+        window: "weekly",
+        remaining_fraction: 0,
+        reset_time: "2026-12-07t01:02:03z",
+      },
+    ];
+    const rows = antigravityAccountWindows({ groups: [{ buckets }] }, now);
+    expect(rows.map((w) => [w.label, w.resetsAtMs, w.limitReached])).toEqual([
+      ["5-hour · Claude/GPT", null, undefined],
+      ["5-hour · Gemini", null, undefined],
+      ["Weekly · Gemini", Date.parse("2026-12-07T01:02:03Z"), true],
+    ]);
+    expect(Math.round(rows[0]!.usedFraction * 100)).toBe(100);
+  });
 });

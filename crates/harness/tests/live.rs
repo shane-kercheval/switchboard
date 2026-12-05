@@ -12,12 +12,14 @@ use futures::StreamExt;
 use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
+use switchboard_harness::antigravity::paths as agy_paths;
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, CODEX_FORK_TIMEOUT, ClaudeCodeAdapter, CodexAdapter,
-    CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, FailureKind,
-    HarnessAdapter, RateLimitSource, ToolFacet, Turn, TurnItem, TurnOutcome, TurnUsage,
-    UserPromptSource, claude_session_file_path, find_codex_session_file_for_attach,
-    fork_codex_session, load_antigravity_transcript, load_claude_transcript, load_codex_transcript,
+    CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, EditPair,
+    EditedFile, FailureKind, HarnessAdapter, RateLimitSource, ToolFacet, Turn, TurnItem,
+    TurnOutcome, TurnUsage, UserPromptSource, claude_session_file_path,
+    find_codex_session_file_for_attach, fork_codex_session, load_antigravity_transcript,
+    load_claude_transcript, load_codex_transcript,
 };
 use uuid::Uuid;
 
@@ -3638,15 +3640,204 @@ fn antigravity_capture(events: &[AdapterEvent]) -> Option<Uuid> {
 }
 
 #[tokio::test]
+#[ignore = "requires agy 1.5.22+ authenticated with a subscription — run with: make test-live-antigravity"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_reads_account_usage() {
+    let response = switchboard_harness::antigravity::account_usage::read_usage_response(
+        Path::new("agy"),
+        switchboard_harness::antigravity::account_usage::ACCOUNT_USAGE_TIMEOUT,
+    )
+    .await
+    .expect("the authenticated CLI must answer agy usage --json");
+    assert!(
+        response.raw()["num_turns"].as_u64() == Some(0),
+        "usage must start no turn"
+    );
+    assert!(
+        response.raw()["conversation_id"].as_str() == Some(""),
+        "usage must create no conversation"
+    );
+    let usage = response
+        .into_usage()
+        .expect("command.data.groups must be an array");
+    assert!(
+        !usage.groups.is_empty(),
+        "the subscription must report a pool"
+    );
+    for group in &usage.groups {
+        assert!(
+            group["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        );
+        let membership = group["description"]
+            .as_str()
+            .and_then(|description| description.strip_prefix("Models within this group: "));
+        assert!(membership.is_some_and(|models| !models.trim().is_empty()));
+        let buckets = group["buckets"]
+            .as_array()
+            .expect("a pool must carry buckets");
+        assert!(!buckets.is_empty(), "a pool must carry at least one window");
+        for bucket in buckets {
+            assert!(
+                bucket["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+            );
+            assert!(
+                bucket["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty())
+            );
+            assert!(matches!(bucket["window"].as_str(), Some("5h" | "weekly")));
+            assert!(
+                bucket["remaining_fraction"]
+                    .as_f64()
+                    .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
+            );
+            let reset = bucket["reset_time"]
+                .as_str()
+                .expect("reset_time must be a string");
+            assert!(
+                matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
+                    && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
+                "reset_time must be RFC 3339 with a T separator"
+            );
+        }
+    }
+    let stored = serde_json::to_value(usage).unwrap();
+    assert!(
+        stored
+            .as_object()
+            .is_some_and(|object| object.len() == 1 && object.contains_key("groups"))
+    );
+}
+
+async fn assert_antigravity_cli_lists_workspace_skill(cwd: &Path, skill: &str) {
+    let mut command = tokio::process::Command::new("agy");
+    command
+        .args(["-p", "/skills", "--output-format", "json"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+        .await
+        .expect("agy /skills must finish within 30 seconds")
+        .expect("agy /skills should launch");
+    let status = output.status;
+    let stdout_empty = output.stdout.is_empty();
+    let stderr_empty = output.stderr.is_empty();
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "agy /skills: {status}, stdout empty: {stdout_empty}, stderr empty: {stderr_empty}, \
+             JSON error: {:?} at line {}, column {}",
+            error.classify(),
+            error.line(),
+            error.column(),
+        );
+    });
+    assert!(
+        status.success(),
+        "agy /skills: {status}, stdout empty: {stdout_empty}, stderr empty: {stderr_empty}, stdout is valid JSON"
+    );
+    assert_eq!(response["num_turns"].as_u64(), Some(0));
+    let skills = response["command"]["data"]["skills"]
+        .as_array()
+        .expect("/skills must return command.data.skills");
+    assert!(
+        skills
+            .iter()
+            .any(|entry| entry["name"].as_str() == Some(skill)),
+        "agy /skills must list the staged workspace skill {skill}"
+    );
+}
+
+async fn assert_saved_antigravity_reply_model(home: &Path, conversation_id: Uuid) {
+    let assert_model = |path: &Path| {
+        let name = path
+            .file_name()
+            .expect("transcript file name")
+            .to_string_lossy();
+        let saved = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{name}: cannot read saved transcript: {error}"));
+        let answer = transcript_records(&saved)
+            .filter(|record| {
+                record["source"] == "MODEL"
+                    && record["type"] == "PLANNER_RESPONSE"
+                    && record["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+            .last()
+            .unwrap_or_else(|| panic!("{name}: no saved planner reply with answer text"));
+        assert_eq!(
+            answer["model"].as_str(),
+            Some("gemini-4-neon-low"),
+            "{name}: saved planner reply model"
+        );
+    };
+
+    let compact = agy_paths::transcript_path(home, conversation_id);
+    assert_model(&compact);
+    let full = compact.with_file_name("transcript_full.jsonl");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if agy_paths::preferred_transcript_path(home, conversation_id) == full {
+            assert_model(&full);
+            eprintln!("transcript_full.jsonl checked: the saved planner model matched");
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!("transcript_full.jsonl not checked: did not catch up within three seconds");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "transcript_full.jsonl: saved planner reply model")]
+async fn antigravity_saved_reply_model_guard_rejects_missing_full_metadata() {
+    let home = tempfile::TempDir::new().unwrap();
+    let conversation_id = Uuid::now_v7();
+    let compact = agy_paths::transcript_path(home.path(), conversation_id);
+    std::fs::create_dir_all(compact.parent().unwrap()).unwrap();
+    std::fs::write(
+        &compact,
+        "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"ack\",\"model\":\"gemini-4-neon-low\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        compact.with_file_name("transcript_full.jsonl"),
+        "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"ack\"}\n",
+    )
+    .unwrap();
+
+    assert_saved_antigravity_reply_model(home.path(), conversation_id).await;
+}
+
+#[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
 async fn live_antigravity_basic_turn_completes() {
-    // cwd is a tempdir so the sidecar lands in a clean location. Note: `agy`
-    // also writes a `.antigravitycli/` dir into cwd as a side effect — fine
-    // here because the tempdir is discarded.
+    const SKILL: &str = "switchboard-live-workspace-skill";
     let tmp = tempfile::TempDir::new().unwrap();
+    let skill_dir = tmp.path().join(".agents/skills").join(SKILL);
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: {SKILL}\ndescription: An inert inventory test fixture.\n---\n\nNo actions.\n"),
+    )
+    .unwrap();
+    assert_antigravity_cli_lists_workspace_skill(tmp.path(), SKILL).await;
+
     let adapter = AntigravityAdapter::new();
-    let agent = live_antigravity_agent();
+    let agent = AgentRecord {
+        model: Some("gemini-4-neon".to_owned()),
+        effort: Some("low".to_owned()),
+        ..live_antigravity_agent()
+    };
     let turn_id = Uuid::now_v7();
 
     let events = antigravity_live_turn(
@@ -3691,27 +3882,28 @@ async fn live_antigravity_basic_turn_completes() {
         "expected TurnEnd(Completed), got: {terminal:?}"
     );
 
-    // SessionMeta fires post-terminal. Model is best-effort from the user
-    // settings envelope; mcp_servers / skills come from the dispatch-time
-    // loader injection (`~/.gemini/config/mcp_config.json` and
-    // `~/.gemini/config/plugins/*/skills/*`). Structural-only checks — the
-    // dev env varies, so we assert presence and types, not values (matching
-    // Codex live discipline).
-    let session_meta = events
+    let inventory = events
         .iter()
-        .find(|e| matches!(e, AdapterEvent::SessionMeta { .. }))
+        .find_map(|e| match e {
+            AdapterEvent::SessionMeta { inventory, .. } => Some(inventory),
+            _ => None,
+        })
         .expect("Antigravity must emit SessionMeta post-terminal");
-    match session_meta {
-        AdapterEvent::SessionMeta { inventory, .. } => {
-            assert!(
-                inventory.tools.is_none(),
-                "Antigravity announces no tool inventory — absent, not empty"
-            );
-            let _: &Option<Vec<_>> = &inventory.mcp_servers;
-            let _: &Option<Vec<_>> = &inventory.skills;
-        }
-        other => panic!("expected SessionMeta, got {other:?}"),
-    }
+    assert!(
+        inventory.tools.is_none(),
+        "Antigravity announces no tool inventory — absent, not empty"
+    );
+    let _: &Option<Vec<_>> = &inventory.mcp_servers;
+    let assert_workspace_skill = |inventory: &switchboard_harness::SessionInventory,
+                                  source: &str| {
+        let skills = inventory.skills.as_ref().expect("skills inventory present");
+        assert_eq!(
+            skills.iter().filter(|s| s.name == SKILL).count(),
+            1,
+            "{source} must list the staged workspace skill once"
+        );
+    };
+    assert_workspace_skill(inventory, "SessionMeta");
 
     // The first turn emits a capture event carrying the conversation UUID (the
     // dispatcher persists it to the registry; no sidecar is written).
@@ -3721,6 +3913,12 @@ async fn live_antigravity_basic_turn_completes() {
         !conversation_id.is_nil(),
         "captured conversation UUID must be non-nil"
     );
+    assert_saved_antigravity_reply_model(&home_dir(), conversation_id).await;
+    let loaded =
+        load_antigravity_transcript(&home_dir(), tmp.path(), Some(conversation_id), agent.id)
+            .expect("load the saved Antigravity conversation");
+    assert!(!loaded.turns.is_empty(), "the saved transcript must load");
+    assert_workspace_skill(&loaded.meta.expect("reopened meta").inventory, "reopen");
 
     let sidecar = tmp
         .path()
@@ -5362,14 +5560,9 @@ async fn live_codex_compact_of_a_fork_keeps_its_inherited_context() {
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
 #[serial_test::serial(antigravity)]
-async fn live_antigravity_model_change_announced_on_resume() {
-    // Antigravity's per-turn model history is a *carry-forward* of the
-    // `USER_SETTINGS_CHANGE` sentence, which `agy` writes on the first turn and
-    // whenever the model changes. Each turn passes its model with `--model`,
-    // the way Switchboard does; probed @ 1.5.12, a resume on a different model
-    // writes "from Gemini 4 Hydrogen (Low) to Gemini 4 Neon (Low)" and leaves
-    // `~/.gemini/antigravity-cli/settings.json` untouched. The test therefore
-    // never writes the developer's global `agy` settings.
+async fn live_antigravity_model_change_is_reported_on_resume() {
+    // The adapter passes the model with `--model` on each turn without
+    // changing the harness's global settings.
     let cwd = tempfile::TempDir::new().unwrap();
     let adapter = AntigravityAdapter::new();
     let agent_id = Uuid::now_v7();
@@ -5429,7 +5622,7 @@ async fn live_antigravity_model_change_announced_on_resume() {
         "turn 2 per-turn model = Gemini 4 Neon; got {m2:?}"
     );
 
-    // Hydration reconstructs the carry-forward from the transcript.
+    // The reopened transcript reports the model each turn ran on.
     let hydrated =
         load_antigravity_transcript(&home_dir(), cwd.path(), Some(conversation_id), agent_id)
             .expect("hydrate");
@@ -6245,6 +6438,169 @@ async fn live_antigravity_file_tools_emit_read_edit_and_write_facets() {
     assert_eq!(
         reopened, live,
         "reopening must show the same file displays as the live turn"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_multi_edit_draws_both_changes() {
+    for attempt in 1..=2 {
+        let tmp = tempfile::Builder::new()
+            .prefix("agy-multi-edit")
+            .tempdir()
+            .unwrap();
+        let cwd = tmp.path().canonicalize().unwrap();
+        let path = cwd.join("EDIT_ME.txt");
+        std::fs::write(&path, "alpha\nbravo\ncharlie\ndelta\n").unwrap();
+        let adapter = AntigravityAdapter::new();
+        let agent = AgentRecord {
+            model: Some("gemini-4-neon".to_owned()),
+            effort: Some("low".to_owned()),
+            ..live_antigravity_agent()
+        };
+        let prompt = format!(
+            "Use one edit_file call with Edits to replace alpha with ALPHA and delta with DELTA, in that order, in {}. Do not use the shell or subagents. Reply only ack.",
+            path.display()
+        );
+        let events = antigravity_live_turn(
+            &adapter,
+            &agent,
+            &cwd,
+            &prompt,
+            Uuid::now_v7(),
+            RetryPolicy::Never,
+        )
+        .await;
+        let edits: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::ToolStarted {
+                    tool_use_id,
+                    name,
+                    input,
+                    facet,
+                    ..
+                } if name == "edit_file" => Some((tool_use_id, input, facet)),
+                _ => None,
+            })
+            .collect();
+        let pairs: usize = edits
+            .iter()
+            .flat_map(|(_, _, facet)| match facet {
+                ToolFacet::Edit { files } => files.as_slice(),
+                _ => &[],
+            })
+            .map(|file| file.edits.len())
+            .sum();
+        let summary = format!(
+            "attempt {attempt}: {} edit_file calls and {pairs} classified pairs",
+            edits.len()
+        );
+        let completed = events.iter().any(|event| {
+            matches!(event, AdapterEvent::TurnEnd { outcome, .. } if *outcome == TurnOutcome::Completed)
+        });
+        assert!(completed, "{summary}: the turn must complete");
+        let applied = |id: &str| {
+            events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::ToolCompleted { tool_use_id, is_error: false, .. } if tool_use_id == id
+        ))
+        };
+        let first = ("alpha", "ALPHA");
+        let second = ("delta", "DELTA");
+        let used_edits = edits.iter().any(|edit| edit.1.get("Edits").is_some());
+        if used_edits {
+            let [(id, _, facet)] = edits.as_slice() else {
+                panic!("{summary}: expected exactly one edit_file call with Edits");
+            };
+            let expected = antigravity_expected_edit(&path, &[first, second]);
+            assert_eq!(**facet, expected, "{summary}: live multi-edit facet");
+            assert!(applied(id), "{summary}: multi-edit must succeed");
+            assert_antigravity_multi_edit_reopens(&events, &cwd, agent.id, id, &expected, &summary);
+        } else {
+            let single_first = antigravity_expected_edit(&path, &[first]);
+            let single_second = antigravity_expected_edit(&path, &[second]);
+            assert!(
+                matches!(edits.as_slice(), [(id_a, _, a), (id_b, _, b)]
+                    if applied(id_a) && applied(id_b) &&
+                        ((**a == single_first && **b == single_second) ||
+                         (**b == single_first && **a == single_second))),
+                "{summary}: without Edits, expected exactly two successful single edits"
+            );
+        }
+        let disk_text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("{summary}: could not read the edited file"));
+        let expected_text = "ALPHA\nbravo\ncharlie\nDELTA\n";
+        assert_eq!(disk_text, expected_text, "{summary}: edited file contents");
+        if used_edits {
+            eprintln!("live_antigravity_multi_edit: Edits passed on attempt {attempt}");
+            return;
+        }
+        eprintln!("live_antigravity_multi_edit: {summary}, used two single edits");
+    }
+    panic!(
+        "The model did not send `Edits` in either attempt, so this run did not exercise multi-edit."
+    );
+}
+
+fn antigravity_expected_edit(path: &Path, pairs: &[(&str, &str)]) -> ToolFacet {
+    ToolFacet::Edit {
+        files: vec![EditedFile {
+            path: path.display().to_string(),
+            change: EditChange::Modified,
+            edits: pairs
+                .iter()
+                .map(|(old, new)| EditPair {
+                    old: (*old).to_owned(),
+                    new: (*new).to_owned(),
+                })
+                .collect(),
+            truncated: false,
+            moved_to: None,
+        }],
+    }
+}
+
+fn assert_antigravity_multi_edit_reopens(
+    events: &[AdapterEvent],
+    cwd: &Path,
+    agent_id: Uuid,
+    tool_use_id: &str,
+    expected: &ToolFacet,
+    summary: &str,
+) {
+    let conversation_id = antigravity_capture(events)
+        .unwrap_or_else(|| panic!("{summary}: no conversation ID was captured"));
+    let hydrated = load_antigravity_transcript(&home_dir(), cwd, Some(conversation_id), agent_id)
+        .unwrap_or_else(|_| panic!("{summary}: could not load the saved conversation"));
+    let (facet, is_error, completed_at) = hydrated
+        .turns
+        .iter()
+        .flat_map(|turn| match turn {
+            Turn::Agent { items, .. } => items.as_slice(),
+            _ => &[],
+        })
+        .find_map(|item| match item {
+            TurnItem::Tool {
+                tool_use_id: id,
+                facet,
+                is_error,
+                completed_at,
+                ..
+            } if id == tool_use_id => Some((facet, is_error, completed_at)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{summary}: edit tool is missing from the reopened transcript"));
+    assert_eq!(facet, expected, "{summary}: reopened multi-edit facet");
+    assert_eq!(
+        *is_error,
+        Some(false),
+        "{summary}: reopened edit must succeed"
+    );
+    assert!(
+        completed_at.is_some(),
+        "{summary}: reopened edit must have a completion timestamp"
     );
 }
 

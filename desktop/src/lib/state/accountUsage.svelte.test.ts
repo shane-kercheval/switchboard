@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -21,19 +21,25 @@ beforeEach(() => {
 
 /// A read the test controls the completion of, so "while one is in flight" is a
 /// real state rather than a race against the microtask queue.
-function heldRead(): { release: () => void; calls: () => number } {
+function heldRead(command = "read_codex_account_usage"): {
+  release: () => void;
+  fail: () => void;
+  calls: () => number;
+} {
   let release = (): void => {};
-  const gate = new Promise<void>((resolve) => {
+  let fail = (): void => {};
+  const gate = new Promise<void>((resolve, reject) => {
     release = () => resolve();
+    fail = () => reject(new Error("IPC unavailable"));
   });
   let calls = 0;
   invokeMock.mockImplementation(async (cmd: string) => {
-    if (cmd !== "read_codex_account_usage") return undefined;
+    if (cmd !== command) return undefined;
     calls += 1;
     await gate;
     return undefined;
   });
-  return { release, calls: () => calls };
+  return { release, fail, calls: () => calls };
 }
 
 describe("coalescing", () => {
@@ -42,12 +48,12 @@ describe("coalescing", () => {
     // seconds and fires at every turn end, so several agents finishing together
     // must not each spawn a subprocess.
     const read = heldRead();
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await vi.waitFor(() => expect(read.calls()).toBe(1));
 
-    accountUsage.requestAccountUsageRefresh();
-    accountUsage.requestAccountUsageRefresh();
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
+    accountUsage.requestAccountUsageRefresh("codex");
+    accountUsage.requestAccountUsageRefresh("codex");
     expect(read.calls()).toBe(1);
 
     read.release();
@@ -63,9 +69,9 @@ describe("coalescing", () => {
     // turn's consumption. Serving the later request from it would systematically
     // understate usage at exactly the moment it changed.
     const read = heldRead();
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await vi.waitFor(() => expect(read.calls()).toBe(1));
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     read.release();
     await accountUsage._testing.settled();
     expect(read.calls()).toBe(2);
@@ -74,9 +80,9 @@ describe("coalescing", () => {
   it("starts a fresh read once the previous one has settled", async () => {
     // The in-flight marker must clear, or every later refresh is silently
     // dropped for the life of the session.
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(invokeMock.mock.calls.filter((c) => c[0] === "read_codex_account_usage")).toHaveLength(
       2,
@@ -85,11 +91,11 @@ describe("coalescing", () => {
 
   it("keeps working after a failed read rather than wedging", async () => {
     invokeMock.mockRejectedValueOnce(new Error("ipc down"));
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
 
     invokeMock.mockResolvedValue({ ordinaryUsageAllowed: true, rateLimitsByLimitId: {} });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(usage.harnessUsage.codex?.payload).toEqual({
       ordinaryUsageAllowed: true,
@@ -116,11 +122,11 @@ describe("surviving a failure while handling a response", () => {
     // far more cheaply. The next request must still get through.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     invokeMock.mockResolvedValueOnce(throwsWhenRead());
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
 
     invokeMock.mockResolvedValue({ ordinaryUsageAllowed: true, rateLimitsByLimitId: {} });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(usage.harnessUsage.codex?.payload).toEqual({
       ordinaryUsageAllowed: true,
@@ -149,9 +155,9 @@ describe("surviving a failure while handling a response", () => {
       return { ordinaryUsageAllowed: true, rateLimitsByLimitId: {} };
     });
 
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await vi.waitFor(() => expect(calls).toBe(1));
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     release();
     await accountUsage._testing.settled();
 
@@ -176,7 +182,7 @@ describe("reporting a response we could not read", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     invokeMock.mockResolvedValue(unreadable);
     for (let i = 0; i < 3; i += 1) {
-      accountUsage.requestAccountUsageRefresh();
+      accountUsage.requestAccountUsageRefresh("codex");
       await accountUsage._testing.settled();
     }
     expect(
@@ -188,15 +194,15 @@ describe("reporting a response we could not read", () => {
   it("warns again after an intervening readable response", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     invokeMock.mockResolvedValue(unreadable);
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
 
     invokeMock.mockResolvedValue({ ordinaryUsageAllowed: true, rateLimitsByLimitId: {} });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
 
     invokeMock.mockResolvedValue(unreadable);
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(
       warn.mock.calls.filter((c) => String(c[0]).includes("unreadable response")),
@@ -218,7 +224,7 @@ describe("reporting a response we could not read", () => {
         },
       },
     });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     const line = String(warn.mock.calls.find((c) => String(c[0]).includes("unreadable"))?.[0]);
     expect(line).toContain("codex.primary");
@@ -232,12 +238,12 @@ describe("reporting a response we could not read", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     invokeMock.mockResolvedValue(unreadable);
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(info).not.toHaveBeenCalled();
 
     invokeMock.mockResolvedValue({ ordinaryUsageAllowed: true, rateLimitsByLimitId: {} });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(info.mock.calls.filter((c) => String(c[0]).includes("readable again"))).toHaveLength(1);
     warn.mockRestore();
@@ -254,7 +260,7 @@ describe("reporting a response we could not read", () => {
         base_model_inference: { normalModelSlug: "gpt-5.6-luna", primary: { usedPercent: 5 } },
       },
     });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(warn.mock.calls.filter((c) => String(c[0]).includes("unreadable response"))).toEqual([]);
     warn.mockRestore();
@@ -272,14 +278,14 @@ describe("handing the reading to the store", () => {
       rateLimitsByLimitId: { codex: { limitId: "codex", normalModelSlug: null } },
     };
     invokeMock.mockResolvedValue(payload);
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(usage.harnessUsage.codex?.payload).toEqual(payload);
   });
 
   it("stamps the reading so it outranks anything restored from disk", async () => {
     invokeMock.mockResolvedValue({ ordinaryUsageAllowed: true, rateLimitsByLimitId: {} });
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(usage.harnessUsage.codex?.observed_at).toBeDefined();
   });
@@ -291,8 +297,124 @@ describe("handing the reading to the store", () => {
     const held = { ordinaryUsageAllowed: true, rateLimitsByLimitId: { codex: {} } };
     usage.observeUsage("codex", { payload: held, observed_at: new Date().toISOString() });
     invokeMock.mockResolvedValue(null);
-    accountUsage.requestAccountUsageRefresh();
+    accountUsage.requestAccountUsageRefresh("codex");
     await accountUsage._testing.settled();
     expect(usage.harnessUsage.codex?.payload).toEqual(held);
+  });
+});
+
+describe("Antigravity refresh timing", () => {
+  const agy = "read_antigravity_account_usage";
+  const requestTurnEnd = (): void =>
+    accountUsage.requestAccountUsageRefresh("antigravity", "turn_end");
+  const count = (): number => invokeMock.mock.calls.filter(([cmd]) => cmd === agy).length;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    accountUsage._testing.reset();
+    vi.useRealTimers();
+  });
+
+  it("reads once two seconds after the last turn end in a burst", async () => {
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(1500);
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(count()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(1);
+  });
+
+  it("keeps the deadline when an in-flight read finishes early", async () => {
+    const read = heldRead(agy);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    expect(read.calls()).toBe(1);
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(500);
+    read.release();
+    await accountUsage._testing.settled();
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(read.calls()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read.calls()).toBe(2);
+  });
+
+  it("runs one follow-up after a read that is still in flight at the deadline", async () => {
+    const read = heldRead(agy);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    expect(read.calls()).toBe(1);
+    requestTurnEnd();
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(read.calls()).toBe(1);
+    read.release();
+    await accountUsage._testing.settled();
+    expect(read.calls()).toBe(2);
+  });
+
+  it("reads immediately when the Antigravity panel opens without a pending refresh", async () => {
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(1);
+  });
+
+  it("keeps the Antigravity deadline on reopen without delaying Codex", async () => {
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(500);
+    accountUsage.requestAccountUsageRefresh("codex", "turn_end");
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["read_codex_account_usage"]);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(count()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(1);
+  });
+
+  it("keeps the deadline on reopen when an active read fails early", async () => {
+    const read = heldRead(agy);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    expect(count()).toBe(1);
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(500);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    invokeMock.mockResolvedValue(undefined);
+    read.fail();
+    await accountUsage._testing.settled();
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(2);
+  });
+
+  it("cancels an armed timer on reset", async () => {
+    requestTurnEnd();
+    accountUsage._testing.reset();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(0);
+  });
+
+  it("does not retry a failed delayed read until another turn ends", async () => {
+    invokeMock.mockRejectedValueOnce(new Error("IPC unavailable"));
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(count()).toBe(1);
+
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(2);
   });
 });

@@ -20,6 +20,10 @@ use switchboard_dispatcher::{
     EventEmitter, OnBusy, RemoveQueuedMessageError, RemovedQueuedMessage, SendOptions, SendOutcome,
     TurnKind,
 };
+use switchboard_harness::antigravity::account_usage::{
+    AccountUsageError as AntigravityAccountUsageError, AntigravityAccountUsage, UsageResponse,
+    read_usage_response,
+};
 use switchboard_harness::{
     CancelSource, ForwardedBlock, HarnessAdapter, MessageId, TurnOutcome,
     compose_forwarded_message, empty_sources_reason, is_forwardable_text,
@@ -3132,22 +3136,26 @@ pub fn set_agent_selection_impl(
 }
 
 /// Change part of an agent's selection **under one `registry_write`
-/// acquisition**: read the current record, let `merge` produce the full
-/// replacement, write it, refresh the cache. A caller that read the record
-/// first and then called [`set_agent_selection_impl`] would race any write
+/// acquisition**: read the current record, let `merge` accept or reject a
+/// replacement, then write and cache it only if accepted. A caller that read
+/// the record first and then wrote a full selection would race any write
 /// landing between its read and its write — a window edit of the model
 /// between an MCP caller's read and its effort-only write would be undone.
 pub fn update_agent_selection_impl(
     state: &AppState,
     agent_id: AgentId,
-    merge: impl FnOnce(&AgentRecord) -> AgentSelection,
+    merge: impl FnOnce(&AgentRecord) -> Result<AgentSelection, AppError>,
 ) -> Result<AgentRecord, AppError> {
+    #[cfg(test)]
+    if let Some(signal) = test_seam(state, crate::state::TestSeam::BeforeSelectionLock) {
+        signal.entered.notify_one();
+    }
     let _write = lock(&state.registry_write);
     let (project, current) = lookup_agent(state, agent_id)?;
     // Between the read and the write, while the lock is held: a test parks
     // here and issues a second write, which must wait for this one.
     wait_at_blocking_seam(test_seam_blocking(state, SelectionSeam));
-    let selection = merge(&current);
+    let selection = merge(&current)?;
     let updated = project.set_agent_selection(agent_id, selection)?;
     cache_agent(state, updated.clone())?;
     Ok(updated)
@@ -3161,7 +3169,7 @@ pub fn change_agent_selection_impl(
     agent_id: AgentId,
     changes: &crate::ops::change::SelectionChanges,
 ) -> Result<AgentRecord, AppError> {
-    update_agent_selection_impl(state, agent_id, |current| changes.apply(current))
+    update_agent_selection_impl(state, agent_id, |current| Ok(changes.apply(current)))
 }
 
 /// Rewrite a project's registry in `agent_ids` order — the roster's canonical
@@ -5855,23 +5863,10 @@ fn shell_quote_if_needed(token: &str) -> String {
 /// with the project's per-agent harness transcripts (agent-produced content),
 /// ordered by timestamp. The wire contract the unified-view frontend consumes.
 ///
-/// The three rendered kinds in `items` are disjoint by source (system-design
-/// §3 / §7 "Unified history after restart"): user messages come only from the
-/// journal, agent content only from harness files, failed/cancelled markers only
-/// from the journal — so the two sources are never *de-duped* against each other.
-/// They *are* **correlated**: each agent turn is joined to its send by a durable
-/// `hydration_key` (`TurnLink`) where one exists, and positionally otherwise, so
-/// its `send_id` groups it under the right user message (see
-/// `merge_project_conversation`).
-///
-/// **Same-turn `AgentTurn` + `Outcome` overlap is intentional, not duplication.**
-/// A non-completed turn can legitimately produce *both* an
-/// [`ConversationItem::AgentTurn`] with `status: Failed` and (possibly partial)
-/// harness-persisted `items`, *and* a journal-sourced [`ConversationItem::Outcome`]
-/// marker for the *same* `turn_id` (system-design §7). They are complementary:
-/// the `AgentTurn` carries the partial content, the `Outcome` carries the
-/// authoritative non-completed status that annotates it. Consumers render both;
-/// the merge deliberately does not correlate or de-dup across the two sources.
+/// The merge correlates harness replies to journal sends by a durable
+/// `hydration_key` where available, with positional correlation as a fallback.
+/// A matched partial reply and its journal outcome share an agent and `send_id`
+/// even when their `turn_id` values differ, and both items render.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProjectConversation {
     pub items: Vec<ConversationItem>,
@@ -5942,7 +5937,7 @@ pub enum ConversationItem {
         /// parser (same source + meaning as [`switchboard_harness::Turn`]'s
         /// fields). Carried through here so the transcript footer's model/effort
         /// survives restart — without this, the project-conversation path drops
-        /// them and only live turns show a model. `effort` is Codex-only.
+        /// them and only live turns show a model. Claude Code, Codex and Antigravity can report `effort`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6002,9 +5997,8 @@ pub enum SendCorrelation {
     Positional,
 }
 
-/// The non-completed terminal kinds the journal records. This is where
-/// `cancelled` enters the rendered model — `TurnStatus` (harness-sourced) has
-/// no `Cancelled` because the harness never persists a cancelled turn.
+/// The non-completed terminal kinds the journal records. Cancellation is a
+/// journal outcome, even when the harness file provides partial reply content.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -7745,34 +7739,9 @@ pub fn account_usage_log_decision(
     }
 }
 
-/// Whether any agent the user has configured belongs to a harness that can
-/// report its account quota directly.
-///
-/// **Asked of the agents that exist, not of a harness this code already knows.**
-/// The gate's job is to decide whether the account read is warranted at all, and
-/// the honest form of that question is "does the user run a harness with this
-/// capability" — so the predicate is applied to each record's own `harness`
-/// field. Calling `HarnessKind::Codex.supports_account_usage_read()` at a site
-/// that already knows it means Codex would answer a question nobody asked and
-/// leave the predicate decorative.
-///
-/// Without this, a user who runs only Claude agents would still have a `codex`
-/// subprocess spawned on their behalf at startup and after every turn, failing
-/// every time with "binary not found" — work and a log line for a harness they
-/// do not use.
-///
-/// **An unreadable store answers "no".** The alternative is spawning a
-/// subprocess on the strength of a store read that just failed, and the cost of
-/// answering no is one skipped meter refresh: the gate is consulted per read,
-/// not once per session, so the next trigger asks again.
-///
-/// **Deliberately uncached, including on the Codex turn-end path.** Finding a
-/// match short-circuits the remaining projects but still reads a registry from
-/// disk, so this is not free on any call. Caching it would be: a remembered
-/// "no" would suppress the meter for a user who creates their first Codex agent
-/// mid-session, and invalidating correctly costs more machinery than the scan
-/// costs to repeat a handful of times per session.
-fn any_configured_agent_reports_account_usage(state: &AppState) -> bool {
+/// Scan the stored rosters, including inactive projects. A failed store read
+/// is not grounds to spawn a CLI, and caching a miss would hide newly added agents.
+fn any_configured_agent_reports_account_usage(state: &AppState, harness: HarnessKind) -> bool {
     let Ok(entries) = indexed_projects(state) else {
         return false;
     };
@@ -7781,9 +7750,9 @@ fn any_configured_agent_reports_account_usage(state: &AppState) -> bool {
             .store
             .read_project_registry(&entry)
             .is_ok_and(|agents| {
-                agents
-                    .iter()
-                    .any(|agent| agent.harness.supports_account_usage_read())
+                agents.iter().any(|agent| {
+                    agent.harness == harness && agent.harness.supports_account_usage_read()
+                })
             })
     })
 }
@@ -7858,55 +7827,91 @@ async fn read_codex_account_usage_with(
     timeout: std::time::Duration,
     path_ready: impl std::future::Future<Output = PathSource>,
 ) -> Option<switchboard_harness::CodexAccountUsage> {
-    // Mock mode means "this process spawns no harness CLIs". Resolved at
-    // startup beside the adapter choice; this is the one call that would
-    // otherwise bypass it.
-    if !state.spawns_real_harnesses {
+    if !account_usage_ready(state, HarnessKind::Codex, path_ready).await {
         return None;
     }
-    if !any_configured_agent_reports_account_usage(state) {
-        return None;
-    }
-    // **After the gates, before the spawn.** A GUI launch inherits a PATH that
-    // omits nvm, Homebrew and `~/.local/bin`, and the login-shell capture that
-    // recovers it can still be running when this first fires — the usage panel
-    // mounts as soon as a launch opens onto an agent roster. Resolving
-    // `codex` against the provisional PATH finds nothing on an install outside
-    // the fallback's well-known directories, and the completion event re-probes
-    // install status only — nothing asks for a quota again, so the section stays
-    // empty until a turn ends or the panel is reopened.
-    //
-    // The source is deliberately discarded: `Capturing` means the budget expired
-    // and the capture is still running, and proceeding on the fallback is then
-    // the same accepted residual dispatch takes. There is no better answer to be
-    // had by waiting longer.
-    let _ = path_ready.await;
     let outcome = switchboard_harness::read_account_usage(binary, timeout).await;
-    let kind = outcome
-        .as_ref()
-        .err()
-        .map(switchboard_harness::AccountUsageError::kind);
-    let mut last = match state.last_account_usage_failure.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    log_account_usage_outcome(
+        HarnessKind::Codex,
+        &state.last_codex_account_usage_failure,
+        outcome.as_ref().err(),
+        switchboard_harness::AccountUsageError::kind,
+    );
+    outcome.ok()
+}
+
+/// Read Antigravity's account pools without a turn. As for Codex, no new
+/// reading leaves the caller's existing reading untouched.
+pub async fn read_antigravity_account_usage_impl(
+    state: &AppState,
+    binary: &Path,
+    timeout: std::time::Duration,
+) -> Option<AntigravityAccountUsage> {
+    read_antigravity_account_usage_with(
+        state,
+        binary,
+        timeout,
+        switchboard_harness::subprocess::ensure_path_settled(ACCOUNT_USAGE_PATH_WAIT),
+    )
+    .await
+}
+
+async fn read_antigravity_account_usage_with(
+    state: &AppState,
+    binary: &Path,
+    timeout: std::time::Duration,
+    path_ready: impl std::future::Future<Output = PathSource>,
+) -> Option<AntigravityAccountUsage> {
+    if !account_usage_ready(state, HarnessKind::Antigravity, path_ready).await {
+        return None;
+    }
+    let outcome = read_usage_response(binary, timeout)
+        .await
+        .and_then(UsageResponse::into_usage);
+    log_account_usage_outcome(
+        HarnessKind::Antigravity,
+        &state.last_antigravity_account_usage_failure,
+        outcome.as_ref().err(),
+        AntigravityAccountUsageError::kind,
+    );
+    outcome.ok()
+}
+
+async fn account_usage_ready(
+    state: &AppState,
+    harness: HarnessKind,
+    path_ready: impl std::future::Future<Output = PathSource>,
+) -> bool {
+    if !state.spawns_real_harnesses || !any_configured_agent_reports_account_usage(state, harness) {
+        return false;
+    }
+
+    // A GUI launch can miss installs on the login-shell PATH until capture
+    // settles. If the wait expires, proceed on the fallback PATH like dispatch.
+    let _ = path_ready.await;
+    true
+}
+
+fn log_account_usage_outcome<E: std::fmt::Display>(
+    harness: HarnessKind,
+    last_failure: &Mutex<Option<&'static str>>,
+    error: Option<&E>,
+    kind_of: impl FnOnce(&E) -> &'static str,
+) {
+    let mut last = lock(last_failure);
+    let kind = error.map(kind_of);
     match account_usage_log_decision(*last, kind) {
-        // The full message rides along; only the *key* is the kind.
         Some(AccountUsageLog::Failure) => {
-            let reason = outcome
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            tracing::warn!(kind = kind.unwrap_or_default(), %reason, "codex account usage read produced no reading");
+            if let Some(reason) = error {
+                tracing::warn!(?harness, kind = kind.unwrap_or_default(), %reason, "account usage read produced no reading");
+            }
         }
         Some(AccountUsageLog::Recovery) => {
-            tracing::info!("codex account usage read recovered");
+            tracing::info!(?harness, "account usage read recovered");
         }
         None => {}
     }
     *last = kind;
-    outcome.ok()
 }
 
 /// Install status of a harness CLI, for the getting-started surface.
@@ -8008,33 +8013,10 @@ pub const RECHECK_CAPTURE_WAIT: std::time::Duration =
 /// missing.
 pub const AUTOCREATE_PATH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How long the account quota read waits for the login-shell PATH before
-/// giving up and resolving `codex` against whatever is current.
-///
-/// **Waits out a whole capture, unlike every other caller.** The short budgets
-/// elsewhere buy responsiveness for someone who is watching: dispatch must not
-/// hold Send, auto-create must not freeze a non-dismissible modal. Nothing
-/// waits on this read — it is a background meter refresh whose every failure
-/// already collapses to "no reading" — so there is no spinner to keep short and
-/// no reason to answer before the answer exists.
-///
-/// One attempt rather than [`RECHECK_CAPTURE_WAIT`]'s two: that budget doubles
-/// because Recheck *invalidates* first, so an in-flight capture burns its
-/// timeout being superseded before the replacement starts. This one joins the
-/// capture already running.
-///
-/// Derived from the capture budget rather than written as a literal, so it
-/// cannot silently stop covering the worst case when that timeout is bumped.
-///
-/// **Additive to the read's own bound, which is what a caller budgeting against
-/// either constant needs to know.** This wait (~22s) precedes
-/// `ACCOUNT_USAGE_TIMEOUT` (30s) and its teardown tail (~2.5s), so one
-/// `read_codex_account_usage` occupies the frontend's single refresh slot for up
-/// to ~54s rather than the ~32s that constant documents. That is the sum of the
-/// explicitly bounded stages, not an absolute worst case — `resolve_binary` can
-/// still block on filesystem work outside any async timeout. Paid only while a
-/// capture is in flight: once the PATH resolves this returns immediately, so the
-/// typical cost is zero.
+/// Codex and Antigravity can each wait out a login-shell PATH capture because
+/// their window refresh slots are independent and run in the background.
+/// For Codex, PATH capture, the read and teardown can add up to about 54 seconds,
+/// excluding filesystem work during binary lookup.
 pub const ACCOUNT_USAGE_PATH_WAIT: std::time::Duration =
     switchboard_harness::subprocess::capture_attempt_budget();
 
@@ -8182,6 +8164,8 @@ pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, AppError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -13330,7 +13314,7 @@ mod tests {
         // that skipped the read entirely would also return `None`, and the
         // point here is that the read *ran* and its failure collapsed.
         assert_eq!(
-            *state.last_account_usage_failure.lock().unwrap(),
+            *state.last_codex_account_usage_failure.lock().unwrap(),
             Some("binary-not-found")
         );
     }
@@ -13351,6 +13335,228 @@ mod tests {
         )
         .await;
         assert!(reading.is_none());
+    }
+
+    #[tokio::test]
+    async fn antigravity_mock_mode_and_antigravity_only_rosters_gate_reads_before_path() {
+        let (_tmp, state) = account_usage_state(HarnessKind::Antigravity);
+        let never_ready = || async { panic!("an ineligible read must not wait on PATH") };
+        let timeout = std::time::Duration::from_secs(5);
+        assert!(
+            read_antigravity_account_usage_with(&state, Path::new("agy"), timeout, never_ready())
+                .await
+                .is_none()
+        );
+        let state = state.with_real_harnesses(true);
+        assert!(
+            read_codex_account_usage_with(&state, Path::new("codex"), timeout, never_ready())
+                .await
+                .is_none()
+        );
+        assert!(lock(&state.last_codex_account_usage_failure).is_none());
+        assert!(lock(&state.last_antigravity_account_usage_failure).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_turn_starts_while_the_window_usage_subprocess_is_stalled() {
+        let (tmp, state, emitter) = fresh_state_with_mock();
+        register_test_directory(&state, tmp.path().to_str().unwrap());
+        let project = create_project_in_only_dir(&state, "proj");
+        set_active_project_impl(&state, project.id).unwrap();
+        let agent = create_agent_impl(
+            &state,
+            "a",
+            HarnessKind::Antigravity,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        let state = Arc::new(state.with_real_harnesses(true));
+        let agy = tmp.path().join("agy");
+        std::fs::write(
+            &agy,
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 1.5.24;;
+    'usage --json')
+        dir="${0%/*}"
+        touch "$dir/reading"
+        until [ -f "$dir/release" ]; do sleep 0.02; done
+        echo '{"command":{"data":{"groups":[]}}}'
+        ;;
+    *) exit 2;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let usage_state = Arc::clone(&state);
+        let read = tokio::spawn(async move {
+            read_antigravity_account_usage_with(
+                &usage_state,
+                &agy,
+                std::time::Duration::from_secs(15),
+                path_settled(),
+            )
+            .await
+        });
+        let reading = tmp.path().join("reading");
+        let start = tokio::time::timeout(WAIT, async {
+            while !reading.exists() {
+                assert!(
+                    !read.is_finished(),
+                    "fake usage command exited before stalling"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let message_id = send_msg(&state, agent.id, "ack").await.unwrap();
+            let channel = format!("agent:{}", agent.id);
+            emitter
+                .wait_for(|events| {
+                    events.iter().any(|(name, event)| {
+                        name == &channel
+                            && event["type"] == "turn_start"
+                            && extract_message_id(event) == message_id
+                    })
+                })
+                .await;
+        })
+        .await;
+        let still_reading = !read.is_finished();
+        std::fs::write(tmp.path().join("release"), "").unwrap();
+        let usage = read.await.unwrap();
+        assert!(start.is_ok(), "usage held up the matching turn start");
+        assert!(
+            still_reading,
+            "the turn must start before the usage command ends"
+        );
+        assert!(
+            usage.is_some(),
+            "the released subprocess should return a reading"
+        );
+        within(
+            &emitter,
+            "agent_idle",
+            emitter.wait_for_type("agent_idle", 1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(antigravity)]
+    #[ignore = "requires agy login — run with: make test-live-antigravity"]
+    async fn live_antigravity_window_account_usage_round_trips_through_the_store() {
+        let (tmp, state) = account_usage_state(HarnessKind::Antigravity);
+        let path = tmp.path().join("usage.yaml");
+        let state = state
+            .with_real_harnesses(true)
+            .with_harness_usage(path.clone());
+        let reading = read_antigravity_account_usage_impl(
+            &state,
+            Path::new("agy"),
+            switchboard_harness::antigravity::account_usage::ACCOUNT_USAGE_TIMEOUT,
+        )
+        .await
+        .expect("a supported, signed-in agy should return a reading");
+        let snapshot = serde_json::json!({
+            "payload": reading,
+            "observed_at": Utc::now(),
+        });
+        set_harness_usage_impl(
+            &state,
+            HarnessUsage {
+                harnesses: [("antigravity".to_owned(), snapshot.clone())].into(),
+            },
+        );
+
+        let reloaded = get_harness_usage_impl(&state.with_harness_usage(path));
+        let saved = &reloaded.harnesses["antigravity"];
+        assert!(
+            saved == &snapshot,
+            "the saved Antigravity payload and timestamp must round-trip unchanged"
+        );
+        let groups = saved["payload"]["groups"].as_array().unwrap();
+        assert!(
+            groups
+                .iter()
+                .filter_map(|group| group["buckets"].as_array())
+                .flatten()
+                .any(|bucket| {
+                    bucket["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+                        && bucket["remaining_fraction"]
+                            .as_f64()
+                            .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
+                }),
+            "at least one bucket must have an ID and a usable fraction"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_usage_failures_and_recoveries_are_independent_per_harness() {
+        let (_tmp, state) = account_usage_state(HarnessKind::Antigravity);
+        create_agent_impl(
+            &state,
+            "codex",
+            HarnessKind::Codex,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        let state = state.with_real_harnesses(true);
+        let dir = TempDir::new().unwrap();
+        let codex = dir.path().join("codex");
+        let agy = dir.path().join("agy");
+        let write_cli = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        let read_codex = || read_codex_account_usage_with(&state, &codex, timeout, path_settled());
+        let read_agy =
+            || read_antigravity_account_usage_with(&state, &agy, timeout, path_settled());
+        let failures = || {
+            (
+                *lock(&state.last_codex_account_usage_failure),
+                *lock(&state.last_antigravity_account_usage_failure),
+            )
+        };
+        write_cli(&agy, "echo 1.5.21");
+        assert!(read_codex().await.is_none());
+        assert_eq!(failures(), (Some("binary-not-found"), None));
+        assert!(read_agy().await.is_none());
+        assert_eq!(
+            failures(),
+            (Some("binary-not-found"), Some("unsupported-version"))
+        );
+        assert!(read_codex().await.is_none());
+        assert!(read_agy().await.is_none());
+        assert_eq!(
+            failures(),
+            (Some("binary-not-found"), Some("unsupported-version"))
+        );
+        write_cli(
+            &agy,
+            r#"case "$*" in
+                --version) echo 1.5.22;;
+                'usage --json') echo '{"command":{"data":{"groups":[]}}}';;
+                *) exit 2;;
+            esac"#,
+        );
+        assert!(read_agy().await.is_some());
+        assert_eq!(failures(), (Some("binary-not-found"), None));
+        assert!(read_codex().await.is_none());
+        write_cli(
+            &codex,
+            r#"read -r init
+printf '%s\n' '{"id":0,"result":{}}'
+read -r request
+printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
+        );
+        assert!(read_codex().await.is_some());
+        assert_eq!(failures(), (None, None));
     }
 
     #[test]
@@ -13412,7 +13618,7 @@ mod tests {
             )
             .await;
         }
-        let last = *state.last_account_usage_failure.lock().unwrap();
+        let last = *state.last_codex_account_usage_failure.lock().unwrap();
         assert_eq!(last, Some("binary-not-found"));
     }
 
@@ -13466,7 +13672,7 @@ mod tests {
         .await;
 
         assert!(reading.is_none());
-        let kind = *state.last_account_usage_failure.lock().unwrap();
+        let kind = *state.last_codex_account_usage_failure.lock().unwrap();
         assert_ne!(
             kind,
             Some("binary-not-found"),
@@ -13497,7 +13703,10 @@ mod tests {
         // No read ran, so there is no failure to remember. This is what
         // separates "skipped" from "ran and failed"; without it the assertion
         // above is satisfied by either.
-        assert_eq!(*state.last_account_usage_failure.lock().unwrap(), None);
+        assert_eq!(
+            *state.last_codex_account_usage_failure.lock().unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -20049,6 +20258,68 @@ mod tests {
             warnings: Vec::new(),
             ..LoadedTranscript::default()
         }
+    }
+
+    #[test]
+    fn merge_reopens_a_stopped_antigravity_reply_under_its_send() {
+        let home = TempDir::new().unwrap();
+        let conversation_id = Uuid::from_u128(1);
+        let agent_id = Uuid::from_u128(2);
+        let send_id = Uuid::from_u128(3);
+        let journal_turn_id = Uuid::from_u128(4);
+        let path =
+            switchboard_harness::antigravity::paths::transcript_path(home.path(), conversation_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            include_str!(
+                "../../../crates/harness/tests/fixtures/antigravity/stopped-reply.transcript.jsonl"
+            ),
+        )
+        .unwrap();
+        let transcript = switchboard_harness::load_antigravity_transcript(
+            home.path(),
+            home.path(),
+            Some(conversation_id),
+            agent_id,
+        )
+        .unwrap();
+
+        let sent_at = ts("2026-12-04T16:20:40.250Z");
+        let journal = vec![
+            JournalRecord::Send {
+                send_id,
+                turn_id: journal_turn_id,
+                agent_id,
+                prompt: "Without using any tools, write a 700-word essay about rivers.".to_owned(),
+                attachments: Vec::new(),
+                at: sent_at,
+            },
+            JournalRecord::Outcome {
+                send_id,
+                turn_id: journal_turn_id,
+                agent_id,
+                outcome: serde_json::json!({"status": "cancelled", "source": "user"}),
+                started_at: sent_at,
+                ended_at: ts("2026-12-04T16:20:47Z"),
+            },
+        ];
+        let mut merged = merge_project_conversation(journal, vec![(agent_id, transcript, None)]);
+
+        // The loader regenerates turn IDs. Preserve the distinction from the journal ID.
+        if let Some(ConversationItem::AgentTurn { turn_id, .. }) = merged.items.get_mut(2)
+            && *turn_id != journal_turn_id
+        {
+            *turn_id = Uuid::from_u128(5);
+        }
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/stopped-antigravity-reply.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(merged.items).unwrap(),
+            expected["items"]
+        );
     }
 
     #[test]

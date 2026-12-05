@@ -9,10 +9,8 @@
 //! sidecar (server-assigned, never `AgentRecord.session_id`, which is always
 //! `None` for Antigravity).
 //!
-//! The reconstruction differs from the live path in one deliberate way: live
-//! dispatch streams the model's final answer over stdout and the transcript
-//! tail skips re-emitting it; hydration has no stdout to replay, so it **does**
-//! emit `PLANNER_RESPONSE.content` as a `Text` item.
+//! Like the live tail, hydration reads the reply text and model from planner
+//! records. The reopened session summary keeps the first settings announcement.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -28,7 +26,7 @@ use crate::transcript::{
 };
 
 use super::parser::TranscriptRecord;
-use super::{extract_model_from_record, paths, user_request_body};
+use super::{TurnModel, paths, user_request_body};
 
 /// Load an Antigravity conversation's transcript into a [`LoadedTranscript`].
 ///
@@ -46,9 +44,8 @@ use super::{extract_model_from_record, paths, user_request_body};
 /// degrading display, never blocking project open. Only an I/O error on a file
 /// that *does* exist raises [`LoadTranscriptError`].
 ///
-/// `cwd` is the agent's bound working directory, forwarded to the MCP / skills
-/// loaders (currently user-scope only, so it is reserved for a future
-/// workspace scope).
+/// `cwd` is the agent's bound working directory. The skills loader uses it to
+/// include the project's `.agents/skills` directory.
 pub fn load_antigravity_transcript(
     home_dir: &Path,
     cwd: &Path,
@@ -141,7 +138,7 @@ fn parse_antigravity_transcript_content_with_encoding(
             continue;
         }
         match serde_json::from_str::<TranscriptRecord>(line) {
-            Ok(rec) => recon.ingest(line_number, &rec),
+            Ok(rec) => recon.ingest(line_number, &rec, line),
             Err(e) => recon.warn(line_number, format!("malformed JSON: {e}")),
         }
     }
@@ -155,17 +152,8 @@ struct Reconstruction {
     agent_id: AgentId,
     argument_encoding: super::facets::ArgumentEncoding,
     turns: Vec<Turn>,
-    model: Option<String>,
-    /// Running carry-forward model for per-turn stamping. Antigravity announces
-    /// the model (a `USER_SETTINGS_CHANGE` sentence) only on the turn it
-    /// *changes*; unchanged turns inherit the last announced value. Updated
-    /// last-wins on each announcing `USER_INPUT`, stamped on every `Turn::Agent`.
-    /// Distinct from `model` (first-wins, agent-scoped `meta.model`). `None`
-    /// before the first announcement.
-    current_model: Option<String>,
-    /// Carried forward alongside the model: Antigravity folds the effort into
-    /// the announced display name, and re-announces only on change.
-    current_effort: Option<String>,
+    first_model: Option<String>,
+    turn_model: TurnModel,
     current: Option<AgentBuilder>,
     warnings: Vec<ParseWarning>,
     /// Carried forward so a record missing `created_at` inherits the previous
@@ -201,6 +189,7 @@ struct AgentBuilder {
     /// follows the same exact-step pairing as the live transcript tail.
     pending_tool_results: VecDeque<PendingToolResult>,
     saw_terminal: bool,
+    canceled_reply: bool,
     failed: bool,
 }
 
@@ -230,6 +219,7 @@ impl AgentBuilder {
             pending_tools: VecDeque::new(),
             pending_tool_results: VecDeque::new(),
             saw_terminal: false,
+            canceled_reply: false,
             failed: false,
         }
     }
@@ -242,9 +232,8 @@ impl Reconstruction {
             argument_encoding,
             turns: Vec::new(),
             current: None,
-            model: None,
-            current_model: None,
-            current_effort: None,
+            first_model: None,
+            turn_model: TurnModel::default(),
             warnings: Vec::new(),
             last_ts: DateTime::<Utc>::default(),
         }
@@ -277,7 +266,7 @@ impl Reconstruction {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn ingest(&mut self, line_number: usize, rec: &TranscriptRecord) {
+    fn ingest(&mut self, line_number: usize, rec: &TranscriptRecord, line: &str) {
         let ts = self.resolve_timestamp(line_number, rec);
         self.last_ts = ts;
 
@@ -286,6 +275,14 @@ impl Reconstruction {
             // user turn. Boundary is the record type, not `step_index`
             // arithmetic (indices are non-contiguous — internal steps elided).
             self.close_current();
+            self.turn_model.observe(rec, line);
+            if self.first_model.is_none() {
+                self.first_model = self
+                    .turn_model
+                    .announced
+                    .as_ref()
+                    .map(|(model, _)| model.clone());
+            }
             let text = rec
                 .content
                 .as_deref()
@@ -300,18 +297,9 @@ impl Reconstruction {
                 text,
                 source: crate::transcript::UserPromptSource::Unknown,
             });
-            // `close_current()` above already stamped the prior turn with the
-            // old `current_model`; now fold in this turn's announcement (if any)
-            // for the turn that follows. `model` stays first-wins (meta).
-            if let Some((model, effort)) = extract_model_from_record(rec) {
-                if self.model.is_none() {
-                    self.model = Some(model.clone());
-                }
-                self.current_model = Some(model);
-                self.current_effort = effort;
-            }
             return;
         }
+        self.turn_model.observe(rec, line);
 
         // Most non-MODEL internal steps carry no user-visible content. Invalid
         // tool calls are the exception: Antigravity records their completion
@@ -369,7 +357,9 @@ impl Reconstruction {
                     }
                 }
             }
-            if rec.is_terminal_answer() {
+            let terminal = rec.is_terminal_answer();
+            let status = rec.status.as_deref();
+            if terminal {
                 if let Some(content) = &rec.content {
                     builder.items.push(TurnItem::Text {
                         kind: ContentKind::Text,
@@ -377,10 +367,14 @@ impl Reconstruction {
                     });
                 }
                 builder.saw_terminal = true;
-                builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
-            if rec.status.as_deref() == Some("FAILED") {
-                builder.failed = true;
+            match status {
+                Some("FAILED") => builder.failed = true,
+                Some("CANCELED" | "INTERRUPTED") => builder.canceled_reply = true,
+                Some("DONE") | None if terminal => builder.canceled_reply = false,
+                _ => {}
+            }
+            if terminal || matches!(status, Some("FAILED" | "CANCELED" | "INTERRUPTED")) {
                 builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
         } else if rec.is_tool_result() {
@@ -427,10 +421,8 @@ impl Reconstruction {
         self.current = Some(builder);
     }
 
-    /// Close the open agent turn (if any). Status is `Complete` only when a
-    /// terminal answer was observed and no failure record arrived; otherwise
-    /// `Failed` — covering both harness-reported failures and a transcript
-    /// truncated before its terminal record.
+    /// A completed answer clears an earlier cancellation, but not a planner
+    /// failure. A turn without a terminal answer reopens as incomplete.
     fn close_current(&mut self) {
         let Some(mut b) = self.current.take() else {
             return;
@@ -478,13 +470,14 @@ impl Reconstruction {
                 *completed_at = Some(turn_ended_at);
             }
         }
-        let status = if b.failed {
+        let status = if b.failed || b.canceled_reply {
             TurnStatus::Failed
         } else if b.saw_terminal {
             TurnStatus::Complete
         } else {
             TurnStatus::Failed
         };
+        let (model, effort) = self.turn_model.effective();
         self.turns.push(Turn::Agent {
             turn_id: b.turn_id,
             agent_id: b.agent_id,
@@ -493,11 +486,8 @@ impl Reconstruction {
             status,
             items: b.items,
             usage: None,
-            // Per-turn model carried forward from the last announcement (the
-            // model name embeds Antigravity's effort tier, so there's no
-            // separate effort axis).
-            model: self.current_model.clone(),
-            effort: self.current_effort.clone(),
+            model,
+            effort,
             // Antigravity has no cost/overage, no `stable_message_id`, and no
             // native per-turn id at all — so no hydration key. The merge falls
             // back to `turn_id` for keyless turns; it's the one harness never
@@ -514,7 +504,7 @@ impl Reconstruction {
         LoadedTranscript {
             turns: self.turns,
             meta: Some(SessionMetaInfo {
-                model: self.model.unwrap_or_default(),
+                model: self.first_model.unwrap_or_default(),
                 harness_version: String::new(),
                 // Antigravity's transcript carries no inventory; every list
                 // stays `None` so the loaders may fill them.
@@ -683,10 +673,9 @@ mod tests {
     }
 
     #[test]
-    fn per_turn_model_carries_forward_across_unannounced_turns() {
-        // Turn 1 announces a model; turns 2–3 don't → inherit it; turn 4
-        // announces a change → flips. Antigravity emits the
-        // `USER_SETTINGS_CHANGE` sentence only when the model changes.
+    fn per_turn_model_fallback_carries_forward_without_reply_models() {
+        // Without reply models, the first settings announcement covers the
+        // first three turns and the fourth turn uses the new announcement.
         let user_announce = |req: &str, change: &str, ts: &str| {
             format!(
                 r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"{ts}","content":"<USER_REQUEST>\n{req}\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` {change}.</USER_SETTINGS_CHANGE>"}}"#
@@ -736,18 +725,16 @@ mod tests {
                 Some("Gemini 3.5 Flash".to_owned()),
                 Some("Gemini 3.5 Flash".to_owned()),
                 Some("Gemini 3.5 Flash".to_owned()),
-                // "(Thinking)" is part of this model's name, not an effort
-                // level — no longer stripped, and `agy` rejects `--effort` for
-                // it, so there is nothing to split off.
+                // In the announcement, "(Thinking)" is part of the model name.
                 Some("Claude Sonnet 4.6 (Thinking)".to_owned()),
             ]
         );
     }
 
     #[test]
-    fn per_turn_model_is_none_when_never_announced() {
-        // An attached conversation truncated before its first announcement →
-        // no model on the turn, no error.
+    fn per_turn_model_fallback_is_none_without_reply_models_or_announcements() {
+        // Without a reply model or a settings announcement, the turn has no
+        // model to display.
         let content = concat!(
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-05-19T19:00:00Z","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}"#,
             "\n",
@@ -1166,20 +1153,12 @@ mod tests {
         );
     }
 
-    /// Captured @ agy 1.5.24 (2026-12-04, Gemini 4 Neon at low effort, the
-    /// adapter's dispatch flags, compact transcript; `content` and `thinking`
-    /// cut short): Stop while the model was writing its reply. `agy` writes the
-    /// partial reply `status:"CANCELED"` (1.5.21 and older wrote nothing), and
-    /// reopening shows it as the turn's reply. The journal's cancelled marker
-    /// follows it, as `system-design.md` §7 example 5 describes.
+    /// The `agy` 1.5.24 capture (2026-12-04, Gemini 4 Neon at low effort) records
+    /// Stop during a reply. `content` and `thinking` are shortened in the fixture.
     #[test]
     fn a_stopped_reply_reopens_with_its_partial_text() {
-        let content = concat!(
-            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T16:20:40Z","content":"<USER_REQUEST>\nWithout using any tools, write a 700-word essay about rivers.\n</USER_REQUEST>"}"#,
-            "\n",
-            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-12-04T16:20:47Z","model":"gemini-4-neon-low","input_tokens":11108,"cache_read_tokens":0,"output_tokens":1398,"content":"Rivers are the arteries of the planet, carrying water, sediment, and nutrients f","thinking":"Request specifies avoiding external tools and generating an "}"#,
-            "\n",
-        );
+        let content =
+            include_str!("../../tests/fixtures/antigravity/stopped-reply.transcript.jsonl");
 
         let transcript = parse_antigravity_transcript_content(content, agent_id());
 
@@ -1205,6 +1184,112 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
+    }
+
+    #[test]
+    fn a_reply_completed_after_a_canceled_planner_step_reopens_as_complete() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Reply with ack."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","thinking":"Preparing a reply"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ack","model":"gemini-4-neon-high"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        let reply = &transcript.turns[1];
+        assert_eq!(agent_status(reply), TurnStatus::Complete);
+        assert!(matches!(
+            agent_items(reply),
+            [TurnItem::Text { kind: ContentKind::Thinking, text: thinking },
+             TurnItem::Text { kind: ContentKind::Text, text: answer }]
+                if thinking == "Preparing a reply" && answer == "ack"
+        ));
+        assert!(matches!(
+            reply,
+            Turn::Agent { model: Some(model), effort: Some(effort), .. }
+                if model == "Gemini 4 Neon" && effort == "high"
+        ));
+
+        let failed = content.replace(r#""CANCELED""#, r#""FAILED""#);
+        let transcript = parse_antigravity_transcript_content(&failed, agent_id());
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
+    }
+
+    #[test]
+    fn a_reply_followed_by_a_canceled_planner_step_reopens_as_failed() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Reply with ack."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ack","model":"gemini-4-neon-high"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","thinking":"Preparing a reply"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
+    }
+
+    #[test]
+    fn a_constructed_interrupted_reply_reopens_as_failed_with_its_text() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain rivers."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"INTERRUPTED","content":"Rivers carry"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        let reply = &transcript.turns[1];
+        assert_eq!(agent_status(reply), TurnStatus::Failed);
+        assert!(matches!(
+            agent_items(reply),
+            [TurnItem::Text { kind: ContentKind::Text, text }] if text == "Rivers carry"
+        ));
+    }
+
+    #[test]
+    fn a_done_tool_call_does_not_clear_a_canceled_reply() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain rivers."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"Rivers carry"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/example.txt"}}]}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        let reply = &transcript.turns[1];
+        assert_eq!(agent_status(reply), TurnStatus::Failed);
+        assert!(matches!(
+            agent_items(reply),
+            [TurnItem::Text { kind: ContentKind::Text, text }, TurnItem::Tool { name, .. }]
+                if text == "Rivers carry" && name == "read_file"
+        ));
+    }
+
+    #[test]
+    fn a_running_answer_does_not_clear_a_canceled_reply() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain rivers."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"Rivers carry"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":"Rivers carry water."}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
     }
 
     /// Synthetic: each listed failure status with no reason (`error` missing,

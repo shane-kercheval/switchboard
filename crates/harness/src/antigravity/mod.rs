@@ -68,10 +68,12 @@
 //!
 //! Ground-truth reference: `docs/research/archive/antigravity-cli-observed.md`.
 
+pub mod account_usage;
 #[cfg(target_os = "macos")]
 mod command_shells;
 pub mod config;
 pub(crate) mod facets;
+pub mod model_catalog;
 pub mod parser;
 pub mod paths;
 pub mod session_file;
@@ -158,9 +160,8 @@ const FINAL_DRAIN_ATTEMPTS: u32 = 6;
 /// `finished_reason: "print_timeout"`, which `classify_outcome` fails.
 const PRINT_TIMEOUT: &str = "24h";
 
-/// The levels `agy --effort` accepts (`agy --help`). Which of them a model takes
-/// is per model (`desktop/src/lib/antigravityModels.json`); a level missing here
-/// makes its turns show the whole announcement as the model and no effort.
+/// The levels `agy --effort` accepts (`agy --help`). Readback uses this list to
+/// recognize effort suffixes without validating old replies against today's model.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Verify a binary name is on PATH, mapping a miss to `BinaryNotFound`.
@@ -253,9 +254,7 @@ impl HarnessAdapter for AntigravityAdapter {
         let home_dir = resolve_home_dir(self.home_dir_override.as_deref());
         let harness_version = self.resolve_version();
 
-        // Display-only registries, read fresh per dispatch (config can change
-        // between turns). User scope only — `cwd` is passed for the future
-        // workspace scope but unused by the loaders today.
+        // Read the display registries fresh so changes between turns show up.
         let mcp_servers = config::load_mcp_servers(&home_dir, cwd);
         let skills = skills::load_skills(&home_dir, cwd);
 
@@ -395,10 +394,8 @@ fn resolve_home_dir(override_path: Option<&Path>) -> PathBuf {
 /// an effort alone cannot be dispatched. The persistence boundary already
 /// refuses to store that combination (`CoreError::EffortWithoutModel`); this
 /// guard means even a record that reached us some other way cannot produce an
-/// invocation the CLI would reject. The mirror case, a model whose axis
-/// *requires* an effort, is deliberately left to `agy`: it rejects that
-/// pre-dispatch, quota-free, naming the valid levels, and duplicating its model
-/// catalog here to pre-empt that would give the catalog two sources of truth.
+/// invocation the CLI would reject. Since 1.3.4, `agy` accepts a base model
+/// without `--effort` and uses the model's default level.
 fn build_args(
     agent: &AgentRecord,
     prompt: &str,
@@ -650,7 +647,7 @@ struct ProducerCtx {
     /// MCP-server registry resolved at dispatch time (display-only). Carried
     /// into the post-`TurnEnd` `SessionMeta` event.
     mcp_servers: Vec<McpServerStatus>,
-    /// Skills registry (`<plugin>/<skill>` names) resolved at dispatch time.
+    /// Standalone and qualified plugin skill names resolved at dispatch time.
     skills: Vec<String>,
     /// The dispatch prompt — used to correlate the captured conversation
     /// directory to *this* dispatch (its `USER_INPUT` record echoes the
@@ -772,17 +769,15 @@ async fn run_producer(ctx: ProducerCtx) {
     let mut parser_state = AntigravityParserState::default();
     let mut stdout_lines = crate::subprocess::PipeLines::new(stdout);
     let mut stdout_buf: Vec<String> = Vec::new();
-    // Seed the carry-forward model from prior turns so an unchanged resume's
-    // live `TurnEnd.model` matches the hydrator (Antigravity re-announces only
-    // on change). This dispatch's drain overwrites it last-wins if this turn
-    // announces a new model.
-    // Announced model plus, where the display name carries one, its effort.
-    let mut model: Option<(String, Option<String>)> = if is_resume {
-        transcript_path
-            .as_deref()
-            .and_then(|p| seed_carry_forward_model(p, cursor))
-    } else {
-        None
+    let mut model = TurnModel {
+        announced: if is_resume {
+            transcript_path
+                .as_deref()
+                .and_then(|p| seed_carry_forward_model(p, cursor))
+        } else {
+            None
+        },
+        reply: None,
     };
     let mut saw_terminal_answer = false;
     let mut saw_stdout_content = false;
@@ -1316,6 +1311,7 @@ async fn run_producer(ctx: ProducerCtx) {
         stderr_signals.first_error(),
         &stderr_tail,
     );
+    let (model, effort) = model.effective();
     let _ = tx.send(AdapterEvent::TurnEnd {
         turn_id,
         outcome,
@@ -1326,26 +1322,15 @@ async fn run_producer(ctx: ProducerCtx) {
         stable_message_id: None,
         first_message_id: None,
         spend: None,
-        // Per-turn model and effort: this dispatch's announcement if any, else
-        // the carry-forward seeded from prior turns on resume — so an unchanged
-        // resume's footer matches the hydrator live, not only on reopen. `None`
-        // only when no announcement has ever appeared (a truncated attach).
-        // Antigravity announces the two as one display name; the effort is
-        // split off only when the parenthetical names a real level, since for
-        // several models it is part of the name (see `split_announced_model`).
-        model: model.as_ref().map(|(name, _)| name.clone()),
-        effort: model.as_ref().and_then(|(_, effort)| effort.clone()),
+        model: model.clone(),
+        effort,
     });
 
-    // Post-terminal SessionMeta (mirrors Codex's enrichment ordering: flows
-    // between TurnEnd and AgentIdle). Model is the dispatch's announcement or
-    // the resume seed; empty only when no announcement has ever appeared — the
-    // reducer's empty-model-keeps-prior rule still covers that edge so the
-    // sidebar isn't blanked. MCP / skills are the display-only registries
-    // loaded at dispatch time.
+    // Post-terminal SessionMeta reports the same effective model as TurnEnd.
+    // Reopen's session summary instead keeps the first settings announcement.
     let _ = tx.send(AdapterEvent::SessionMeta {
         agent_id,
-        model: model.map(|(name, _)| name).unwrap_or_default(),
+        model: model.unwrap_or_default(),
         harness_version,
         inventory: SessionInventory {
             mcp_servers: Some(mcp_servers),
@@ -1371,21 +1356,15 @@ fn drain_transcript(
     turn_id: TurnId,
     parser_state: &mut AntigravityParserState,
     saw_terminal_answer: &mut bool,
-    model: &mut Option<(String, Option<String>)>,
+    model: &mut TurnModel,
     tx: &tokio::sync::mpsc::UnboundedSender<AdapterEvent>,
 ) {
     let full_transcript = paths::is_full_transcript_path(path);
-    let (records, new_cursor) = read_records_past_cursor(path, *cursor);
-    *cursor = new_cursor;
-    for rec in &records {
+    *cursor = visit_records_past_cursor(path, *cursor, |rec, line| {
         if rec.is_terminal_answer() {
             *saw_terminal_answer = true;
         }
-        // Last-wins: a new announcement this turn overwrites the resume seed
-        // (and any earlier announcement in the same drain).
-        if let Some(announced) = extract_model_from_record(rec) {
-            *model = Some(announced);
-        }
+        model.observe(rec, line);
         let events = if full_transcript {
             record_to_live_events_with_encoding(
                 rec,
@@ -1399,7 +1378,7 @@ fn drain_transcript(
         for event in events {
             let _ = tx.send(event);
         }
-    }
+    });
 }
 
 /// Upgrade a compact live tail only after the full transcript has reached the
@@ -1595,15 +1574,16 @@ fn transcript_echoes_prompt(path: &Path, prompt: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let (records, _) = read_records_past_cursor(path, 0);
-    records.iter().any(|rec| {
-        rec.record_type == "USER_INPUT"
+    let mut matched = false;
+    visit_records_past_cursor(path, 0, |rec, _| {
+        matched |= rec.record_type == "USER_INPUT"
             && rec
                 .content
                 .as_deref()
                 .and_then(user_request_body)
-                .is_some_and(|body| body == needle)
-    })
+                .is_some_and(|body| body == needle);
+    });
+    matched
 }
 
 /// Extract the text between `<USER_REQUEST>` and `</USER_REQUEST>` (trimmed)
@@ -1619,52 +1599,47 @@ fn user_request_body(content: &str) -> Option<&str> {
 }
 
 /// Read complete (newline-terminated) lines past `cursor` line index, parse
-/// each into a [`TranscriptRecord`], and return the records plus the new
-/// cursor (total complete-line count). A trailing line not yet terminated by
+/// each into a [`TranscriptRecord`], visit it alongside the raw line, and return
+/// the new cursor (total complete-line count). A trailing line not yet terminated by
 /// `\n` is treated as a partial write and excluded — it'll be picked up once
 /// `agy` finishes writing it. Per-line parse failures are logged and skipped
 /// (the `type` vocabulary grows; we don't fail the turn on an unknown shape).
-fn read_records_past_cursor(path: &Path, cursor: usize) -> (Vec<TranscriptRecord>, usize) {
+fn visit_records_past_cursor(
+    path: &Path,
+    cursor: usize,
+    mut visit: impl FnMut(&TranscriptRecord, &str),
+) -> usize {
     let Ok(content) = std::fs::read_to_string(path) else {
-        return (Vec::new(), cursor);
+        return cursor;
     };
     // Only consider content up to the last newline (complete lines).
     let complete = match content.rfind('\n') {
         Some(idx) => &content[..=idx],
-        None => return (Vec::new(), cursor),
+        None => return cursor,
     };
     let lines: Vec<&str> = complete.lines().collect();
     let total = lines.len();
     if total <= cursor {
-        return (Vec::new(), total);
+        return total;
     }
-    let mut records = Vec::new();
     for line in &lines[cursor..] {
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<TranscriptRecord>(line) {
-            Ok(rec) => records.push(rec),
+            Ok(rec) => visit(&rec, line),
             Err(e) => {
                 tracing::debug!(error = %e, "antigravity: skipping unparseable transcript line");
             }
         }
     }
-    (records, total)
+    total
 }
 
-/// Seed the live carry-forward model on **resume**: fold `extract_model_from_record`
-/// last-wins over the records that predate this dispatch (the first `cursor`
-/// complete lines — the same boundary [`read_records_past_cursor`] advances
-/// from). Antigravity only re-announces the model when it *changes*, so an
-/// unchanged resume's own records carry no announcement; without this seed the
-/// live `TurnEnd.model` would be `None` until reopen, disagreeing with the
-/// hydrator (which walks the same prefix). Bounding by `cursor` keeps live and
-/// hydrate reading the identical prefix, so they yield byte-identical models.
-/// `None` when no prior announcement exists (e.g. a truncated attach) — which
-/// already matches the hydrator. This dispatch's own drain overwrites it
-/// last-wins if a new announcement appears this turn.
-fn seed_carry_forward_model(path: &Path, cursor: usize) -> Option<(String, Option<String>)> {
+/// Seed the live fallback from the last settings announcement before the resume
+/// cursor, so an unchanged resume has the same fallback as reopen. A reply model
+/// from a previous turn is never a fallback.
+fn seed_carry_forward_model(path: &Path, cursor: usize) -> Option<ModelAndEffort> {
     let content = std::fs::read_to_string(path).ok()?;
     let complete = &content[..=content.rfind('\n')?];
     let mut model = None;
@@ -1681,20 +1656,45 @@ fn seed_carry_forward_model(path: &Path, cursor: usize) -> Option<(String, Optio
     model
 }
 
-/// Best-effort model extraction from a `USER_INPUT` record's
+type ModelAndEffort = (String, Option<String>);
+
+/// A reply observation belongs to one turn. Only settings announcements carry
+/// forward, so an older transcript can still supply a fallback on resume.
+#[derive(Default)]
+struct TurnModel {
+    announced: Option<ModelAndEffort>,
+    reply: Option<ModelAndEffort>,
+}
+
+impl TurnModel {
+    fn observe(&mut self, record: &TranscriptRecord, line: &str) {
+        if record.record_type == "USER_INPUT" {
+            self.reply = None;
+            if let Some(announced) = extract_model_from_record(record) {
+                self.announced = Some(announced);
+            }
+        } else if let Some(reply) = parser::reply_model_from_line(record, line) {
+            self.reply = Some(reply);
+        }
+    }
+
+    fn effective(&self) -> (Option<String>, Option<String>) {
+        self.reply
+            .as_ref()
+            .or(self.announced.as_ref())
+            .map_or((None, None), |(name, effort)| {
+                (Some(name.clone()), effort.clone())
+            })
+    }
+}
+
+/// Best-effort legacy model extraction from a `USER_INPUT` record's
 /// `<USER_SETTINGS_CHANGE>` envelope, e.g. "...changed setting
 /// `Model Selection` from None to Gemini 3.5 Flash (High). ...".
 ///
-/// **The envelope only appears when the selection changed** — which includes
-/// the first turn of a fresh conversation (None → default is recorded), but
-/// **not** resume turns where the model is unchanged. So the common resume
-/// path yields `None` (empty model), not just parse failures. That's why the
-/// emission path relies on the reducer's empty-model-keeps-prior rule rather
-/// than treating empty as authoritative. This string parse is also fragile
-/// to any rewording/localization of that sentence; it degrades to `None`
-/// (display-only, no dispatch impact). Prefer a structured source if one
-/// ever surfaces.
-fn extract_model_from_record(rec: &TranscriptRecord) -> Option<(String, Option<String>)> {
+/// The envelope appears only when the selection changes, including the first
+/// selection. Rewording or localization can leave the fallback unknown.
+fn extract_model_from_record(rec: &TranscriptRecord) -> Option<ModelAndEffort> {
     if rec.record_type != "USER_INPUT" {
         return None;
     }
@@ -2445,7 +2445,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
         turn_id: TurnId,
         parser_state: AntigravityParserState,
         saw_terminal_answer: bool,
-        model: Option<(String, Option<String>)>,
+        model: TurnModel,
         tx: tokio::sync::mpsc::UnboundedSender<AdapterEvent>,
         rx: tokio::sync::mpsc::UnboundedReceiver<AdapterEvent>,
     }
@@ -2458,7 +2458,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
                 turn_id: Uuid::now_v7(),
                 parser_state: AntigravityParserState::default(),
                 saw_terminal_answer: false,
-                model: None,
+                model: TurnModel::default(),
                 tx,
                 rx,
             }
@@ -3040,7 +3040,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
     }
 
     #[test]
-    fn read_records_past_cursor_skips_consumed_and_partial_lines() {
+    fn visit_records_past_cursor_skips_consumed_and_partial_lines() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("transcript.jsonl");
         // Two complete lines + a partial (no trailing newline).
@@ -3051,20 +3051,23 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
              {\"step_index\":3,\"source\":\"MODEL\",\"type\":\"RUN_COMMAND\"",
         )
         .unwrap();
-        let (records, cursor) = read_records_past_cursor(&path, 0);
-        assert_eq!(records.len(), 2, "partial third line excluded");
+        let mut steps = Vec::new();
+        let cursor = visit_records_past_cursor(&path, 0, |rec, _| steps.push(rec.step_index));
+        assert_eq!(steps, [0, 2], "partial third line excluded");
         assert_eq!(cursor, 2);
         // Re-read past the new cursor: nothing new (partial still partial).
-        let (more, cursor2) = read_records_past_cursor(&path, cursor);
-        assert!(more.is_empty());
+        let cursor2 = visit_records_past_cursor(&path, cursor, |_, _| {
+            panic!("no new complete records");
+        });
         assert_eq!(cursor2, 2);
     }
 
     #[test]
-    fn read_records_past_cursor_missing_file_returns_cursor_unchanged() {
+    fn visit_records_past_cursor_missing_file_returns_cursor_unchanged() {
         let tmp = TempDir::new().unwrap();
-        let (records, cursor) = read_records_past_cursor(&tmp.path().join("absent.jsonl"), 7);
-        assert!(records.is_empty());
+        let cursor = visit_records_past_cursor(&tmp.path().join("absent.jsonl"), 7, |_, _| {
+            panic!("no file to read");
+        });
         assert_eq!(cursor, 7);
     }
 

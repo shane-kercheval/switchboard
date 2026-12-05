@@ -32,8 +32,7 @@ export type UsageWindow = {
   /// percentage we pick, which would make the same occupancy alarming on one
   /// harness and calm on the other.
   surpassedThreshold?: number;
-  /// Draw this meter in the warning tone. **The two readers set it on different
-  /// grounds, and the weaker one is Codex's.**
+  /// Draw this meter in the warning tone when the window is exhausted.
   ///
   /// - **Claude: the payload named this window as the spent one.** Claude
   ///   reports that window's real utilization alongside the verdict, so the
@@ -41,6 +40,7 @@ export type UsageWindow = {
   /// - **Codex: the measurement reached 100%.** That is our inference from a
   ///   number, not something Codex said. Codex does send a reason code, and this
   ///   reader deliberately ignores it — see `codexAccountUsageView`.
+  /// - **Antigravity: the bucket has exactly zero remaining**, before rounding.
   ///
   /// **Set whether or not credits are covering the shortfall.** A spent quota is
   /// spent either way; what differs is whether work continues, and that is the
@@ -49,10 +49,6 @@ export type UsageWindow = {
   /// more expensive than included usage, so the state has to be unmissable
   /// rather than softened to neutral because requests still succeed.
   ///
-  /// Both grounds are stated because this milestone exists on account of a
-  /// field whose name implied a claim the data did not support. One name
-  /// spanning two strengths of evidence is exactly that hazard, so the
-  /// difference is written down rather than left to the name.
   limitReached?: true;
 };
 
@@ -192,39 +188,10 @@ export type StoredUsageWindow = {
   turn_id?: TurnId;
 };
 
-/// Whether this harness's readings are **partial**, so each one contributes
-/// windows to a retained set rather than replacing it.
-///
-/// The governing questions are whether a reading is *complete*, and whether its
-/// parts are identifiable from the reading itself:
-///
-/// | Reading | Complete? | Identity carried in the reading? | Correct policy |
-/// | --- | --- | --- | --- |
-/// | Codex `account/rateLimits/read` | yes | yes — `limit_id` | replace; nothing is missing |
-/// | Claude `rate_limit_event` | **no** | yes — the key *is* the identity | **merge per window** |
-/// | Codex rollout `rate_limits` | no | **no** | neither; the source was replaced |
-///
-/// Claude's `unifiedWindows` omits the model-gated weekly window unless the turn
-/// ran on one of the models it gates, so an Opus turn's reading is a complete
-/// statement about the windows it names and silent about the rest. Replacing on
-/// it deleted a cap that was still blocking work, which is the defect this exists
-/// to fix.
-///
-/// **The third row fails the first column regardless of how the second resolves,
-/// and that is the argument to lean on**: one bucket of N can never be a complete
-/// reading. The second column says "carried in the reading" rather than
-/// "knowable" deliberately — a rollout's neighbouring records *do* co-vary with
-/// the bucket, so a future reader checking this table against one would find a
-/// model slug there and conclude the table is wrong. The honest claim is that
-/// identity would have to be reconstructed from an adjacent record by a rule
-/// nothing establishes.
-///
-/// **The first row's premise is the one with no detection if it is wrong.** It
-/// rests on the schema's own wording plus a single capture on a single plan, and
-/// `replace` silently drops a bucket that stops appearing.
-///
-/// This table lives in the code, not only in a plan, because it is what stops a
-/// future reader making one harness match the other.
+/// Codex and Antigravity account reads are treated as complete snapshots, so a
+/// limit missing from the new reading drops out of the store.
+/// Claude's `rate_limit_event` omits model-gated windows on other models, so it
+/// must merge by window key to preserve limits that still apply.
 export function reportsPartialUsageWindows(harness: HarnessKind | undefined): boolean {
   return harness === "claude_code";
 }
@@ -645,6 +612,83 @@ export function codexAccountUsageView(
   const overage =
     p.ordinaryUsageAllowed === false && billingOnCredits ? { resetsAtMs: null } : null;
   return { windows, overage, diagnostics };
+}
+
+const ANTIGRAVITY_UNUSED_RESET = "1970-01-01T00:00:00Z";
+
+function antigravityResetMs(value: unknown): number | null {
+  if (typeof value !== "string" || value === ANTIGRAVITY_UNUSED_RESET) return null;
+  const match =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(
+      value,
+    );
+  if (match === null) return null;
+  // Date.parse normalizes some impossible dates, such as February 30.
+  const date = match[1]!;
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) {
+    return null;
+  }
+  // JavaScriptCore rejects a lowercase zone marker even in a valid timestamp.
+  const ms = Date.parse(value.toUpperCase());
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function nonblankName(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+export function antigravityAccountWindows(payload: unknown, nowMs: number): UsageWindow[] {
+  if (typeof payload !== "object" || payload === null) return [];
+  const { groups } = payload as { groups?: unknown };
+  if (!Array.isArray(groups)) return [];
+
+  const windows: UsageWindow[] = [];
+  const seen = new Set<string>();
+  for (const group of groups as unknown[]) {
+    if (typeof group !== "object" || group === null) continue;
+    const { name, buckets } = group as { name?: unknown; buckets?: unknown };
+    if (!Array.isArray(buckets)) continue;
+    for (const entry of buckets as unknown[]) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const {
+        id,
+        remaining_fraction,
+        window,
+        reset_time,
+        name: bucketName,
+      } = entry as Record<string, unknown>;
+      if (typeof id !== "string" || id.trim() === "" || seen.has(id)) continue;
+      if (
+        typeof remaining_fraction !== "number" ||
+        !Number.isFinite(remaining_fraction) ||
+        remaining_fraction < 0 ||
+        remaining_fraction > 1
+      )
+        continue;
+      if (remaining_fraction === 1 && reset_time === ANTIGRAVITY_UNUSED_RESET) continue;
+      const resetsAtMs = antigravityResetMs(reset_time);
+      if (resetsAtMs !== null && resetsAtMs <= nowMs) continue;
+
+      const period =
+        window === "5h" ? "5-hour" : window === "weekly" ? "Weekly" : nonblankName(bucketName);
+      const pool = id.startsWith("gemini-")
+        ? "Gemini"
+        : id.startsWith("3p-")
+          ? "Claude/GPT"
+          : nonblankName(name);
+      if (period === null || pool === null) continue;
+      seen.add(id);
+      windows.push({
+        key: id,
+        label: `${period} · ${pool}`,
+        usedFraction: 1 - remaining_fraction,
+        resetsAtMs,
+        limitReached: remaining_fraction === 0 ? true : undefined,
+      });
+    }
+  }
+  return windows;
 }
 
 /// Name an **account-wide** quota's window, using the shared cross-harness

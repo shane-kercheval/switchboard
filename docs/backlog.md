@@ -129,28 +129,6 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - `docs/harness-behavior.md` §3.13, for what each harness turns off and what it misses.
 - `desktop/src/lib/agentEnvironment.ts`, for the card's rule of showing what is configured rather than hiding it.
 
-## Agents created or changed over MCP skip the window's effort rules
-
-**What a user would get.** An Antigravity agent created or changed over MCP gets an effort level its model accepts, as one set up in the window does, instead of failing every turn on a level `agy` rejects.
-
-**What we know.**
-
-- `create_agent` in `desktop/src-tauri/src/ops/change.rs` gives a new agent the caller's effort or else the Settings default, whatever the model. `set_agent_model_and_effort` keeps the agent's effort when the caller changes only the model. Read from source on 2026-11-19.
-- The window applies two rules that MCP skips, both in `desktop/src/lib/agentSelection.ts`: `selectionForNewAgent` clears the effort for a model that takes none, and `resolveModelChange` clears it or picks a quick choice the new model accepts.
-- Two kinds of pair MCP can create today:
-  - An orchestrator model with the default `medium`. Probed @ 1.5.12: `agy -p ... --model gemini-pro-orchestrator-neon --effort medium` exits 1 within 4 seconds with `--effort is not supported for model "gemini-pro-orchestrator-neon"`. The sidebar hides the effort control for a model that takes no effort, so the user can't see the setting that fails.
-  - Gemini 4 Carbon with `xhigh`, from a Settings default of `xhigh` or from `set_agent_model_and_effort` moving a Neon or Hydrogen agent at `xhigh` to Carbon, which keeps the effort. `agy models` lists Carbon at `low`, `medium` and `high` only (2026-12-03). Not probed.
-- To recover today, call `set_agent_model_and_effort` with `effort: null`, or switch the agent to another model in the window. The window offers the curated models plus the agent's quick choices, and the orchestrators are not curated. If the orchestrator is among the agent's quick choices, switching back to it clears the effort (`resolveModelChange`); if not, the window can't put the agent back on it. `create_agent` copies the quick choices from the Settings defaults.
-
-**Why it waits.** Reaching any of these needs an MCP caller to pass a model the pickers leave out, a Settings default the model lacks, or a move of an agent at `xhigh` to Carbon, and no agent is known to be in this state. A fix touches only the app's ops layer: `create_agent` and `set_agent_model_and_effort` would load `antigravityModels.json`, which in Rust only a test module reads today, and apply the window's two rules. `switchboard-core` stays unchanged.
-
-**A candidate approach.** This is recorded, not decided. Apply `selectionForNewAgent` and `resolveModelChange` in the ops layer, from the same `antigravityModels.json`. Separately, the agent's selection editor could offer to clear an effort its model doesn't take, which would also repair agents already in this state.
-
-**Where the detail is.**
-
-- `desktop/src-tauri/src/ops/change.rs` and `desktop/src/lib/agentSelection.ts`.
-- `docs/harness-behavior.md` §3.4, for the per-model levels and the catalog decision.
-
 ## Quit does not wait for an agent another action is already stopping
 
 **What a user would get.** Quitting Switchboard always waits until every running agent has stopped, including one that is being removed at that moment, so neither `agy` nor a command it started keeps running after the app exits.
@@ -172,6 +150,18 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - `Dispatcher::shutdown_agent`, `Dispatcher::remove_agent` and `begin_close` in `crates/dispatcher/src/lib.rs`.
 - `begin_maintenance` in `desktop/src-tauri/src/commands.rs`, and `finish_orderly_quit` in `desktop/src-tauri/src/lib.rs`.
 - G52 in `docs/harness-behavior.md`, whose quit claim names this exception.
+
+## Quit can leave an account usage read running
+
+**What a user would get.** After confirmed Quit, a quick relaunch would not overlap an account usage read left running by the previous Switchboard process.
+
+**What we know.** Quit stops agent work and the MCP server but does not close admission to window usage reads or wait for all readers to finish. The window can request a refresh while Quit drains turns. A fake child in its own process group continued after its parent exited on macOS. No surviving real CLI process has been observed during Switchboard Quit. In the `agy` 1.5.25 overlap probe, normal usage reads finished within a few seconds.
+
+**Why it waits.** This is an app shutdown gap that already affects Codex window reads and MCP reads. Fixing it crosses both paths and needs a separate lifecycle review.
+
+**A candidate approach.** Stop admitting reads at confirmed Quit, cancel and reap active children before exit, and cover reads that are still waiting for PATH or checking the CLI version. Leave refreshes alone when the window is hidden or the Quit dialog is cancelled. Test with a pending refresh and a stalled fake child.
+
+**Where the detail is.** See `finish_orderly_quit` in `desktop/src-tauri/src/lib.rs`, the account readers in `desktop/src-tauri/src/commands.rs` and `desktop/src-tauri/src/ops/usage.rs`, and the overlap probe in [Harness behavior](harness-behavior.md) §7.4.
 
 ## An agent card does not say it is waiting on a forward an MCP client made
 

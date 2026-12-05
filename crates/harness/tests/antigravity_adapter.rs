@@ -14,8 +14,9 @@ use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::paths;
 use switchboard_harness::antigravity::{FAKE_AGY_INVOCATIONS_FILE, FAKE_AGY_SCRIPT_FILE};
 use switchboard_harness::{
-    AdapterEvent, AntigravityAdapter, DispatchError, DispatchOptions, FailureKind, HarnessAdapter,
-    Turn, TurnItem, TurnOutcome, TurnStatus, load_antigravity_transcript,
+    AdapterEvent, AntigravityAdapter, ContentKind, DispatchError, DispatchOptions, FailureKind,
+    HarnessAdapter, SessionInventory, Turn, TurnItem, TurnOutcome, TurnStatus,
+    load_antigravity_transcript,
 };
 use uuid::Uuid;
 
@@ -118,10 +119,7 @@ fn write_script(cwd: &Path, script: &Value) {
     std::fs::write(cwd.join(FAKE_AGY_SCRIPT_FILE), script.to_string()).unwrap();
 }
 
-/// Stage a user-scope MCP config (one server "tiddly") and one plugin skill
-/// (`chrome-devtools-plugin/troubleshooting`) under `home`'s `~/.gemini/config`,
-/// so the registry loaders have something to surface.
-fn stage_registries(home: &Path) {
+fn stage_registries(home: &Path, cwd: &Path) {
     std::fs::create_dir_all(paths::config_root(home)).unwrap();
     std::fs::write(
         paths::mcp_config_path(home),
@@ -134,6 +132,15 @@ fn stage_registries(home: &Path) {
         .join("troubleshooting");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "# troubleshooting").unwrap();
+    for (base, name) in [
+        (home, "troubleshooting"),
+        (cwd, "troubleshooting"),
+        (cwd, "workspace-only"),
+    ] {
+        let standalone = base.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(standalone.join("SKILL.md"), "# standalone troubleshooting").unwrap();
+    }
 }
 
 async fn dispatch(
@@ -1516,7 +1523,7 @@ async fn dispatch_session_meta_carries_loaded_registries() {
     let agent = agy_agent();
     let uuid = Uuid::new_v4();
 
-    stage_registries(home.path());
+    stage_registries(home.path(), cwd.path());
     write_script(
         cwd.path(),
         &json!({
@@ -1536,22 +1543,138 @@ async fn dispatch_session_meta_carries_loaded_registries() {
         .find(|e| matches!(e, AdapterEvent::SessionMeta { .. }))
         .expect("SessionMeta emitted post-terminal");
     match meta {
-        AdapterEvent::SessionMeta { inventory, .. } => {
-            let mcp_servers = inventory.mcp_servers.as_ref().expect("MCP servers present");
-            assert!(
-                mcp_servers.iter().any(|s| s.name == "tiddly"),
-                "configured MCP server reached SessionMeta; got {mcp_servers:?}"
-            );
-            let skills = inventory.skills.as_ref().expect("skills present");
-            assert!(
-                skills
-                    .iter()
-                    .any(|s| s.name == "chrome-devtools-plugin/troubleshooting"),
-                "qualified skill reached SessionMeta; got {skills:?}"
-            );
-        }
+        AdapterEvent::SessionMeta { inventory, .. } => assert_registries_loaded(inventory),
         other => panic!("expected SessionMeta, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    let mut agent = agy_agent();
+    let uuid = Uuid::new_v4();
+    let mut live = Vec::new();
+    let mut live_first_payload = (false, false);
+    let records: Vec<_> = include_str!("fixtures/antigravity/reply-model.transcript.jsonl")
+        .lines()
+        .map(|line| {
+            (
+                line,
+                serde_json::from_str::<Value>(line).unwrap()["type"] == "USER_INPUT",
+            )
+        })
+        .collect();
+    let turns = records.chunk_by(|_, (_, starts_turn)| !starts_turn);
+    for (turn, prompt) in turns.zip([
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ]) {
+        let records: Vec<_> = turn.iter().map(|(line, _)| drip(line, 0)).collect();
+        write_script(
+            cwd.path(),
+            &json!({
+                "conversation_uuid": uuid.to_string(),
+                "records": records,
+                "stream": [init_event(uuid), result_event("success", None)],
+            }),
+        );
+        let events = dispatch(&adapter, &agent, cwd.path(), prompt).await;
+        agent.session_locator = Some(SessionLocator::Uuid(uuid));
+        let (model, effort) = events
+            .iter()
+            .find_map(|event| match event {
+                AdapterEvent::TurnEnd { model, effort, .. } => Some((model, effort)),
+                _ => None,
+            })
+            .expect("TurnEnd");
+        let meta = events
+            .iter()
+            .find_map(|event| match event {
+                AdapterEvent::SessionMeta { model, .. } => Some(model),
+                _ => None,
+            })
+            .expect("SessionMeta");
+        assert_eq!(Some(meta.as_str()), model.as_deref(), "{prompt} live meta");
+        live.push((model.clone(), effort.clone()));
+        assert!(events.iter().any(|event| matches!(
+            event, AdapterEvent::ContentChunk { kind: ContentKind::Text, text, .. } if text == "ack"
+        )), "{prompt} retained answer");
+        if prompt == "one" {
+            live_first_payload = (
+                events.iter().any(|event| matches!(
+                    event, AdapterEvent::ContentChunk { kind: ContentKind::Thinking, text, .. } if text == "checking"
+                )),
+                events.iter().any(|event| matches!(
+                    event, AdapterEvent::ToolStarted { name, .. } if name == "run_command"
+                )),
+            );
+        }
+        assert_eq!(outcome(&events), &TurnOutcome::Completed);
+    }
+
+    let loaded =
+        load_antigravity_transcript(home.path(), cwd.path(), Some(uuid), agent.id).unwrap();
+    let reopened: Vec<_> = loaded
+        .turns
+        .iter()
+        .filter_map(|turn| match turn {
+            Turn::Agent { model, effort, .. } => Some((model.as_deref(), effort.as_deref())),
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        (Some("Gemini 4 Neon"), Some("high")),
+        (Some("Orchestrator (Neon)"), None),
+        (Some("Gemini 4 Carbon"), Some("low")),
+        (Some("Orchestrator (Neon)"), None),
+        (Some("gemini-future-high-preview"), None),
+        (Some("Gemini 4 Argon"), Some("xhigh")),
+        (Some("Orchestrator (Neon)"), None),
+        (Some("Gemini 4 Carbon"), Some("xhigh")),
+    ];
+    let live: Vec<_> = live
+        .iter()
+        .map(|(model, effort)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(
+        (live.as_slice(), reopened.as_slice()),
+        (expected.as_slice(), expected.as_slice())
+    );
+    assert_eq!(loaded.meta.unwrap().model, "Gemini 4 Carbon");
+    assert_reopened_reply_payload(&loaded.turns, live_first_payload);
+}
+
+fn assert_reopened_reply_payload(turns: &[Turn], live_first_payload: (bool, bool)) {
+    let Turn::Agent { items, .. } = &turns[1] else {
+        panic!("expected first agent turn");
+    };
+    let reopened_first_payload = (
+        items.iter().any(|item| {
+            matches!(
+                item, TurnItem::Text { kind: ContentKind::Thinking, text } if text == "checking"
+            )
+        }),
+        items.iter().any(|item| {
+            matches!(
+                item, TurnItem::Tool { name, is_error: Some(false), .. } if name == "run_command"
+            )
+        }),
+    );
+    assert!(items.iter().any(|item| matches!(
+        item, TurnItem::Text { kind: ContentKind::Text, text } if text == "ack"
+    )));
+    assert_eq!(
+        (live_first_payload, reopened_first_payload),
+        ((true, true), (true, true)),
+        "live and reopened (thinking, tool) from the record with duplicate model keys"
+    );
+    let Turn::Agent { items, .. } = &turns[5] else {
+        panic!("expected third agent turn");
+    };
+    assert!(items.iter().any(|item| matches!(
+        item, TurnItem::Text { kind: ContentKind::Text, text } if text == "ack"
+    )));
 }
 
 /// Wiring seam (hydration): the same loaders feed `merge_meta_with_loaders`, so
@@ -1563,7 +1686,7 @@ async fn hydration_meta_carries_loaded_registries() {
     let agent = agy_agent();
     let uuid = Uuid::new_v4();
 
-    stage_registries(home.path());
+    stage_registries(home.path(), cwd.path());
     let dest = paths::transcript_path(home.path(), uuid);
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1579,7 +1702,7 @@ async fn hydration_meta_carries_loaded_registries() {
     let loaded =
         load_antigravity_transcript(home.path(), cwd.path(), Some(uuid), agent.id).unwrap();
     let meta = loaded.meta.expect("meta present");
-    assert_registries_loaded(&meta);
+    assert_registries_loaded(&meta.inventory);
     // Registries layer onto the parsed turns, not replace them.
     assert_eq!(loaded.turns.len(), 2);
 }
@@ -1592,29 +1715,29 @@ async fn hydration_none_conversation_still_surfaces_registries() {
     let cwd = tempfile::TempDir::new().unwrap();
     let agent = agy_agent();
 
-    stage_registries(home.path());
+    stage_registries(home.path(), cwd.path());
     let loaded = load_antigravity_transcript(home.path(), cwd.path(), None, agent.id).unwrap();
     assert!(loaded.turns.is_empty(), "never dispatched → no turns");
     let meta = loaded
         .meta
         .expect("registry meta even with no conversation");
-    assert_registries_loaded(&meta);
+    assert_registries_loaded(&meta.inventory);
 }
 
-/// The staged registries as they must appear in hydrated meta — shared by the
-/// with-conversation and never-dispatched wiring seams.
-fn assert_registries_loaded(meta: &switchboard_harness::SessionMetaInfo) {
-    let servers = meta
-        .inventory
-        .mcp_servers
-        .as_ref()
-        .expect("MCP servers present");
-    assert!(servers.iter().any(|s| s.name == "tiddly"));
-    let skills = meta.inventory.skills.as_ref().expect("skills present");
+fn assert_registries_loaded(inventory: &SessionInventory) {
+    let servers = inventory.mcp_servers.as_ref().expect("MCP servers present");
     assert!(
-        skills
-            .iter()
-            .any(|s| s.name == "chrome-devtools-plugin/troubleshooting")
+        servers.iter().any(|s| s.name == "tiddly"),
+        "configured MCP server missing from inventory: {servers:?}"
+    );
+    let skills = inventory.skills.as_ref().expect("skills present");
+    assert_eq!(
+        skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "chrome-devtools-plugin/troubleshooting",
+            "troubleshooting",
+            "workspace-only",
+        ]
     );
 }
 

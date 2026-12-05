@@ -84,7 +84,10 @@ import {
   observeUsage,
   _testing as usageTesting,
 } from "$lib/state/harnessUsage.svelte";
-import { requestAccountUsageRefresh } from "$lib/state/accountUsage.svelte";
+import {
+  requestAccountUsageRefresh,
+  _testing as accountUsageTesting,
+} from "$lib/state/accountUsage.svelte";
 import { supportsAccountUsageRead } from "$lib/harnessCapabilities";
 import { claudeStoredWindows, reportsPartialUsageWindows } from "$lib/usageWindows";
 
@@ -375,11 +378,7 @@ export function applyAgentHydrate(
 function recordRestoredUsage(agentId: AgentId, hydrate: Required<Hydrate>): void {
   const harness = agentHarness.get(agentId);
   if (harness === undefined || hydrate.last_rate_limit == null) return;
-  // **A harness we can ask does not get restored from a rollout.** The account
-  // read returns every limit named; a restored Codex reading is the one-unnamed-
-  // bucket shape this work replaced, and it is stamped with the harness's own
-  // measurement instant, so it would routinely outrank a *correct* live reading
-  // and put the old shape back on screen at project open.
+  // Account readings come from their own command, not a session sidecar.
   if (supportsAccountUsageRead(harness)) return;
   // The sidecar's capture time — when the reading was actually observed during
   // the turn that reported it, not when this file was read. A reading without one
@@ -1026,31 +1025,12 @@ function cancelledEntryFor(
   );
 }
 
-/// Feed the account-scoped usage store from a live event.
-///
-/// Separate from `runtimeReducer` because what it updates is not this agent's
-/// state: a quota reading is a fact about the harness account, and every agent
-/// on that harness reports the same one. Driven from the same boundary so the
-/// two cannot see different events.
-///
-/// Three events reach the store, and none of them carries a verdict about
-/// whether the account is exhausted. `rate_limit_event` moves the reading for a
-/// harness that reports one, `session_meta` fills in a model label the reading
-/// arrived without, and `turn_end` asks a harness that can be asked for a fresh
-/// account-wide reading. Exhaustion used to be inferred here from a turn's
-/// outcome, because the per-turn payload could not say which quota had refused;
-/// asking the account answers it directly and the bookkeeping is gone.
+/// Usage belongs to the harness account, not to the agent that emitted the event.
 function recordAccountUsage(agentId: AgentId, event: NormalizedEvent, receivedAt: string): void {
   const harness = agentHarness.get(agentId);
   if (harness === undefined) return;
   if (event.type === "rate_limit_event") {
-    // Same cut as the restored path. **No Codex adapter emits this event** — its
-    // quotas are asked for over the app-server protocol — so this is a
-    // capability statement rather than a guard against a live double-write: it
-    // is where a future Codex stream reading would land, and it says that such a
-    // reading must not displace the account read. It would otherwise win
-    // newest-wins every single turn, being stamped with arrival time, and
-    // clean-hide the Codex section behind the one-unnamed-bucket shape.
+    // A per-turn event must not displace a reading from the account command.
     if (supportsAccountUsageRead(harness)) return;
     const model = runtimes[agentId]?.current_turn_model;
     observeUsage(harness, {
@@ -1100,16 +1080,7 @@ function recordAccountUsage(agentId: AgentId, event: NormalizedEvent, receivedAt
       runtimes[agentId]?.current_turn_model,
     );
   } else if (event.type === "turn_end") {
-    // **Every outcome triggers a refresh, not just a completed one.** A turn
-    // that failed or was cancelled still consumed whatever it ran before
-    // stopping, and a turn refused *for* the quota is the moment the number is
-    // most wrong on screen. The read costs no quota and no model call, so there
-    // is nothing to save by being selective.
-    //
-    // This replaced a pair of refusal bookkeepers that inferred exhaustion from
-    // the turn's outcome, because the per-turn payload could not say which quota
-    // had refused. Asking the account answers it directly.
-    if (supportsAccountUsageRead(harness)) requestAccountUsageRefresh();
+    if (supportsAccountUsageRead(harness)) requestAccountUsageRefresh(harness, "turn_end");
   }
 }
 
@@ -1332,8 +1303,7 @@ export const _testing = {
     listenerRegistry.clear();
     pendingRegistrations.clear();
     agentHarness.clear();
-    // The account-scoped usage store is app state like the rest of this module's,
-    // so it is reset here too rather than leaving every suite to remember it.
+    accountUsageTesting.reset();
     usageTesting.reset();
     for (const heartbeat of heartbeats.values()) {
       clearTimeout(heartbeat.handle);

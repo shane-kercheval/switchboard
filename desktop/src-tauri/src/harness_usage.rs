@@ -1,14 +1,8 @@
 //! User-global harness quota snapshots (`usage.yaml`) — the newest usage
 //! reading seen for each harness, from any agent in any project.
 //!
-//! **Why this is user-global rather than per-project or per-agent.** A quota
-//! belongs to the *account* the harness is logged into, not to an agent and not
-//! to a project: one `claude login` / `codex login` per machine, and every turn
-//! any agent runs reports the same windows. Storing a reading per agent inside a
-//! project published one fact many times at many staleness levels, which is
-//! what made sibling cards disagree and made reopening an old project restore
-//! that project's older reading. One entry per harness, in one user-global file,
-//! removes the whole class.
+//! Quotas belong to the harness account, so reopening a project must not
+//! restore an older copy of the account's reading.
 //!
 //! **Deliberately opaque, and deliberately without a merge rule.** The stored
 //! value is whatever the frontend put there, carried as raw JSON exactly as
@@ -19,13 +13,9 @@
 //! division as [`crate::workspace`], which persists view-state it does not
 //! interpret.
 //!
-//! **Read by agent access.** `crate::ops::usage` reads this map to answer
-//! `get_usage`, and reads exactly these fields of it: a harness entry's
-//! `payload` (Codex's account read) and `observed_at`, and each `windows`
-//! entry's `window`, `model`, `observed_at`, and `is_using_overage` (Claude).
-//! It still interprets nothing about which reading is newest; it reads the
-//! vendor fields the way the meter does, so a change to the stored shape is
-//! made in both places.
+//! **Read by agent access.** `ops::usage` compares the window's account
+//! readings for Codex and Antigravity with its own in-memory readings, and
+//! reads Claude's per-window snapshots. It never writes back to this map.
 //!
 //! A missing or corrupt `usage.yaml` degrades to empty. Nothing here is
 //! load-bearing: the cost is an empty usage section until the next turn reports

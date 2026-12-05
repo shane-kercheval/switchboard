@@ -197,19 +197,16 @@ pub enum Turn {
         items: Vec<TurnItem>,
         usage: Option<TurnUsage>,
         /// The model this turn ran on, reconstructed from the harness session
-        /// file (Codex `turn_context.model`, Claude `message.model`,
-        /// per-record `model`, Antigravity carry-forward). Per-turn *history* —
-        /// distinct from the agent's *selected* model on `AgentRecord`, and from
-        /// the agent-scoped `SessionMeta.model`. `None` when the harness exposes
-        /// no model, or before any announcement (Antigravity).
+        /// file. Antigravity uses the latest usable reply model, or the carried
+        /// settings announcement. This is history, distinct from the agent's
+        /// selected model and the session summary in `SessionMeta.model`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// The reasoning effort this turn ran at. Codex reads
         /// `turn_context.effort`; Claude reads the top-level `effort` its
         /// session file has carried on each assistant record since CLI 2.1.212.
-        /// `None` for Antigravity (no per-turn effort), for a Claude
-        /// agent left on "Default", and for Claude turns written by an older
-        /// CLI.
+        /// Antigravity separates the recognized level from the reply model or
+        /// settings announcement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
         /// Per-turn real-spend attribution restored on reopen. The session-file

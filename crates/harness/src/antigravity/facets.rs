@@ -28,7 +28,7 @@
 //! **Arg encoding.** In compact `transcript.jsonl`, every arg value is a
 //! string containing a JSON literal (`"StartLine": "1"`,
 //! `"TargetContent": "\"foo\""`). `transcript_full.jsonl` carries native
-//! strings instead. Callers identify the source explicitly so source content
+//! values instead. Callers identify the source explicitly so source content
 //! that happens to be valid JSON is never decoded twice.
 
 use serde_json::Value;
@@ -122,16 +122,12 @@ fn classify_antigravity_tool_facet_with_encoding(
         // The 1.4.3 names. Main-conversation models call these, while a
         // subagent's calls still use the names above, so both sets stay.
         "read_file" => read_facet(args, "Path", encoding),
-        // `edit_file` also accepts `Edits`, a list of `{Target, Replacement}`
-        // pairs, per its tool description in the 1.4.3 binary. No model was
-        // seen to send it, so its encoding is unverified: a call carrying it
-        // renders through the generic row rather than as a diff drawn from a
-        // guessed shape. `AllowMultiple` is ignored, as for
-        // `replace_file_content`: a single pair already replaces every
-        // occurrence (probed @ 1.4.3), and the diff shows the pair either way.
-        "edit_file" if args.get("Edits").is_none() => {
-            edit_facet(args, ["Path", "Target", "Replacement"], encoding)
-        }
+        "edit_file" if args.get("Edits").is_some() => multi_edited_file(args, encoding)
+            .map_or(ToolFacet::Other, |file| ToolFacet::Edit {
+                files: vec![file],
+            }),
+        // A single pair draws the same diff with or without `AllowMultiple`.
+        "edit_file" => edit_facet(args, ["Path", "Target", "Replacement"], encoding),
         "write_file" => write_facet(args, ["Path", "Content"], encoding),
         "grep_search" => match arg_str(args, "Query", encoding) {
             Some(pattern) => ToolFacet::Search {
@@ -174,6 +170,51 @@ fn edit_facet(args: &Value, keys: [&str; 3], encoding: ArgumentEncoding) -> Tool
             moved_to: None,
         }],
     }
+}
+
+fn multi_edited_file(args: &Value, encoding: ArgumentEncoding) -> Option<EditedFile> {
+    if ["Target", "Replacement", "AllowMultiple"]
+        .iter()
+        .any(|key| args.get(key).is_some())
+    {
+        return None;
+    }
+    let raw_path = args.get("Path")?.as_str()?;
+    let path = match encoding {
+        ArgumentEncoding::CompactJsonStrings => serde_json::from_str::<String>(raw_path).ok()?,
+        ArgumentEncoding::Native => raw_path.to_owned(),
+    };
+    if path.trim().is_empty() {
+        return None;
+    }
+    let raw_edits = args.get("Edits")?;
+    let decoded;
+    let edits = match encoding {
+        ArgumentEncoding::CompactJsonStrings => {
+            decoded = serde_json::from_str::<Vec<Value>>(raw_edits.as_str()?).ok()?;
+            &decoded
+        }
+        ArgumentEncoding::Native => raw_edits.as_array()?,
+    };
+    if edits.is_empty() {
+        return None;
+    }
+
+    let mut pairs = Vec::with_capacity(edits.len());
+    let mut truncated = false;
+    for edit in edits {
+        let (old, old_truncated) = cap_content(edit.get("Target")?.as_str()?);
+        let (new, new_truncated) = cap_content(edit.get("Replacement")?.as_str()?);
+        truncated |= old_truncated || new_truncated;
+        pairs.push(EditPair { old, new });
+    }
+    Some(EditedFile {
+        path,
+        change: EditChange::Modified,
+        edits: pairs,
+        truncated,
+        moved_to: None,
+    })
 }
 
 /// `[path, content]` argument names.
@@ -665,32 +706,184 @@ mod tests {
         );
     }
 
-    /// `Edits` is described in the 1.4.3 binary but never observed, so a call
-    /// carrying it is not drawn as a diff in either encoding, even beside a
-    /// single pair.
+    // Both saved logs from the Gemini 4 Neon probe (agy 1.5.24, 2026-12-04)
+    // carry this call. Only the path is replaced.
+    const COMPACT_MULTI_EDIT: &str = r#"{"Path":"\"/tmp/f.txt\"","Edits":"[{\"Replacement\":\"ALPHA\",\"Target\":\"alpha\"},{\"Replacement\":\"DELTA\",\"Target\":\"delta\"}]"}"#;
+    const NATIVE_MULTI_EDIT: &str = r#"{"Path":"/tmp/f.txt","Edits":[{"Replacement":"ALPHA","Target":"alpha"},{"Replacement":"DELTA","Target":"delta"}]}"#;
+
+    fn multi_edit_facet(args: &Value, encoding: ArgumentEncoding) -> ToolFacet {
+        classify_antigravity_tool_with_encoding("edit_file", args, encoding).1
+    }
+
+    fn modified_file(edits: Vec<EditPair>, truncated: bool) -> ToolFacet {
+        ToolFacet::Edit {
+            files: vec![EditedFile {
+                path: "/tmp/f.txt".to_owned(),
+                change: EditChange::Modified,
+                edits,
+                truncated,
+                moved_to: None,
+            }],
+        }
+    }
+
+    fn pair(old: &str, new: &str) -> EditPair {
+        EditPair {
+            old: old.to_owned(),
+            new: new.to_owned(),
+        }
+    }
+
     #[test]
-    fn an_edit_file_with_an_edits_list_renders_generically() {
-        let edits = json!([{"Target": "alpha", "Replacement": "ALPHA"}, {"Target": "gamma", "Replacement": "GAMMA"}]);
+    fn compact_edit_list_draws_both_pairs_in_order() {
+        let args: Value = serde_json::from_str(COMPACT_MULTI_EDIT).unwrap();
+        assert_eq!(
+            multi_edit_facet(&args, ArgumentEncoding::CompactJsonStrings),
+            modified_file(vec![pair("alpha", "ALPHA"), pair("delta", "DELTA")], false)
+        );
+    }
+
+    #[test]
+    fn native_edit_list_draws_both_pairs_in_order() {
+        let args: Value = serde_json::from_str(NATIVE_MULTI_EDIT).unwrap();
+        assert_eq!(
+            multi_edit_facet(&args, ArgumentEncoding::Native),
+            modified_file(vec![pair("alpha", "ALPHA"), pair("delta", "DELTA")], false)
+        );
+    }
+
+    #[test]
+    fn edit_list_strings_preserve_literal_quotes_and_line_breaks() {
+        let edits = json!([
+            {"Target": "\"quoted\"", "Replacement": "\"still quoted\""},
+            {"Target": "one\ntwo\n", "Replacement": "ONE\nTWO\n"}
+        ]);
+        let expected = modified_file(
+            vec![
+                pair("\"quoted\"", "\"still quoted\""),
+                pair("one\ntwo\n", "ONE\nTWO\n"),
+            ],
+            false,
+        );
         for (args, encoding) in [
+            (
+                json!({"Path": "/tmp/f.txt", "Edits": edits}),
+                ArgumentEncoding::Native,
+            ),
             (
                 json!({"Path": "\"/tmp/f.txt\"", "Edits": edits.to_string()}),
                 ArgumentEncoding::CompactJsonStrings,
             ),
+        ] {
+            assert_eq!(multi_edit_facet(&args, encoding), expected);
+        }
+    }
+
+    #[test]
+    fn unreadable_edit_lists_keep_the_plain_tool_row() {
+        let native: Value = serde_json::from_str(NATIVE_MULTI_EDIT).unwrap();
+        let compact: Value = serde_json::from_str(COMPACT_MULTI_EDIT).unwrap();
+        let mut unexpected = Vec::new();
+        let mut check = |label, args: &Value, encoding, key: &str, value: Value| {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            if multi_edit_facet(&invalid, encoding) != ToolFacet::Other {
+                unexpected.push(label);
+            }
+        };
+        for (key, value) in [
+            ("Target", json!("alpha")),
+            ("Replacement", json!("ALPHA")),
+            ("AllowMultiple", json!(true)),
+        ] {
+            check(key, &native, ArgumentEncoding::Native, key, value);
+        }
+        for (label, key, value) in [
+            ("missing path", "Path", Value::Null),
+            ("blank path", "Path", json!(" ")),
+            ("empty list", "Edits", json!([])),
             (
-                json!({"Path": "/tmp/f.txt", "Edits": edits.clone()}),
-                ArgumentEncoding::Native,
+                "missing second replacement",
+                "Edits",
+                json!([native["Edits"][0], {"Target": "delta"}]),
             ),
             (
-                json!({"Path": "/tmp/f.txt", "Target": "alpha", "Replacement": "ALPHA", "Edits": edits.clone()}),
-                ArgumentEncoding::Native,
+                "missing second target",
+                "Edits",
+                json!([native["Edits"][0], {"Replacement": "DELTA"}]),
+            ),
+            (
+                "non-string replacement",
+                "Edits",
+                json!([native["Edits"][0], {"Target": "delta", "Replacement": false}]),
             ),
         ] {
-            assert_eq!(
-                classify_antigravity_tool_with_encoding("edit_file", &args, encoding).1,
-                ToolFacet::Other,
-                "{args}"
+            check(label, &native, ArgumentEncoding::Native, key, value);
+        }
+        for (label, key, value) in [
+            ("encoded null path", "Path", json!("null")),
+            (
+                "clipped path",
+                "Path",
+                json!("\"/tmp/f.\n<truncated 3 bytes>"),
+            ),
+            (
+                "clipped list",
+                "Edits",
+                json!("[{\"Target\":\"alpha\",\"Rep\n<truncated 80 bytes>"),
+            ),
+            ("malformed list", "Edits", json!("[{}")),
+            (
+                "twice encoded list",
+                "Edits",
+                json!(compact["Edits"].to_string()),
+            ),
+        ] {
+            check(
+                label,
+                &compact,
+                ArgumentEncoding::CompactJsonStrings,
+                key,
+                value,
             );
         }
+        assert!(
+            unexpected.is_empty(),
+            "expected plain rows for {unexpected:?}"
+        );
+    }
+
+    #[test]
+    fn edit_list_caps_each_side_without_dropping_other_pairs() {
+        const CAP: usize = 256 * 1024;
+        let old = "x".repeat(CAP);
+        let new = "y".repeat(CAP);
+        let mut unexpected = Vec::new();
+        for (label, extra_old, extra_new) in [
+            ("at cap", "", ""),
+            ("old over cap", "!", ""),
+            ("new over cap", "", "!"),
+        ] {
+            let args = json!({
+                "Path": "/tmp/f.txt",
+                "Edits": [
+                    {"Target": format!("{old}{extra_old}"), "Replacement": format!("{new}{extra_new}")},
+                    {"Target": "delta", "Replacement": "DELTA"}
+                ]
+            });
+            if multi_edit_facet(&args, ArgumentEncoding::Native)
+                != modified_file(
+                    vec![pair(&old, &new), pair("delta", "DELTA")],
+                    !extra_old.is_empty() || !extra_new.is_empty(),
+                )
+            {
+                unexpected.push(label);
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "wrong pairs or truncation flag for {unexpected:?}"
+        );
     }
 
     /// An append would draw as a whole new file, so it renders generically,

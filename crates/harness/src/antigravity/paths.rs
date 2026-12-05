@@ -103,7 +103,7 @@ pub(crate) fn full_transcript_path(home_dir: &Path, conversation_id: Uuid) -> Pa
 /// compact representation. Antigravity writes the files independently, so
 /// existence alone is not proof that the full file has caught up.
 #[must_use]
-pub(crate) fn preferred_transcript_path(home_dir: &Path, conversation_id: Uuid) -> PathBuf {
+pub fn preferred_transcript_path(home_dir: &Path, conversation_id: Uuid) -> PathBuf {
     let compact = transcript_path(home_dir, conversation_id);
     let full = full_transcript_path(home_dir, conversation_id);
     let full_lines = complete_line_count(&full);

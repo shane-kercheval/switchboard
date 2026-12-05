@@ -503,6 +503,19 @@ async fn read_codex_account_usage(
 }
 
 #[tauri::command]
+async fn read_antigravity_account_usage(
+    state: State<'_, AppState>,
+) -> Result<Option<switchboard_harness::antigravity::account_usage::AntigravityAccountUsage>, String>
+{
+    Ok(commands::read_antigravity_account_usage_impl(
+        state.inner(),
+        std::path::Path::new("agy"),
+        switchboard_harness::antigravity::account_usage::ACCOUNT_USAGE_TIMEOUT,
+    )
+    .await)
+}
+
+#[tauri::command]
 async fn check_antigravity_binary(state: State<'_, AppState>) -> Result<(), String> {
     check_antigravity_binary_impl(state.inner()).map_err(|e| e.to_string())
 }
@@ -1992,8 +2005,8 @@ impl EventEmitter for AppHandleEmitter {
 /// spawns_real_harnesses)`. The flag rides along rather than being re-derived
 /// later so the "is this a mock run" decision exists exactly once: the adapter
 /// choice enforces it for every ordinary harness call, and the flag is what
-/// lets the one adapter-bypassing call — the Codex account usage read — obey
-/// the same answer instead of asking the environment again.
+/// lets the account-usage commands obey the same answer without going
+/// through an adapter or asking the environment again.
 /// All are constructed under "claude"/unset because the `match agent.harness`
 /// routing in `send_message_impl` may dispatch to any at runtime; no
 /// adapter's constructor performs a binary check, so missing CLIs only
@@ -2614,6 +2627,7 @@ pub fn run() {
             check_codex_binary,
             check_codex_auth,
             read_codex_account_usage,
+            read_antigravity_account_usage,
             check_antigravity_binary,
             check_antigravity_auth,
             check_claude_auth,

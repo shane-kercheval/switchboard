@@ -1,16 +1,6 @@
-/// The newest quota reading for each harness, across every agent and every
-/// project.
-///
-/// **A quota belongs to an account, not to an agent or a project.** There is one
-/// `claude login` / `codex login` per machine, and every turn any agent runs
-/// reports that one account's windows. Holding the reading per agent published
-/// one fact N times at N staleness levels, which is what made sibling cards
-/// disagree; holding it under a project made reopening an old project restore
-/// that project's older reading. One entry per harness removes both.
-///
-/// **This module owns the rule for which reading wins, and it is the only place
-/// that rule exists.** The backend persists the map without interpreting it, so
-/// there is no second copy to disagree with this one.
+/// Usage limits belong to a harness account, so every agent and project shares
+/// its stored reading. The backend saves the window's map without applying a
+/// second merge policy.
 import { invoke } from "@tauri-apps/api/core";
 import { claudeStoredWindows, windowResetsAt, type StoredUsageWindow } from "$lib/usageWindows";
 import type { HarnessKind, TurnId } from "$lib/types";
@@ -55,15 +45,9 @@ export type HarnessUsageReading = {
   /// and then be shown to the user as a date in 1970. That is what the optionality
   /// buys, and why tightening the type would break restore rather than tidy it.
   observed_at?: string;
-  /// The windows this account holds, keyed by the harness's own window key, each
-  /// with the context of the reading that delivered *it*.
-  ///
-  /// **Present only for a harness whose readings are partial**, and that is what
-  /// selects the merge rule below — the policy follows the data rather than a
-  /// harness name. A reading that names every limit it has (Codex's account read)
-  /// carries no map and replaces wholesale; one that names only the windows a
-  /// turn's model touched (Claude's `rate_limit_event`) carries a map and merges
-  /// into what is held. `reportsPartialUsageWindows` records why.
+  /// Claude's partial readings carry this map so each window keeps its own
+  /// measurement time and a turn cannot delete a limit it did not report.
+  /// Codex and Antigravity supply complete readings and replace the snapshot.
   windows?: Record<string, StoredUsageWindow>;
 };
 
@@ -98,26 +82,10 @@ function isNewer(candidate: string | undefined, stored: string | undefined): boo
   return a > b;
 }
 
-/// Merge windows the reading names, and take its account-level fields if it is
-/// the newest one.
-///
-/// **Two scopes, two rules, because a reading can be authoritative about one and
-/// silent about the other.** `payload` holds account-level state — Claude's
-/// overage escalation, the no-window-map fallback — and only the newest reading
-/// speaks for that. `windows` are merged per key: a reading that does not mention
-/// a window is not evidence the window is gone, so the held one survives with its
-/// own value, its own instant, and its own flags. Replacing wholesale is what let
-/// a turn on one model delete a still-blocking cap on another.
-///
-/// An older reading can therefore still contribute a window the store has never
-/// seen while losing the account-level fields — which is the point, since that is
-/// exactly a restored reading from the agent that ran the gated model.
-///
-/// **Nothing is carried across readings.** A reading used to drag a separately
-/// recorded refusal verdict forward whenever it described the same windows,
-/// because Codex's per-turn payload could not say which quota had refused. Both
-/// harnesses now state exhaustion inside the payload, and a retained window keeps
-/// the judgement made about *it* rather than inheriting one made about another.
+/// An older Claude reading can still have the newest measurement for one
+/// window because turns report only the limits their model touched.
+/// Account-level fields such as overage come from the newest reading, while
+/// each retained window keeps the exhaustion state reported for that window.
 export function observeUsage(harness: HarnessKind, reading: HarnessUsageReading): void {
   const stored = harnessUsage[harness];
   // Nothing held yet takes the reading whatever its instant; ranking only decides

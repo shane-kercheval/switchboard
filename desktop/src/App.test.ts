@@ -593,8 +593,6 @@ describe("App", () => {
     await accountUsage._testing.settled();
     const harnessUsage = await import("$lib/state/harnessUsage.svelte");
     await harnessUsage._testing.settled();
-    accountUsage._testing.reset();
-    harnessUsage._testing.reset();
     const idx = await import("$lib/state/index.svelte");
     idx._testing.reset();
     const ws = await import("$lib/state/workspace.svelte");
@@ -1909,6 +1907,80 @@ describe("App", () => {
     );
     await fireEvent.input(textarea, { target: { value: "again" } });
     await waitFor(() => expect(screen.getByTestId("compose-send")).not.toBeDisabled());
+  });
+
+  it("updates Codex meters and completes a send while Antigravity usage is stalled", async () => {
+    const { layout } = await import("$lib/layout.svelte");
+    layout.rightSidebarOpen = true;
+    seedProject({
+      projectId: "p-a",
+      directory: DIR_A,
+      name: "alpha",
+      agents: [agent({ id: "ag-1", project_id: "p-a", name: "assistant", harness: "antigravity" })],
+    });
+    const agyRead = deferred<null>();
+    const dispatch = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "read_antigravity_account_usage") return agyRead.promise;
+      if (cmd === "read_codex_account_usage") {
+        return {
+          rateLimitsByLimitId: { codex: { normalModelSlug: null, primary: { usedPercent: 32 } } },
+        };
+      }
+      return dispatch(cmd, args);
+    });
+    try {
+      await mountApp();
+      await waitFor(() => expect(screen.getByTestId("project-row")).toBeInTheDocument());
+      await fireEvent.click(screen.getByText("alpha"));
+      await waitFor(() => {
+        expect(
+          invokeMock.mock.calls.some(([cmd]) => cmd === "read_antigravity_account_usage"),
+        ).toBe(true);
+        expect(screen.getByTestId("harness-usage-codex")).toHaveTextContent("32%");
+      });
+
+      const textarea = screen.getByTestId("compose-textarea");
+      const send = screen.getByTestId("compose-send");
+      await fireEvent.input(textarea, { target: { value: "hi" } });
+      await fireEvent.click(send);
+      await waitFor(() =>
+        expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "send_message")).toHaveLength(1),
+      );
+
+      const turnId = "88888888-8888-7000-8000-888888888888";
+      const channel = "agent:ag-1";
+      fireTo(channel, {
+        type: "turn_start",
+        turn_id: turnId,
+        message_id: backend.sendMessageId,
+        send_id: backend.sendMessageId,
+        started_at: "2026-05-20T00:00:00Z",
+      });
+      fireTo(channel, { type: "content_chunk", turn_id: turnId, kind: "text", text: "hello back" });
+      fireTo(channel, {
+        type: "turn_end",
+        turn_id: turnId,
+        outcome: { status: "completed" },
+        ended_at: "2026-05-20T00:00:01Z",
+        usage: null,
+      });
+      fireTo(channel, { type: "agent_idle", agent_id: "ag-1" });
+      await waitFor(() => {
+        expect(screen.getByTestId("unified-transcript")).toHaveTextContent("hello back");
+        expect(screen.getByTestId("sidebar-agent")).toHaveAttribute("data-activity", "idle");
+      });
+
+      await fireEvent.input(textarea, { target: { value: "again" } });
+      await waitFor(() => expect(send).not.toBeDisabled());
+      await fireEvent.click(send);
+      await waitFor(() =>
+        expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "send_message")).toHaveLength(2),
+      );
+    } finally {
+      agyRead.resolve(null);
+      invokeMock.mockImplementation(dispatch);
+    }
   });
 
   it("E2E reactive auth: AuthFailure turn renders the authored message in the transcript (no banner)", async () => {

@@ -1811,6 +1811,29 @@ describe("Sidebar transcript diagnostics", () => {
 // agent-scoped events not crashing the component — direct-listener
 // integration covered by index.test.ts already.
 describe("Sidebar agent-scoped event tolerance", () => {
+  it("keeps the next Antigravity selection when a reply reports another model", async () => {
+    const state = await loadState();
+    const agent: AgentRecord = {
+      ...ANTIGRAVITY_AGENT,
+      model: "gemini-4-carbon",
+      effort: "low",
+      model_choices: ["gemini-4-carbon"],
+      effort_choices: ["low"],
+    };
+    await state.registerAgent(agent);
+    await expandCard(agent.id);
+    const runtime = state.runtimes[agent.id];
+    if (runtime === undefined) throw new Error("expected agent runtime");
+    state.runtimes[agent.id] = {
+      ...runtime,
+      meta: { model: "Gemini 4 Neon", harness_version: "1.5.24", inventory: {} },
+    };
+
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+    expect(screen.getByTestId("agent-model-chip")).toHaveTextContent(/^Gemini 4 Carbon$/);
+    expect(screen.getByTestId("agent-effort-chip")).toHaveTextContent(/^Low$/);
+  });
+
   it("does not crash on session_meta / rate_limit_event", async () => {
     const state = await loadState();
     await state.registerAgent(CLAUDE_AGENT);

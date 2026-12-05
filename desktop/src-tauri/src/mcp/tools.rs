@@ -153,10 +153,9 @@ duration_seconds; accepted, rejected, and not_dispatched carry none.";
 const USAGE_NOTE: &str = "\
 carries usage: each harness account's limits as get_usage reports them, without each window's \
 credits and duration_minutes, from the last reading Switchboard holds; the wait reads no \
-account. A Claude reading is as old as the newest Claude reply anywhere in the app. A Codex \
-reading is as old as Switchboard's last account read, which it starts after each Codex turn \
-ends, so it can predate the turn that just finished. Each window's observed_at says. Call \
-get_usage for a fresh Codex reading.";
+account. A Claude reading is as old as the newest Claude reply anywhere in the app. Codex and \
+Antigravity readings can predate the turn that just finished. Each window's observed_at says. \
+Call get_usage to refresh Codex and Antigravity when eligible.";
 
 // --- the catalog ---------------------------------------------------------------
 
@@ -279,15 +278,16 @@ tools! {
          the work at hand. One entry per account the app has a reading for: {harness, \
          observed_at, ordinary_usage_allowed, plan, windows}, each window {key, scope, model, \
          used_fraction (0 to 1), resets_at, duration_minutes, observed_at, is_using_overage, \
-         credits}, fields a reading lacks left out. scope is account (ordinary work on any model) \
-         or model (a reserve for one model or a set, named in model when known): do not read a \
-         reserve's headroom as the allowance governing ordinary work. ordinary_usage_allowed and \
+         credits}, fields a reading lacks left out. scope is account (ordinary work on any model), \
+         model (a reserve for one model or a set), or model_pool (ordinary allowance for the listed \
+         models). The model field names the models when known. A reserve's headroom is not the \
+         ordinary allowance. ordinary_usage_allowed and \
          is_using_overage are observed facts, not permission to incur charges. Freshness: Claude \
          reports its limits only with a reply, so its reading is as old as the newest Claude \
-         reply in the app (each window's observed_at says); Codex is read from the account on \
-         request, unless a reading under a minute old is held or a read failed under a minute \
-         ago, and when the read does not finish in time the newest stored reading is returned \
-         with its own observed_at. Empty when no account has reported.";
+         reply in the app. Switchboard requests Codex and Antigravity readings together when \
+         eligible, skipping any harness with a reading or completed attempt under a minute old. \
+         After at most 45 seconds of waiting it returns the newest reading it holds for each \
+         harness. Each window's observed_at says when it was read. Empty when no account has reported.";
     ReadConversation = "read_conversation" (ReadConversationArgs) [Read, Look]
         "A project's conversation in time order: each message sent (text and recipients), each \
          agent turn's answer text with its send_id and status (complete, running, failed, \
@@ -395,20 +395,37 @@ tools! {
          the project as list_projects lists it but without status, with changed: false when it \
          was not archived.";
     CreateAgent = "create_agent" (CreateAgentArgs) [Additive, SetUp]
-        "Add an agent to a project. harness is claude_code, codex, or antigravity. The model and \
-         effort start from the user's defaults for that harness; pass either to override it, in \
-         the harness's own naming. A value the harness does not know is not caught here: the \
-         agent's next turn fails with the harness's error. list_agents shows the quick-choice \
-         lists of known values. To change the model or effort later, use \
+        "Add an agent to a project. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
+         inherit Settings. A blank string clears a field, which leaves that choice to the harness. \
+         For Antigravity, clearing the model while effort remains returns invalid_argument. \
+         Pass a blank effort too, since null \
+         inherits Settings. For a current Antigravity model that Switchboard knows, the tool refuses \
+         incompatible explicit effort with invalid_argument and lists accepted levels or says \
+         the model takes no effort. Switchboard replaces an incompatible inherited effort \
+         with the highest accepted level at or below it, or the lowest accepted level if none \
+         qualifies. It clears inherited effort for a model that takes none. After trimming, Switchboard passes \
+         model and effort values for Claude Code, Codex, and unknown or retired Antigravity \
+         models to the harness as given, without checking those values. The next turn can fail \
+         with the harness's error. The returned record shows what was saved. list_agents shows \
+         the quick choices, which do not restrict MCP. To change the selection later, use \
          set_agent_model_and_effort.";
     RenameAgent = "rename_agent" (RenameAgentArgs) [Additive, SetUp]
         "Rename an agent. Its id does not change.";
     SetAgentModelAndEffort = "set_agent_model_and_effort" (SetAgentModelAndEffortArgs) [Additive, SetUp]
-        "Change an agent's model, effort, or both; the change applies from the agent's next \
-         turn. Omit a field to leave it as it is; pass null to reset it to the harness's \
-         default. Values are in the harness's own naming and are not checked here: a value the \
-         harness does not know fails the agent's next turn. list_agents shows the quick-choice \
-         lists of known values.";
+        "Change the model, effort, or both for the agent's next turn. Omit a field to keep it, \
+         or pass null or a blank string to clear it, which leaves that choice to the harness. \
+         With neither field, it returns the current record and leaves the saved selection as it is. \
+         For Antigravity, clearing the model while effort remains \
+         returns invalid_argument. Clear the effort too with null or a blank string. For a current \
+         Antigravity model that Switchboard knows, the tool refuses incompatible explicit effort with \
+         invalid_argument and lists accepted levels or says the model takes no effort. On a \
+         model-only update, Switchboard replaces an incompatible kept effort with the highest \
+         accepted level at or below it, or the lowest accepted level if none qualifies. It clears \
+         kept effort for a model that takes none. After trimming, Switchboard passes model and effort values for \
+         Claude Code, Codex, and unknown or retired Antigravity models to the harness as given, \
+         without checking those values. The next turn can fail with the harness's error. The \
+         returned record shows what was saved. list_agents shows the quick choices, which do \
+         not restrict MCP.";
     RemoveAgent = "remove_agent" (AgentArgs) [Acts, SetUp]
         "Remove an agent from its project for good: Switchboard's record of it goes, and its \
          card and conversation leave the window. Nothing brings it back; only the harness's own \
@@ -838,11 +855,12 @@ pub struct CreateAgentArgs {
     /// the project (case and `-`/`_` do not distinguish names).
     name: String,
     harness: HarnessArg,
-    /// The model, in the harness's own naming; `list_agents` shows the known
-    /// values. Omit for the user's default.
+    /// The model in the harness's own naming. Omit or pass null to inherit
+    /// Settings, or pass a blank string to clear it.
     #[serde(default)]
     model: Option<String>,
-    /// The effort, in the harness's own naming. Omit for the user's default.
+    /// The effort in the harness's own naming. Omit or pass null to inherit
+    /// Settings, or pass a blank string to clear it.
     #[serde(default)]
     effort: Option<String>,
 }
@@ -867,13 +885,13 @@ pub struct SetAgentModelAndEffortArgs {
     project_id: ProjectId,
     #[schemars(with = "String")]
     agent_id: AgentId,
-    /// The model, in the harness's own naming. Omit to keep; null resets to
-    /// the harness's default.
+    /// The model in the harness's own naming. Omit to keep it, or pass null
+    /// or a blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     model: SelectionChange,
-    /// The effort, in the harness's own naming. Omit to keep; null resets to
-    /// the harness's default.
+    /// The effort in the harness's own naming. Omit to keep it, or pass null
+    /// or a blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     effort: SelectionChange,
@@ -1398,8 +1416,12 @@ pub async fn call(tool: ToolName, args: JsonObject, cx: &CallContext) -> Result<
         ToolName::GetUsage => {
             parse::<NoArgs>(args)?;
             Reply::plain(
-                &usage::get_usage(Arc::clone(&cx.handle), usage::CODEX_READ_BUDGET, &cx.cancel)
-                    .await?,
+                &usage::get_usage(
+                    Arc::clone(&cx.handle),
+                    usage::ACCOUNT_READ_BUDGET,
+                    &cx.cancel,
+                )
+                .await?,
             )
         }
         ToolName::ReadConversation => {

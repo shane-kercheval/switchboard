@@ -892,6 +892,114 @@ describe("Codex account quotas", () => {
   });
 });
 
+describe("Antigravity account meters", () => {
+  it("keeps valid meters on all harnesses when an Antigravity bucket repeats", async () => {
+    const gemini = { id: "gemini-5h", window: "5h", remaining_fraction: 0.75 };
+    usage.observeUsage("antigravity", {
+      payload: {
+        groups: [
+          { buckets: [gemini] },
+          {
+            buckets: [
+              { ...gemini, remaining_fraction: 0.1 },
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5 },
+            ],
+          },
+        ],
+      },
+    });
+    usage.observeUsage("codex", {
+      payload: codexAccount({ codex: codexBucket({ primary: { usedPercent: 12 } }) }),
+    });
+    seedClaude(
+      {
+        status: "allowed",
+        unifiedWindows: { five_hour: { utilization: 0.33, resetsAt: epochFromNow(3600) } },
+      },
+      new Date().toISOString(),
+    );
+
+    render(HarnessUsage);
+    await tick();
+    const agy = within(screen.getByTestId("harness-usage-antigravity"));
+    expect(agy.getAllByTestId("harness-usage-window")).toHaveLength(2);
+    expect(
+      agy.getByText("5-hour · Gemini").closest('[data-testid="harness-usage-window"]'),
+    ).toHaveTextContent("25%");
+    expect(agy.getByText("Weekly · Claude/GPT")).toBeVisible();
+    expect(screen.getByTestId("harness-usage-codex")).toHaveTextContent("12%");
+    expect(screen.getByTestId("harness-usage-claude_code")).toHaveTextContent("33%");
+  });
+
+  it("updates from the Antigravity read while the Codex read is held open", async () => {
+    let release: () => void = () => {};
+    const codex = new Promise<undefined>((resolve) => {
+      release = () => resolve(undefined);
+    });
+    const payload = {
+      groups: [{ buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.75 }] }],
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "read_codex_account_usage") return codex;
+      if (cmd === "read_antigravity_account_usage") return payload;
+      return undefined;
+    });
+    try {
+      render(HarnessUsage);
+      await waitFor(() =>
+        expect(screen.getByTestId("harness-usage-antigravity")).toHaveTextContent("25%"),
+      );
+      expect(invoke).toHaveBeenCalledWith("read_codex_account_usage");
+      expect(usage.harnessUsage.antigravity?.payload).toEqual(payload);
+    } finally {
+      release();
+      await accountUsage._testing.settled();
+      vi.mocked(invoke).mockResolvedValue(undefined);
+    }
+  });
+
+  it("renders a restored window without dating it anew when a refresh fails", async () => {
+    const observedAt = agoIso(3600_000);
+    const payload = {
+      groups: [
+        {
+          buckets: [
+            {
+              id: "gemini-5h",
+              window: "5h",
+              remaining_fraction: 0.4,
+              reset_time: new Date(Date.now() + 60_000).toISOString(),
+            },
+            {
+              id: "gemini-weekly",
+              window: "weekly",
+              remaining_fraction: 0.2,
+              reset_time: agoIso(60_000),
+            },
+          ],
+        },
+      ],
+    };
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "get_harness_usage"
+        ? { harnesses: { antigravity: { payload, observed_at: observedAt } } }
+        : null,
+    );
+    try {
+      await usage.loadPersistedUsage();
+      render(HarnessUsage);
+      await tick();
+      await accountUsage._testing.settled();
+      const row = screen.getByTestId("harness-usage-antigravity");
+      expect(row).toHaveTextContent("5-hour · Gemini");
+      expect(row).not.toHaveTextContent("Weekly");
+      expect(usage.harnessUsage.antigravity).toEqual({ payload, observed_at: observedAt });
+    } finally {
+      vi.mocked(invoke).mockResolvedValue(undefined);
+    }
+  });
+});
+
 /// What a fresh install shows, and what each partial state shows. These are the
 /// states a new user sees first and the only ones nobody exercises by accident,
 /// so they are pinned rather than eyeballed.
@@ -935,9 +1043,7 @@ describe("HarnessUsage with nothing to report", () => {
     expect(screen.queryByTestId("harness-usage")).toBeNull();
   });
 
-  it("renders nothing for a harness that reports no quota at all", async () => {
-    // Antigravity emits no rate-limit signal by decision. An entry filed under it
-    // must not produce a labelled row with an empty body.
+  it("renders nothing for an unrecognized Antigravity payload", async () => {
     usage.observeUsage("antigravity", {
       payload: { primary: { used_percent: 50 } },
       observed_at: new Date().toISOString(),

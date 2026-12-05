@@ -950,12 +950,7 @@ export function runtimeReducer(runtime: AgentRuntime, input: ReducerInput): Agen
         ...runtime,
         current_turn_model: observed ?? runtime.current_turn_model,
         meta: {
-          // Empty model means "no model info on this event," not "set the
-          // model to blank." Antigravity only reports a model when the
-          // selection changed (first turn, or an explicit switch); on a
-          // plain resume it sends "" and must not erase the model an earlier
-          // turn already showed. Claude and Codex always send a non-empty
-          // model, so this is a no-op for them.
+          // An event with an empty model preserves the earlier model metadata.
           model: input.model !== "" ? input.model : (runtime.meta?.model ?? ""),
           harness_version: input.harness_version,
           // The whole inventory is replaced, never merged with the previous

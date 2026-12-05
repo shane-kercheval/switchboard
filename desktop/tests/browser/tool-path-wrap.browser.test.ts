@@ -140,3 +140,53 @@ test("filesystem paths below tool headers wrap without horizontal clipping", asy
   // The arrow stays with the source — it must never orphan onto line two.
   expect(source.textContent?.trim().endsWith("→")).toBe(true);
 });
+
+test("an Antigravity multi-edit shows both changes in one file row", async () => {
+  const neon = { ...ALICE, harness: "antigravity" } as const;
+  await registerAgent(neon);
+  seedTurns(neon.id, [
+    agentTurn({
+      id: "multi-edit",
+      agentId: neon.id,
+      endedAt: "2026-05-16T00:00:05Z",
+      items: [
+        toolItem({
+          id: "multi-edit-call",
+          name: "edit_file",
+          facet: {
+            facet_kind: "edit",
+            files: [
+              {
+                path: "/tmp/f.txt",
+                change: "modified",
+                edits: [
+                  { old: "alpha", new: "ALPHA" },
+                  { old: "delta", new: "DELTA" },
+                ],
+                truncated: false,
+              },
+            ],
+          },
+        }),
+      ],
+    }),
+  ]);
+  mountTranscript({ projectId: PROJECT_ID, agents: [neon], width: 560 });
+
+  await page.getByTestId("tool-row").click();
+  const file = page.getByTestId("tool-edit-file");
+  await expect.element(file.getByText("/tmp/f.txt")).toBeVisible();
+  await expect
+    .poll(() =>
+      file
+        .getByTestId("diff-line")
+        .elements()
+        .map((line) => [line.getAttribute("data-origin"), line.querySelector("code")?.textContent]),
+    )
+    .toEqual([
+      ["removed", "alpha"],
+      ["added", "ALPHA"],
+      ["removed", "delta"],
+      ["added", "DELTA"],
+    ]);
+});

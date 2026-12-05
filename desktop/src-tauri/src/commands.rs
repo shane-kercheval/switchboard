@@ -13382,6 +13382,143 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn antigravity_turn_starts_while_the_window_usage_subprocess_is_stalled() {
+        let (tmp, state, emitter) = fresh_state_with_mock();
+        register_test_directory(&state, tmp.path().to_str().unwrap());
+        let project = create_project_in_only_dir(&state, "proj");
+        set_active_project_impl(&state, project.id).unwrap();
+        let agent = create_agent_impl(
+            &state,
+            "a",
+            HarnessKind::Antigravity,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        let state = Arc::new(state.with_real_harnesses(true));
+        let agy = tmp.path().join("agy");
+        std::fs::write(
+            &agy,
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 1.5.24;;
+    'usage --json')
+        dir="${0%/*}"
+        touch "$dir/reading"
+        until [ -f "$dir/release" ]; do sleep 0.02; done
+        echo '{"command":{"data":{"groups":[]}}}'
+        ;;
+    *) exit 2;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let usage_state = Arc::clone(&state);
+        let read = tokio::spawn(async move {
+            read_antigravity_account_usage_with(
+                &usage_state,
+                &agy,
+                std::time::Duration::from_secs(15),
+                path_settled(),
+            )
+            .await
+        });
+        let reading = tmp.path().join("reading");
+        let start = tokio::time::timeout(WAIT, async {
+            while !reading.exists() {
+                assert!(
+                    !read.is_finished(),
+                    "fake usage command exited before stalling"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let message_id = send_msg(&state, agent.id, "ack").await.unwrap();
+            let channel = format!("agent:{}", agent.id);
+            emitter
+                .wait_for(|events| {
+                    events.iter().any(|(name, event)| {
+                        name == &channel
+                            && event["type"] == "turn_start"
+                            && extract_message_id(event) == message_id
+                    })
+                })
+                .await;
+        })
+        .await;
+        let still_reading = !read.is_finished();
+        std::fs::write(tmp.path().join("release"), "").unwrap();
+        let usage = read.await.unwrap();
+        assert!(start.is_ok(), "usage held up the matching turn start");
+        assert!(
+            still_reading,
+            "the turn must start before the usage command ends"
+        );
+        assert!(
+            usage.is_some(),
+            "the released subprocess should return a reading"
+        );
+        within(
+            &emitter,
+            "agent_idle",
+            emitter.wait_for_type("agent_idle", 1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(antigravity)]
+    #[ignore = "requires agy login — run with: make test-live-antigravity"]
+    async fn live_antigravity_window_account_usage_round_trips_through_the_store() {
+        let (tmp, state) = account_usage_state(HarnessKind::Antigravity);
+        let path = tmp.path().join("usage.yaml");
+        let state = state
+            .with_real_harnesses(true)
+            .with_harness_usage(path.clone());
+        let reading = read_antigravity_account_usage_impl(
+            &state,
+            Path::new("agy"),
+            switchboard_harness::antigravity::account_usage::ACCOUNT_USAGE_TIMEOUT,
+        )
+        .await
+        .expect("a supported, signed-in agy should return a reading");
+        let snapshot = serde_json::json!({
+            "payload": reading,
+            "observed_at": Utc::now(),
+        });
+        set_harness_usage_impl(
+            &state,
+            HarnessUsage {
+                harnesses: [("antigravity".to_owned(), snapshot.clone())].into(),
+            },
+        );
+
+        let reloaded = get_harness_usage_impl(&state.with_harness_usage(path));
+        let saved = &reloaded.harnesses["antigravity"];
+        assert!(
+            saved == &snapshot,
+            "the saved Antigravity payload and timestamp must round-trip unchanged"
+        );
+        let groups = saved["payload"]["groups"].as_array().unwrap();
+        assert!(
+            groups
+                .iter()
+                .filter_map(|group| group["buckets"].as_array())
+                .flatten()
+                .any(|bucket| {
+                    bucket["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+                        && bucket["remaining_fraction"]
+                            .as_f64()
+                            .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
+                }),
+            "at least one bucket must have an ID and a usable fraction"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn account_usage_failures_and_recoveries_are_independent_per_harness() {
         let (_tmp, state) = account_usage_state(HarnessKind::Antigravity);
         create_agent_impl(

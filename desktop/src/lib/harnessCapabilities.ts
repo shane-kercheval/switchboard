@@ -33,10 +33,13 @@ export function supportsContextReport(harness: HarnessKind | undefined): boolean
   return harness === "claude_code";
 }
 
-/// The window refreshes Codex account limits directly instead of using
-/// usage reported by a turn. Antigravity account reads over MCP are separate.
-export function supportsAccountUsageRead(harness: HarnessKind | undefined): boolean {
-  return harness === "codex";
+export type AccountUsageHarness = Extract<HarnessKind, "codex" | "antigravity">;
+
+/// These harnesses have separate account reads, not per-turn usage events.
+export function supportsAccountUsageRead(
+  harness: HarnessKind | undefined,
+): harness is AccountUsageHarness {
+  return harness === "codex" || harness === "antigravity";
 }
 
 /// Whether the compose box offers **Fork** for this harness: send this message

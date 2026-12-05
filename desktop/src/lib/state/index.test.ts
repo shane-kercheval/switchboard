@@ -42,7 +42,7 @@ const accountUsage = await import("./accountUsage.svelte");
 function agentRecord(
   id: string,
   name = "test",
-  harness: "claude_code" | "codex" = "claude_code",
+  harness: AgentRecord["harness"] = "claude_code",
 ): AgentRecord {
   return {
     id,
@@ -395,6 +395,35 @@ describe("Codex account usage", () => {
     });
     await accountUsage._testing.settled();
     expect(invokeMock).not.toHaveBeenCalledWith("read_codex_account_usage", undefined);
+  });
+});
+
+describe("Antigravity account usage", () => {
+  it.each([
+    { status: "completed" },
+    { status: "cancelled", source: "user" },
+    { status: "failed", kind: "usage_limit", message: "nope" },
+  ] as const)("asks only Antigravity after a $status turn, even with no panel", async (outcome) => {
+    const state = await loadState();
+    await state.registerAgent(agentRecord(AGENT_A, "agy", "antigravity"));
+    invokeMock.mockClear();
+    vi.useFakeTimers();
+    try {
+      fireTo(`agent:${AGENT_A}`, {
+        type: "turn_end",
+        turn_id: TURN_1,
+        outcome,
+        ended_at: "2026-05-15T00:00:05Z",
+      });
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(invokeMock).not.toHaveBeenCalledWith("read_antigravity_account_usage", undefined);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(invokeMock).toHaveBeenCalledWith("read_antigravity_account_usage", undefined);
+      expect(invokeMock).not.toHaveBeenCalledWith("read_codex_account_usage", undefined);
+    } finally {
+      accountUsage._testing.reset();
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -20,6 +20,7 @@
   /// telemetry already lives.
   import { harnessUsage } from "$lib/state/harnessUsage.svelte";
   import {
+    antigravityAccountWindows,
     claudeRateLimitView,
     codexAccountUsageView,
     type CreditsEscalation,
@@ -60,26 +61,11 @@
     fallback: { label: string; resetsAtMs: number; measuredAt: string | undefined } | null;
   };
 
-  /// **Opening the panel refreshes it**, and that is the whole claim. This
-  /// component is mounted only while the sidebar is open on this mode, so
-  /// mounting is the moment these meters become visible.
-  ///
-  /// **Nothing here reacts to time passing, deliberately.** The rows derive
-  /// from the stored reading alone, so while the panel stays open a countdown
-  /// keeps whatever text it had when the reading landed and a window whose
-  /// reset elapses does not drop. A clock that re-derived on an interval would
-  /// fix both; it was considered and declined, because the reading is dated for
-  /// the user ("Measured … ago") and a stale countdown beside a stated
-  /// measurement time is legible rather than misleading.
-  ///
-  /// The consequence to know: a user waiting out a reset with the panel open
-  /// sees the numbers from their last refresh until something triggers another
-  /// one, and ending a turn is the trigger they cannot reach while blocked.
-  ///
-  /// Reads no reactive state, so it runs once per mount rather than on every
-  /// change to the rows below.
+  // Mount is when the panel becomes visible, even if none of its meters exist yet.
   $effect(() => {
-    requestAccountUsageRefresh();
+    for (const harness of ALL_HARNESSES) {
+      if (supportsAccountUsageRead(harness)) requestAccountUsageRefresh(harness);
+    }
   });
 
   const rows = $derived.by((): Row[] => {
@@ -88,19 +74,15 @@
     for (const harness of ALL_HARNESSES) {
       const reading = harnessUsage[harness];
       if (reading === undefined) continue;
-      // Selected by capability rather than by name: this branch reads the
-      // account payload, which exists only for a harness Switchboard can ask
-      // directly. Matching on "codex" here would decide by harness name the one
-      // thing the capability mirror exists to decide.
       if (supportsAccountUsageRead(harness)) {
-        const view = codexAccountUsageView(reading.payload, now);
+        const view =
+          harness === "antigravity"
+            ? { windows: antigravityAccountWindows(reading.payload, now), overage: null }
+            : codexAccountUsageView(reading.payload, now);
         if (view.windows.length > 0) {
           built.push({
             harness,
-            // Codex's windows all come from one call, so they share the reading's
-            // instant. Attached per window anyway, so both harnesses' tooltips
-            // have one shape rather than changing layout depending on whether the
-            // values happen to agree — and here they truthfully do.
+            // All windows from one account read share its measurement time.
             windows: view.windows.map((w) => ({ ...w, measuredAt: reading.observed_at })),
             overage: view.overage,
             fallback: null,
@@ -282,17 +264,13 @@
                 {/if}
               </div>
             {/if}
-            <!-- States the refresh rule rather than an instruction to send a
-                 message. That imperative was wrong in exactly the situation these
-                 meters exist for: a turn refreshes only the limits its own model
-                 draws on, so a user staring at a stale model-gated cap would send
-                 a message and watch the instant not move. The rule explains both
-                 why the times above can differ and what moves them. -->
             <p
               class="text-primary-fg/70 border-primary-fg/20 border-t pt-2 text-[12px]"
               data-testid="harness-usage-refresh-rule"
             >
-              Each limit updates when a turn runs against it.
+              {supportsAccountUsageRead(row.harness)
+                ? "Switchboard checks these limits when you open this panel and after a turn ends for this harness."
+                : "Each limit updates when a turn runs against it."}
             </p>
           </div>
         </Tooltip>

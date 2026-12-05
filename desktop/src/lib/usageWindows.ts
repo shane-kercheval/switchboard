@@ -32,8 +32,7 @@ export type UsageWindow = {
   /// percentage we pick, which would make the same occupancy alarming on one
   /// harness and calm on the other.
   surpassedThreshold?: number;
-  /// Draw this meter in the warning tone. **The two readers set it on different
-  /// grounds, and the weaker one is Codex's.**
+  /// Draw this meter in the warning tone when the window is exhausted.
   ///
   /// - **Claude: the payload named this window as the spent one.** Claude
   ///   reports that window's real utilization alongside the verdict, so the
@@ -41,6 +40,7 @@ export type UsageWindow = {
   /// - **Codex: the measurement reached 100%.** That is our inference from a
   ///   number, not something Codex said. Codex does send a reason code, and this
   ///   reader deliberately ignores it — see `codexAccountUsageView`.
+  /// - **Antigravity: the bucket has exactly zero remaining**, before rounding.
   ///
   /// **Set whether or not credits are covering the shortfall.** A spent quota is
   /// spent either way; what differs is whether work continues, and that is the
@@ -49,10 +49,6 @@ export type UsageWindow = {
   /// more expensive than included usage, so the state has to be unmissable
   /// rather than softened to neutral because requests still succeed.
   ///
-  /// Both grounds are stated because this milestone exists on account of a
-  /// field whose name implied a claim the data did not support. One name
-  /// spanning two strengths of evidence is exactly that hazard, so the
-  /// difference is written down rather than left to the name.
   limitReached?: true;
 };
 
@@ -645,6 +641,80 @@ export function codexAccountUsageView(
   const overage =
     p.ordinaryUsageAllowed === false && billingOnCredits ? { resetsAtMs: null } : null;
   return { windows, overage, diagnostics };
+}
+
+const ANTIGRAVITY_UNUSED_RESET = "1970-01-01T00:00:00Z";
+
+function antigravityResetMs(value: unknown): number | null {
+  if (typeof value !== "string" || value === ANTIGRAVITY_UNUSED_RESET) return null;
+  const match =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(
+      value,
+    );
+  if (match === null) return null;
+  // Date.parse normalizes some impossible dates, such as February 30.
+  const date = match[1]!;
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function nonblankName(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+export function antigravityAccountWindows(payload: unknown, nowMs: number): UsageWindow[] {
+  if (typeof payload !== "object" || payload === null) return [];
+  const { groups } = payload as { groups?: unknown };
+  if (!Array.isArray(groups)) return [];
+
+  const windows: UsageWindow[] = [];
+  for (const group of groups as unknown[]) {
+    if (typeof group !== "object" || group === null) continue;
+    const { name, buckets } = group as { name?: unknown; buckets?: unknown };
+    if (!Array.isArray(buckets)) continue;
+    for (const entry of buckets as unknown[]) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const {
+        id,
+        remaining_fraction,
+        window,
+        reset_time,
+        name: bucketName,
+      } = entry as Record<string, unknown>;
+      if (typeof id !== "string" || id.trim() === "") continue;
+      if (
+        typeof remaining_fraction !== "number" ||
+        !Number.isFinite(remaining_fraction) ||
+        remaining_fraction < 0 ||
+        remaining_fraction > 1
+      )
+        continue;
+      if (remaining_fraction === 1 && reset_time === ANTIGRAVITY_UNUSED_RESET) continue;
+      const resetsAtMs = antigravityResetMs(reset_time);
+      if (resetsAtMs !== null && resetsAtMs <= nowMs) continue;
+
+      const period =
+        window === "5h" ? "5-hour" : window === "weekly" ? "Weekly" : nonblankName(bucketName);
+      const pool = id.startsWith("gemini-")
+        ? "Gemini"
+        : id.startsWith("3p-")
+          ? "Claude/GPT"
+          : nonblankName(name);
+      if (period === null || pool === null) continue;
+      windows.push({
+        key: id,
+        label: `${period} · ${pool}`,
+        usedFraction: 1 - remaining_fraction,
+        resetsAtMs,
+        limitReached: remaining_fraction === 0 ? true : undefined,
+      });
+    }
+  }
+  return windows;
 }
 
 /// Name an **account-wide** quota's window, using the shared cross-harness

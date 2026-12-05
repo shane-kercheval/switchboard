@@ -20,8 +20,11 @@ vi.mock("$lib/state/workspace.svelte", () => ({
 }));
 
 import { render } from "vitest-browser-svelte";
+import { page } from "vitest/browser";
 import SidebarHost from "./SidebarHost.svelte";
 import { PROJECT_ID, ALICE } from "./fixtures";
+import { seedAntigravityUsage } from "./usage-fixture";
+import { HARNESS_LABEL } from "$lib/harnessDisplay";
 import { claudeStoredWindows } from "$lib/usageWindows";
 import { observeUsage, _testing } from "$lib/state/harnessUsage.svelte";
 
@@ -139,4 +142,48 @@ test("the harness name sits further from its meters than the meters do from each
   const underName = first.top - name.getBoundingClientRect().bottom;
   const betweenMeters = second.top - first.bottom;
   expect(underName).toBeGreaterThan(betweenMeters);
+});
+
+test("the sidebar shows Antigravity's four windows and each harness's refresh rule", async () => {
+  seedAntigravityUsage();
+  seedClaude({
+    status: "allowed",
+    unifiedWindows: { five_hour: { utilization: 0.28, resetsAt: future(3 * 3600) } },
+  });
+  observeUsage("codex", {
+    payload: {
+      rateLimitsByLimitId: {
+        codex: { normalModelSlug: null, primary: { usedPercent: 46, windowDurationMins: 300 } },
+      },
+    },
+    observed_at: new Date().toISOString(),
+  });
+  render(SidebarHost, { projectId: PROJECT_ID, agents: [ALICE] });
+
+  const row = page.getByTestId("harness-usage-antigravity");
+  const meters = row.getByTestId("harness-usage-window");
+  await expect.element(meters).toHaveLength(4);
+  for (const [i, label] of [
+    "5-hour · Gemini",
+    "Weekly · Gemini",
+    "5-hour · Claude/GPT",
+    "Weekly · Claude/GPT",
+  ].entries()) {
+    await expect.element(meters.nth(i).getByText(label, { exact: true })).toBeVisible();
+  }
+
+  for (const harness of ["claude_code", "codex", "antigravity"] as const) {
+    await page.getByTestId(`harness-usage-${harness}`).hover();
+    const rule = page
+      .getByTestId("tooltip-content")
+      .filter({ hasText: `${HARNESS_LABEL[harness]} usage` })
+      .getByTestId("harness-usage-refresh-rule");
+    await expect
+      .element(rule)
+      .toHaveTextContent(
+        harness === "claude_code"
+          ? "Each limit updates when a turn runs against it."
+          : "Switchboard checks these limits when you open this panel and after a turn ends for this harness.",
+      );
+  }
 });

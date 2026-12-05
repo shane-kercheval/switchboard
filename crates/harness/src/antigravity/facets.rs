@@ -179,8 +179,12 @@ fn multi_edited_file(args: &Value, encoding: ArgumentEncoding) -> Option<EditedF
     {
         return None;
     }
-    let path = content_arg(args, "Path", encoding)?;
-    if path.source_truncated || path.value.trim().is_empty() {
+    let raw_path = args.get("Path")?.as_str()?;
+    let path = match encoding {
+        ArgumentEncoding::CompactJsonStrings => serde_json::from_str::<String>(raw_path).ok()?,
+        ArgumentEncoding::Native => raw_path.to_owned(),
+    };
+    if path.trim().is_empty() {
         return None;
     }
     let raw_edits = args.get("Edits")?;
@@ -205,7 +209,7 @@ fn multi_edited_file(args: &Value, encoding: ArgumentEncoding) -> Option<EditedF
         pairs.push(EditPair { old, new });
     }
     Some(EditedFile {
-        path: path.value,
+        path,
         change: EditChange::Modified,
         edits: pairs,
         truncated,
@@ -817,6 +821,7 @@ mod tests {
             check(label, &native, ArgumentEncoding::Native, key, value);
         }
         for (label, key, value) in [
+            ("encoded null path", "Path", json!("null")),
             (
                 "clipped path",
                 "Path",

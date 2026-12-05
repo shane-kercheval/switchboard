@@ -6407,16 +6407,6 @@ async fn live_antigravity_multi_edit_draws_both_changes() {
             RetryPolicy::Never,
         )
         .await;
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                AdapterEvent::TurnEnd {
-                    outcome: TurnOutcome::Completed,
-                    ..
-                }
-            )),
-            "attempt {attempt}: the turn must complete"
-        );
         let edits: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -6430,6 +6420,22 @@ async fn live_antigravity_multi_edit_draws_both_changes() {
                 _ => None,
             })
             .collect();
+        let pairs: usize = edits
+            .iter()
+            .flat_map(|(_, _, facet)| match facet {
+                ToolFacet::Edit { files } => files.as_slice(),
+                _ => &[],
+            })
+            .map(|file| file.edits.len())
+            .sum();
+        let summary = format!(
+            "attempt {attempt}: {} edit_file calls and {pairs} classified pairs",
+            edits.len()
+        );
+        let completed = events.iter().any(|event| {
+            matches!(event, AdapterEvent::TurnEnd { outcome, .. } if *outcome == TurnOutcome::Completed)
+        });
+        assert!(completed, "{summary}: the turn must complete");
         let applied = |id: &str| {
             events.iter().any(|event| matches!(
             event,
@@ -6438,42 +6444,35 @@ async fn live_antigravity_multi_edit_draws_both_changes() {
         };
         let first = ("alpha", "ALPHA");
         let second = ("delta", "DELTA");
-        let file_matches =
-            || std::fs::read_to_string(&path).unwrap() == "ALPHA\nbravo\ncharlie\nDELTA\n";
-
-        if edits
-            .iter()
-            .any(|(_, input, _)| input.get("Edits").is_some())
-        {
+        let used_edits = edits.iter().any(|edit| edit.1.get("Edits").is_some());
+        if used_edits {
             let [(id, _, facet)] = edits.as_slice() else {
-                panic!("attempt {attempt}: expected exactly one edit_file call with Edits");
+                panic!("{summary}: expected exactly one edit_file call with Edits");
             };
             let expected = antigravity_expected_edit(&path, &[first, second]);
+            assert_eq!(**facet, expected, "{summary}: live multi-edit facet");
+            assert!(applied(id), "{summary}: multi-edit must succeed");
+            assert_antigravity_multi_edit_reopens(&events, &cwd, agent.id, id, &expected, &summary);
+        } else {
+            let single_first = antigravity_expected_edit(&path, &[first]);
+            let single_second = antigravity_expected_edit(&path, &[second]);
             assert!(
-                **facet == expected,
-                "attempt {attempt}: live facet must show both ordered pairs for the edited file"
+                matches!(edits.as_slice(), [(id_a, _, a), (id_b, _, b)]
+                    if applied(id_a) && applied(id_b) &&
+                        ((**a == single_first && **b == single_second) ||
+                         (**b == single_first && **a == single_second))),
+                "{summary}: without Edits, expected exactly two successful single edits"
             );
-            assert!(applied(id), "attempt {attempt}: multi-edit must succeed");
-            assert_antigravity_multi_edit_reopens(&events, &cwd, agent.id, id, &expected);
-            assert!(
-                file_matches(),
-                "attempt {attempt}: both edits must be on disk"
-            );
+        }
+        let disk_text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("{summary}: could not read the edited file"));
+        let expected_text = "ALPHA\nbravo\ncharlie\nDELTA\n";
+        assert_eq!(disk_text, expected_text, "{summary}: edited file contents");
+        if used_edits {
             eprintln!("live_antigravity_multi_edit: Edits passed on attempt {attempt}");
             return;
         }
-
-        let single_first = antigravity_expected_edit(&path, &[first]);
-        let single_second = antigravity_expected_edit(&path, &[second]);
-        assert!(
-            matches!(edits.as_slice(), [(id_a, _, a), (id_b, _, b)]
-                if applied(id_a) && applied(id_b) &&
-                    ((**a == single_first && **b == single_second) ||
-                     (**b == single_first && **a == single_second)))
-                && file_matches(),
-            "attempt {attempt}: without Edits, expected exactly two successful single edits and both substitutions on disk"
-        );
-        eprintln!("live_antigravity_multi_edit: attempt {attempt} used two single edits");
+        eprintln!("live_antigravity_multi_edit: {summary}, used two single edits");
     }
     panic!(
         "The model did not send `Edits` in either attempt, so this run did not exercise multi-edit."
@@ -6504,16 +6503,39 @@ fn assert_antigravity_multi_edit_reopens(
     agent_id: Uuid,
     tool_use_id: &str,
     expected: &ToolFacet,
+    summary: &str,
 ) {
-    let conversation_id = antigravity_capture(events).expect("captured conversation id");
+    let conversation_id = antigravity_capture(events)
+        .unwrap_or_else(|| panic!("{summary}: no conversation ID was captured"));
     let hydrated = load_antigravity_transcript(&home_dir(), cwd, Some(conversation_id), agent_id)
-        .expect("hydrate");
+        .unwrap_or_else(|_| panic!("{summary}: could not load the saved conversation"));
+    let (facet, is_error, completed_at) = hydrated
+        .turns
+        .iter()
+        .flat_map(|turn| match turn {
+            Turn::Agent { items, .. } => items.as_slice(),
+            _ => &[],
+        })
+        .find_map(|item| match item {
+            TurnItem::Tool {
+                tool_use_id: id,
+                facet,
+                is_error,
+                completed_at,
+                ..
+            } if id == tool_use_id => Some((facet, is_error, completed_at)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{summary}: edit tool is missing from the reopened transcript"));
+    assert_eq!(facet, expected, "{summary}: reopened multi-edit facet");
+    assert_eq!(
+        *is_error,
+        Some(false),
+        "{summary}: reopened edit must succeed"
+    );
     assert!(
-        hydrated_tool_facets(&hydrated)
-            .iter()
-            .find(|(id, _)| id == tool_use_id)
-            .is_some_and(|(_, facet)| facet == expected),
-        "reopened facet must show both ordered pairs for the edited file"
+        completed_at.is_some(),
+        "{summary}: reopened edit must have a completion timestamp"
     );
 }
 

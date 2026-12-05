@@ -820,17 +820,7 @@ async fn run_producer(ctx: ProducerCtx) {
                     StdoutRead::Ready(ready) => (ready.lines, Some(ready.end)),
                 };
                 for line in lines {
-                    if is_auth_failure_line(&line) {
-                        // The OAuth fallback has opened a browser and waits 60 s
-                        // for a sign-in. The line arrives on stderr @ 1.5.12
-                        // (the tick arm below); this arm covers stdout.
-                        auth_failed = true;
-                        break 'turn;
-                    }
-                    // Stream-json first; anything that is not a stream
-                    // line falls through to the plain-text handlers below,
-                    // so an auth or `Error:` line printed to stdout by an
-                    // older or future `agy` is still caught.
+                    // Stream events may carry quotes of CLI diagnostics as content.
                     if let Some(event) = stream::parse_line(&line) {
                         // Any parsed stream line proves the process is
                         // producing structured output — the liveness
@@ -891,6 +881,11 @@ async fn run_producer(ctx: ProducerCtx) {
                         }
                         continue;
                     }
+                    if is_auth_failure_line(&line) {
+                        tracing::debug!(%turn_id, "antigravity: stdout sign-in diagnostic");
+                        auth_failed = true;
+                        break 'turn;
+                    }
                     let trimmed = line.trim();
                     if trimmed.starts_with("Error:") || trimmed.starts_with("Warning:") {
                         stdout_buf.push(line);
@@ -943,6 +938,7 @@ async fn run_producer(ctx: ProducerCtx) {
                 // to eviction (see `StderrSignals`). The only cost is up to one
                 // poll interval of latency, against a 60 s wait.
                 if !auth_failed && stderr_signals.auth_failed() {
+                    tracing::debug!(%turn_id, "antigravity: stderr sign-in diagnostic");
                     auth_failed = true;
                     break;
                 }
@@ -2000,21 +1996,8 @@ fn classify_outcome(
     // a persist failure fails the turn there, not here. The adapter only
     // classifies what it observed about the `agy` run itself.
     //
-    // **The single auth surface in this function.** Every auth-flavored line,
-    // on either stream, resolves here — the line need not be `Error:`-prefixed
-    // (`Authentication required…` is not), so it is checked before, and
-    // separately from, the error scan below.
-    //
-    // The producer normally fast-fails mid-run and sets `sig.auth_failed`
-    // above; this covers `agy` exiting before that was observed. In practice
-    // the stdout half is unreachable — the producer's stdout arm matches the
-    // same predicate synchronously per line and breaks *before* the
-    // `Error:`/`Warning:` filter that populates `stdout_lines`, so an auth line
-    // can never reach this slice. It is scanned anyway so this pure function's
-    // contract is self-contained ("an auth line in either input is an auth
-    // failure") instead of silently depending on a filter ordering maintained
-    // in the producer's `select!` loop, which a later edit there could change
-    // without anything here noticing.
+    // `agy` can exit before the producer observes the stderr flag on a tick.
+    // stdout_lines holds only plain diagnostics, never stream events.
     if stderr_auth || stdout_lines.iter().any(|line| is_auth_failure_line(line)) {
         return TurnOutcome::Failed {
             kind: FailureKind::AuthFailure,
@@ -2025,8 +2008,7 @@ fn classify_outcome(
     // direct statement available of why the turn ended, so it outranks the
     // text-scraped `Error:` lines below — those are the pre-stream signals and
     // now serve older `agy` builds and runs that died before emitting
-    // `result`. Auth-shaped text still routes to the authored auth message,
-    // keeping the "one auth surface" property above intact.
+    // `result`. The OAuth timeout has its own wording in the terminal result.
     //
     // Only a *failure* is consumed here. A `SUCCESS` result deliberately falls
     // through to the transcript-terminal-answer requirement below: the
@@ -2069,7 +2051,9 @@ fn classify_outcome(
         && !sig.saw_terminal_answer
         && let Some(error) = result.error.as_deref()
     {
-        let (kind, message) = if is_auth_failure_line(error) {
+        let (kind, message) = if error.trim() == "authentication failed or timed out"
+            || is_auth_failure_line(error)
+        {
             (
                 FailureKind::AuthFailure,
                 ANTIGRAVITY_AUTH_MESSAGE.to_owned(),
@@ -2108,11 +2092,6 @@ fn classify_outcome(
     // `result.ERROR` mean the same thing in general; if a rejected tool ever
     // does print here, this branch needs the same gate.
     //
-    // No auth re-check here: the branch above already returned for any
-    // auth-flavored line, on either stream, so anything reaching this point is
-    // a genuine harness error. (An `is_auth_failure_line` test used to sit
-    // here; it was unreachable even before stderr was consulted, because
-    // `stdout_lines` cannot contain an auth line — see above.)
     if let Some(error) = first_error_line(stdout_lines).or(stderr_error) {
         return TurnOutcome::Failed {
             kind: FailureKind::HarnessError,
@@ -2614,8 +2593,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
 
     #[test]
     fn build_args_passes_generous_print_timeout() {
-        // agy's --print-timeout defaults to 5m and is a whole-turn wall-clock
-        // cap; we override it so long turns aren't cut while actively working.
+        // Without a print timeout, agy can wait indefinitely for a background command.
         let log = PathBuf::from("/tmp/x.log");
         for resume in [None, Some(Uuid::new_v4())] {
             let args = build_args(
@@ -3476,8 +3454,6 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
 
     #[test]
     fn classify_outcome_stream_auth_text_becomes_the_authored_auth_message() {
-        // Keeps the "one auth surface" property: an auth-flavored message
-        // arriving via the stream must not leak raw text as a HarnessError.
         let sig = OutcomeSignals {
             saw_terminal_answer: false,
             saw_stdout_content: true,
@@ -3487,7 +3463,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
             &sig,
             &stream::StreamResult {
                 succeeded: false,
-                error: Some("Authentication required. Please visit the URL".to_owned()),
+                error: Some("Authentication required. Please visit the URL to log in:".to_owned()),
                 print_timeout: false,
             },
         ) {

@@ -749,26 +749,15 @@ fn take_result_for_step(
     pending_results.remove(idx)
 }
 
-/// Detect Antigravity's unauthenticated-dispatch signal on an output line.
-///
-/// Applied to **both** streams: agy 1.1.x moved diagnostics to stderr (where
-/// `StderrSignals` observes each line as it drains, so a chatty burst can't
-/// evict the match from the bounded tail), while the stdout scan in
-/// `classify_outcome` is retained as a backstop. The 1.1.x auth shape is
-/// unverified — probing requires logging the developer out — so neither
-/// stream is dropped.
-///
-/// Verified shapes (captured from a real logged-out `agy -p` run): the
-/// interactive-OAuth fallback prints `Authentication required. Please visit
-/// the URL to log in:` and, on the 30s timeout, `Error: authentication
-/// timed out.`. Both map to an auth failure. `agy` exits 0 in both cases,
-/// so this stdout match is the only reliable signal.
+/// `agy` prints the sign-in prompt as a standalone line before waiting up to 60 seconds.
+/// Tool output and answers can quote these diagnostics inside stream events.
 #[must_use]
 pub fn is_auth_failure_line(line: &str) -> bool {
-    let l = line.trim();
-    l.starts_with("Authentication required")
-        || l.contains("authentication timed out")
-        || l.contains("not logged into Antigravity")
+    matches!(
+        line.trim(),
+        "Authentication required. Please visit the URL to log in:"
+            | "Error: authentication timed out."
+    )
 }
 
 /// Scan accumulated stdout lines for a fatal `Error:` line. Returns the
@@ -1824,8 +1813,14 @@ mod tests {
             "Authentication required. Please visit the URL to log in:"
         ));
         assert!(is_auth_failure_line("Error: authentication timed out."));
-        assert!(is_auth_failure_line(
+        assert!(!is_auth_failure_line(
             "  You are not logged into Antigravity."
+        ));
+        assert!(!is_auth_failure_line(
+            "The CLI said Error: authentication timed out."
+        ));
+        assert!(!is_auth_failure_line(
+            "Authentication required to use this example."
         ));
         assert!(!is_auth_failure_line("ack"));
         assert!(!is_auth_failure_line("Error: empty prompt."));

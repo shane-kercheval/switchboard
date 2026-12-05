@@ -1212,6 +1212,90 @@ fn result_event(status: &str, error: Option<&str>) -> Value {
     drip(&json!({"event": "result", "result": result}).to_string(), 0)
 }
 
+async fn assert_stream_content_completes(update: Value, answer: &str) {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    let uuid = Uuid::new_v4();
+    let line = json!({"event": "step_update", "step_update": update}).to_string();
+    write_script(
+        cwd.path(),
+        &json!({
+            "conversation_uuid": uuid.to_string(),
+            "stream": [init_event(uuid), drip(&line, 0), result_event("SUCCESS", None)],
+            "records": [
+                {"json": terminal_record("2026-12-05T19:00:01Z", answer), "delay_ms": 0},
+            ],
+            "exit_code": 0,
+        }),
+    );
+
+    let events = dispatch(&adapter, &agy_agent(), cwd.path(), "hi").await;
+    assert!(
+        matches!(outcome(&events), TurnOutcome::Completed),
+        "expected Completed, got {:?}",
+        outcome(&events)
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::ContentChunk { text, .. } if text == answer
+    )));
+}
+
+#[tokio::test]
+async fn auth_words_in_successful_tool_output_do_not_fail_the_turn() {
+    assert_stream_content_completes(
+        json!({
+            "step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "view_file",
+            "tool_info": {"output": "Error: authentication timed out."},
+        }),
+        "ack",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn auth_words_in_answer_delta_do_not_fail_the_turn() {
+    let answer = "not logged into Antigravity";
+    assert_stream_content_completes(
+        json!({
+            "step_index": 3, "state": "ACTIVE", "step_type": "agent_response",
+            "text_delta": answer,
+        }),
+        answer,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_result_with_auth_error_emits_auth_failure() {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    write_script(
+        cwd.path(),
+        &json!({
+            "conversation_uuid": Uuid::new_v4().to_string(),
+            "create_brain_dir": false,
+            "stream": [result_event("ERROR", Some("authentication failed or timed out"))],
+            "exit_code": 1,
+        }),
+    );
+
+    let events = dispatch(&adapter, &agy_agent(), cwd.path(), "hi").await;
+    assert!(
+        matches!(
+            outcome(&events),
+            TurnOutcome::Failed {
+                kind: FailureKind::AuthFailure,
+                ..
+            }
+        ),
+        "expected AuthFailure, got {:?}",
+        outcome(&events)
+    );
+}
+
 /// The stream's `init` event is the primary conversation-id capture.
 ///
 /// Both other capture paths are disabled so the stream is the *only* possible

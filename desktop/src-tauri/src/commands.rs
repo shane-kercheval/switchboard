@@ -3136,22 +3136,22 @@ pub fn set_agent_selection_impl(
 }
 
 /// Change part of an agent's selection **under one `registry_write`
-/// acquisition**: read the current record, let `merge` produce the full
-/// replacement, write it, refresh the cache. A caller that read the record
-/// first and then called [`set_agent_selection_impl`] would race any write
+/// acquisition**: read the current record, let `merge` accept or reject a
+/// replacement, then write and cache it only if accepted. A caller that read
+/// the record first and then wrote a full selection would race any write
 /// landing between its read and its write — a window edit of the model
 /// between an MCP caller's read and its effort-only write would be undone.
 pub fn update_agent_selection_impl(
     state: &AppState,
     agent_id: AgentId,
-    merge: impl FnOnce(&AgentRecord) -> AgentSelection,
+    merge: impl FnOnce(&AgentRecord) -> Result<AgentSelection, AppError>,
 ) -> Result<AgentRecord, AppError> {
     let _write = lock(&state.registry_write);
     let (project, current) = lookup_agent(state, agent_id)?;
     // Between the read and the write, while the lock is held: a test parks
     // here and issues a second write, which must wait for this one.
     wait_at_blocking_seam(test_seam_blocking(state, SelectionSeam));
-    let selection = merge(&current);
+    let selection = merge(&current)?;
     let updated = project.set_agent_selection(agent_id, selection)?;
     cache_agent(state, updated.clone())?;
     Ok(updated)
@@ -3165,7 +3165,7 @@ pub fn change_agent_selection_impl(
     agent_id: AgentId,
     changes: &crate::ops::change::SelectionChanges,
 ) -> Result<AgentRecord, AppError> {
-    update_agent_selection_impl(state, agent_id, |current| changes.apply(current))
+    update_agent_selection_impl(state, agent_id, |current| Ok(changes.apply(current)))
 }
 
 /// Rewrite a project's registry in `agent_ids` order — the roster's canonical

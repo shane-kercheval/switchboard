@@ -396,19 +396,25 @@ tools! {
          was not archived.";
     CreateAgent = "create_agent" (CreateAgentArgs) [Additive, SetUp]
         "Add an agent to a project. harness is claude_code, codex, or antigravity. The model and \
-         effort start from the user's defaults for that harness; pass either to override it, in \
-         the harness's own naming. A value the harness does not know is not caught here: the \
-         agent's next turn fails with the harness's error. list_agents shows the quick-choice \
-         lists of known values. To change the model or effort later, use \
+         effort inherit Settings when omitted or null. Pass a harness-native value to set it \
+         or a blank string to clear it. For an Antigravity model in the callable catalog, an incompatible explicit \
+         effort returns invalid_argument with the accepted levels or says the model takes no \
+         effort. Switchboard adjusts an incompatible inherited effort to an accepted level, \
+         or clears it for a model that takes none. The returned record shows what was saved. \
+         Unknown or retired model IDs can still fail on the next turn. list_agents shows the \
+         quick choices, which do not restrict MCP. To change the model or effort later, use \
          set_agent_model_and_effort.";
     RenameAgent = "rename_agent" (RenameAgentArgs) [Additive, SetUp]
         "Rename an agent. Its id does not change.";
     SetAgentModelAndEffort = "set_agent_model_and_effort" (SetAgentModelAndEffortArgs) [Additive, SetUp]
-        "Change an agent's model, effort, or both; the change applies from the agent's next \
-         turn. Omit a field to leave it as it is; pass null to reset it to the harness's \
-         default. Values are in the harness's own naming and are not checked here: a value the \
-         harness does not know fails the agent's next turn. list_agents shows the quick-choice \
-         lists of known values.";
+        "Change the model, effort, or both for the agent's next turn. Omit a field to keep it, \
+         or pass null or a blank string to clear it. With neither field, return the current \
+         record without writing. For an Antigravity model in the callable catalog, an incompatible \
+         explicit effort returns invalid_argument with accepted levels or says the model takes no effort. \
+         Setting only the model adjusts an incompatible kept effort to an accepted level, or \
+         clears it for a model that takes none. The returned record shows what was saved. \
+         Unknown or retired model IDs can still fail on the next turn. list_agents shows the \
+         quick choices, which do not restrict MCP.";
     RemoveAgent = "remove_agent" (AgentArgs) [Acts, SetUp]
         "Remove an agent from its project for good: Switchboard's record of it goes, and its \
          card and conversation leave the window. Nothing brings it back; only the harness's own \
@@ -838,11 +844,12 @@ pub struct CreateAgentArgs {
     /// the project (case and `-`/`_` do not distinguish names).
     name: String,
     harness: HarnessArg,
-    /// The model, in the harness's own naming; `list_agents` shows the known
-    /// values. Omit for the user's default.
+    /// The model in the harness's own naming. Omit or pass null to inherit
+    /// Settings, or pass a blank string to clear it.
     #[serde(default)]
     model: Option<String>,
-    /// The effort, in the harness's own naming. Omit for the user's default.
+    /// The effort in the harness's own naming. Omit or pass null to inherit
+    /// Settings, or pass a blank string to clear it.
     #[serde(default)]
     effort: Option<String>,
 }
@@ -867,13 +874,13 @@ pub struct SetAgentModelAndEffortArgs {
     project_id: ProjectId,
     #[schemars(with = "String")]
     agent_id: AgentId,
-    /// The model, in the harness's own naming. Omit to keep; null resets to
-    /// the harness's default.
+    /// The model in the harness's own naming. Omit to keep it, or pass null
+    /// or a blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     model: SelectionChange,
-    /// The effort, in the harness's own naming. Omit to keep; null resets to
-    /// the harness's default.
+    /// The effort in the harness's own naming. Omit to keep it, or pass null
+    /// or a blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     effort: SelectionChange,

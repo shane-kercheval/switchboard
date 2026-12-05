@@ -14,16 +14,20 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, ServiceExt};
 use serde_json::{Value, json};
-use switchboard_core::{AgentId, ProjectId, SendId};
+use switchboard_core::{
+    AgentId, AgentRecord, AgentSelection, HarnessKind, Project, ProjectId, SendId,
+};
 use switchboard_harness::HarnessAdapter as _;
 use switchboard_harness::antigravity::account_usage::AntigravityAccountUsage;
 use switchboard_prompts::{InMemorySecretStore, SecretStore};
 use tokio::sync::Notify;
 
+use crate::ops::change::{SelectionChange, SelectionChanges};
 use crate::ops::ledger::{SendStatus, whole_seconds};
 use crate::ops::send::{Body, OnBusyPolicy, SendRequest};
 use crate::ops::test_support::{Script, TestEnv, await_turn_running};
 use crate::ops::wait::WaitBudget;
+use crate::state::TestSeam;
 
 use super::server::{self, Listener};
 use super::tools::ToolName;
@@ -1140,6 +1144,384 @@ async fn call_in_process(
     let (message, _) = read_sse(response, id).await;
     let is_error = message["result"]["isError"].as_bool().unwrap_or(false);
     (is_error, tool_reply(&message))
+}
+
+fn selection_project(env: &mut TestEnv) -> Project {
+    let id = env.project("p");
+    env.state.projects.lock().unwrap()[&id].clone()
+}
+
+fn seed_antigravity_selection(
+    env: &TestEnv,
+    project: &Project,
+    model: &str,
+    effort: &str,
+) -> AgentRecord {
+    crate::commands::create_agent_in_project_impl(
+        &env.state,
+        project.id,
+        "worker",
+        HarnessKind::Antigravity,
+        AgentSelection {
+            model: Some(model.to_owned()),
+            effort: Some(effort.to_owned()),
+            ..AgentSelection::default()
+        },
+    )
+    .unwrap()
+}
+
+fn assert_saved_selection(
+    env: &TestEnv,
+    project: &Project,
+    reply: &Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> AgentRecord {
+    let record: AgentRecord = serde_json::from_value(reply["result"].clone()).unwrap();
+    assert_eq!(
+        (record.model.as_deref(), record.effort.as_deref()),
+        (model, effort)
+    );
+    let saved = project
+        .list_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == record.id)
+        .unwrap();
+    assert_eq!(record, saved);
+    assert_eq!(env.state.agents_by_id.lock().unwrap()[&record.id], saved);
+    record
+}
+
+fn registry_snapshot(project: &Project) -> (Vec<u8>, std::time::SystemTime) {
+    let path = &project.registry_path;
+    (
+        std::fs::read(path).unwrap(),
+        path.metadata().unwrap().modified().unwrap(),
+    )
+}
+
+const CARBON_EFFORT_ERROR: &str = "Model \"gemini-4-carbon\" does not accept effort \"xhigh\". Accepted levels: low, medium, high.";
+
+#[tokio::test]
+async fn mcp_selection_create_inherits_before_trimming_and_repairs_defaults() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let update_default = |effort: Option<&str>| {
+        let mut prefs = env.state.preferences.lock().unwrap();
+        let settings = prefs
+            .agent_defaults
+            .get_mut(&HarnessKind::Antigravity)
+            .unwrap();
+        settings.default_model = Some("gemini-4-carbon".to_owned());
+        settings.default_effort = effort.map(str::to_owned);
+        settings.effort_choices = vec!["xhigh".to_owned()];
+    };
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    for (i, (name, default, input, expected_model, expected_effort)) in [
+        (
+            "omitted",
+            Some("xhigh"),
+            json!({}),
+            Some("gemini-4-carbon"),
+            Some("high"),
+        ),
+        (
+            "null",
+            Some("xhigh"),
+            json!({"model": null, "effort": null}),
+            Some("gemini-4-carbon"),
+            Some("high"),
+        ),
+        (
+            "blank",
+            Some("high"),
+            json!({"model": "   ", "effort": "   "}),
+            None,
+            None,
+        ),
+        ("unset", None, json!({}), Some("gemini-4-carbon"), None),
+        (
+            "padded",
+            Some("xhigh"),
+            json!({"model": " gemini-4-carbon ", "effort": " medium "}),
+            Some("gemini-4-carbon"),
+            Some("medium"),
+        ),
+        (
+            "no-axis",
+            Some("high"),
+            json!({"model": "gemini-pro-orchestrator"}),
+            Some("gemini-pro-orchestrator"),
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        update_default(default);
+        let mut args = json!({"project_id": project.id, "name": name, "harness": "antigravity"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(input.as_object().unwrap().clone());
+        let (is_error, body) =
+            call_in_process(&router, &session, 2 + i as u64, "create_agent", &args).await;
+        assert!(!is_error, "{name}: {body}");
+        let record = assert_saved_selection(&env, &project, &body, expected_model, expected_effort);
+        if name == "omitted" {
+            assert_eq!(record.effort_choices, ["xhigh", "high"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_selection_rejects_explicit_incompatible_effort_without_writing() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let original = seed_antigravity_selection(&env, &project, "gemini-4-carbon", "high");
+    let before = registry_snapshot(&project);
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+
+    for (i, (tool, args, message)) in [
+        ("create_agent", json!({"project_id": project.id, "name": "rejected", "harness": "antigravity", "model": " gemini-4-carbon ", "effort": " xhigh "}), CARBON_EFFORT_ERROR),
+        ("set_agent_model_and_effort", json!({"project_id": project.id, "agent_id": original.id, "effort": "xhigh"}), CARBON_EFFORT_ERROR),
+        ("set_agent_model_and_effort", json!({"project_id": project.id, "agent_id": original.id, "model": "gemini-pro-orchestrator", "effort": "high"}), "Model \"gemini-pro-orchestrator\" takes no effort level."),
+    ].into_iter().enumerate() {
+        let (is_error, body) = call_in_process(&router, &session, i as u64 + 2, tool, &args).await;
+        assert!(is_error, "{tool} accepted an incompatible effort");
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(body["message"], message);
+        assert_eq!(registry_snapshot(&project), before);
+        assert_eq!(project.list_agents().unwrap().as_slice(), std::slice::from_ref(&original));
+        let cached = env.state.agents_by_id.lock().unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[&original.id], original);
+        assert!(env.sync.roster_changed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mcp_selection_empty_update_leaves_an_incompatible_pair_untouched() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let original = seed_antigravity_selection(&env, &project, "gemini-4-carbon", "xhigh");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&project.registry_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let before = registry_snapshot(&project);
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let (is_error, body) = call_in_process(
+        &router,
+        &session,
+        2,
+        "set_agent_model_and_effort",
+        &json!({"project_id": project.id, "agent_id": original.id}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_eq!(
+        assert_saved_selection(
+            &env,
+            &project,
+            &body,
+            Some("gemini-4-carbon"),
+            Some("xhigh")
+        ),
+        original
+    );
+    assert!(
+        registry_snapshot(&project) == before,
+        "an empty update must not rewrite the file"
+    );
+    assert!(env.sync.roster_changed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_selection_updates_distinguish_kept_set_and_cleared_effort() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let original = seed_antigravity_selection(&env, &project, "gemini-4-neon", "xhigh");
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+
+    for (i, (patch, model, effort)) in [
+        (
+            json!({"model": " gemini-4-carbon "}),
+            Some("gemini-4-carbon"),
+            Some("high"),
+        ),
+        (
+            json!({"effort": " medium "}),
+            Some("gemini-4-carbon"),
+            Some("medium"),
+        ),
+        (json!({"effort": null}), Some("gemini-4-carbon"), None),
+        (json!({}), Some("gemini-4-carbon"), None),
+        (
+            json!({"model": "gemini-4-neon"}),
+            Some("gemini-4-neon"),
+            None,
+        ),
+        (
+            json!({"effort": "high"}),
+            Some("gemini-4-neon"),
+            Some("high"),
+        ),
+        (
+            json!({"model": "gemini-pro-orchestrator"}),
+            Some("gemini-pro-orchestrator"),
+            None,
+        ),
+        (
+            json!({"model": "gemini-4-carbon", "effort": "low"}),
+            Some("gemini-4-carbon"),
+            Some("low"),
+        ),
+        (json!({"effort": "  "}), Some("gemini-4-carbon"), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = json!({"project_id": project.id, "agent_id": original.id});
+        args.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let (is_error, body) = call_in_process(
+            &router,
+            &session,
+            2 + i as u64,
+            "set_agent_model_and_effort",
+            &args,
+        )
+        .await;
+        assert!(!is_error, "{patch}: {body}");
+        assert_saved_selection(&env, &project, &body, model, effort);
+    }
+}
+
+#[tokio::test]
+async fn mcp_selection_claude_and_codex_keep_harness_native_inputs() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    for (id, harness) in [(2, "claude_code"), (4, "codex")] {
+        let (is_error, body) = call_in_process(&router, &session, id, "create_agent", &json!({"project_id": project.id, "name": harness, "harness": harness, "model": "gemini-4-carbon", "effort": "xhigh"})).await;
+        assert!(!is_error, "{body}");
+        let record = assert_saved_selection(
+            &env,
+            &project,
+            &body,
+            Some("gemini-4-carbon"),
+            Some("xhigh"),
+        );
+        let (is_error, body) = call_in_process(
+            &router,
+            &session,
+            id + 1,
+            "set_agent_model_and_effort",
+            &json!({"project_id": project.id, "agent_id": record.id, "effort": "max"}),
+        )
+        .await;
+        assert!(!is_error, "{body}");
+        assert_saved_selection(&env, &project, &body, Some("gemini-4-carbon"), Some("max"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_selection_validates_after_the_concurrent_window_write() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let original = seed_antigravity_selection(&env, &project, "gemini-4-neon", "low");
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+
+    let barrier = env.seam(TestSeam::SelectionUpdate);
+    let state = Arc::clone(&env.state);
+    let agent_id = original.id;
+    let window = tokio::task::spawn_blocking(move || {
+        crate::commands::change_agent_selection_impl(
+            &state,
+            agent_id,
+            &SelectionChanges {
+                model: SelectionChange::set("gemini-4-carbon"),
+                ..SelectionChanges::default()
+            },
+        )
+    });
+    barrier.entered.notified().await;
+    let args = json!({"project_id": project.id, "agent_id": agent_id, "effort": "xhigh"});
+    let mut mcp = std::pin::pin!(call_in_process(
+        &router,
+        &session,
+        2,
+        "set_agent_model_and_effort",
+        &args,
+    ));
+    let pending = futures::poll!(mcp.as_mut()).is_pending();
+    env.clear_seam(TestSeam::SelectionUpdate);
+    barrier.release.notify_one();
+    let window_record = window.await.unwrap().unwrap();
+    assert!(
+        pending,
+        "MCP cannot finish while the window holds the registry lock"
+    );
+    let (is_error, body) = mcp.await;
+    assert!(is_error, "the latest model is Carbon, not Neon: {body}");
+    assert_eq!(body["code"], "invalid_argument");
+    assert_eq!(body["message"], CARBON_EFFORT_ERROR);
+    assert_eq!(window_record.model.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(window_record.effort.as_deref(), Some("low"));
+    assert_eq!(
+        project.list_agents().unwrap().as_slice(),
+        std::slice::from_ref(&window_record)
+    );
+    assert_eq!(
+        env.state.agents_by_id.lock().unwrap()[&agent_id],
+        window_record
+    );
+    assert!(env.sync.roster_changed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_selection_window_model_only_write_keeps_the_effort_mcp_saved() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let original = seed_antigravity_selection(&env, &project, "gemini-4-neon", "low");
+    let window_change = SelectionChanges {
+        model: SelectionChange::set("gemini-4-carbon"),
+        ..SelectionChanges::default()
+    };
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let (is_error, body) = call_in_process(
+        &router,
+        &session,
+        2,
+        "set_agent_model_and_effort",
+        &json!({"project_id": project.id, "agent_id": original.id, "effort": "xhigh"}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_saved_selection(&env, &project, &body, Some("gemini-4-neon"), Some("xhigh"));
+    let saved =
+        crate::commands::change_agent_selection_impl(&env.state, original.id, &window_change)
+            .unwrap();
+    assert_eq!(
+        (saved.model.as_deref(), saved.effort.as_deref()),
+        (Some("gemini-4-carbon"), Some("xhigh"))
+    );
+    assert_eq!(
+        project.list_agents().unwrap().as_slice(),
+        std::slice::from_ref(&saved)
+    );
 }
 
 #[tokio::test]

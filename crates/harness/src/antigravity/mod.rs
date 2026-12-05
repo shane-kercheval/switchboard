@@ -73,6 +73,7 @@ pub mod account_usage;
 mod command_shells;
 pub mod config;
 pub(crate) mod facets;
+pub mod model_catalog;
 pub mod parser;
 pub mod paths;
 pub mod session_file;

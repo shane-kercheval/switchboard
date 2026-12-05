@@ -8,7 +8,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use switchboard_core::{
     AgentId, AgentRecord, AgentSelection, CoreError, HarnessKind, ProjectId, ProjectSummary,
+    normalize_selection,
 };
+use switchboard_harness::antigravity::{EFFORT_LEVELS, model_catalog};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -118,12 +120,9 @@ fn set_archived(
     Ok(ArchiveChange { listing, changed })
 }
 
-/// Create an agent in `project_id`. Starts from the user's per-harness
-/// defaults in Settings — default model, default effort, both quick-choice
-/// lists — exactly as the desktop seeds a new agent, then applies the model
-/// and effort the caller gave. The values are harness-native strings, not
-/// validated against a catalog: a bad one fails the next turn with the
-/// harness's own error.
+/// Create an agent in `project_id`. Omitted or null axes inherit Settings,
+/// while a supplied blank clears the axis. Known Antigravity models can
+/// reject explicit effort or adjust effort inherited from Settings.
 pub fn create_agent(
     state: &AppState,
     project_id: ProjectId,
@@ -138,12 +137,14 @@ pub fn create_agent(
         .get(&harness)
         .cloned()
         .unwrap_or_default();
+    let explicit_effort = effort.is_some();
     let selection = AgentSelection {
         model: model.or(defaults.default_model),
         effort: effort.or(defaults.default_effort),
         model_choices: defaults.model_choices,
         effort_choices: defaults.effort_choices,
     };
+    let selection = resolve_mcp_effort(harness, selection, explicit_effort)?;
     let record = create_agent_in_project_impl(state, project_id, name, harness, selection)?;
     state.desktop_sync.roster_changed(project_id);
     Ok(record)
@@ -345,12 +346,9 @@ impl SelectionChanges {
     }
 }
 
-/// Change an agent's model and/or effort. The quick-choice lists are kept,
-/// and a new value joins them, because the core library appends the current
-/// value to its list on every write so every dispatch-ready value is also
-/// reachable from the desktop's picker. The read of the current record and
-/// the write happen under one registry lock, so a window edit landing in
-/// between is not undone.
+/// Change an agent's model and/or effort, leaving quick choices to the window.
+/// Validate explicit effort or repair kept effort for known Antigravity models
+/// under the same registry lock as the merge and write.
 pub fn set_agent_model_and_effort(
     state: &AppState,
     project_id: ProjectId,
@@ -359,15 +357,72 @@ pub fn set_agent_model_and_effort(
     effort: &SelectionChange,
 ) -> Result<AgentRecord, AppError> {
     open_project_impl(state, project_id)?;
-    agent_in_project(state, project_id, agent_id)?;
+    let record = agent_in_project(state, project_id, agent_id)?;
+    if model.0.is_none() && effort.0.is_none() {
+        return Ok(record);
+    }
     let changes = SelectionChanges {
         model: model.clone(),
         effort: effort.clone(),
         ..SelectionChanges::default()
     };
-    let record = update_agent_selection_impl(state, agent_id, |current| changes.apply(current))?;
+    let record = update_agent_selection_impl(state, agent_id, |current| {
+        resolve_mcp_effort(current.harness, changes.apply(current), effort.0.is_some())
+    })?;
     state.desktop_sync.roster_changed(project_id);
     Ok(record)
+}
+
+fn resolve_mcp_effort(
+    harness: HarnessKind,
+    mut selection: AgentSelection,
+    explicit: bool,
+) -> Result<AgentSelection, AppError> {
+    if harness != HarnessKind::Antigravity {
+        return Ok(selection);
+    }
+    selection.model = normalize_selection(selection.model);
+    selection.effort = normalize_selection(selection.effort);
+    let (Some(id), Some(effort)) = (selection.model.as_deref(), selection.effort.as_deref()) else {
+        return Ok(selection);
+    };
+    let catalog = model_catalog::catalog().map_err(|error| {
+        AppError::Internal(format!(
+            "cannot read the Antigravity model catalog: {error}"
+        ))
+    })?;
+    let Some(model) = catalog.callable_model(id) else {
+        return Ok(selection);
+    };
+    let Some(accepted) = &model.efforts else {
+        if explicit {
+            return Err(AppError::InvalidArgument(format!(
+                "Model {id:?} takes no effort level."
+            )));
+        }
+        selection.effort = None;
+        return Ok(selection);
+    };
+    if accepted.iter().any(|level| level == effort) {
+        return Ok(selection);
+    }
+    if explicit {
+        return Err(AppError::InvalidArgument(format!(
+            "Model {id:?} does not accept effort {effort:?}. Accepted levels: {}.",
+            accepted.join(", ")
+        )));
+    }
+    let prefix_len = EFFORT_LEVELS
+        .iter()
+        .position(|level| *level == effort)
+        .map_or(0, |i| i + 1);
+    selection.effort = EFFORT_LEVELS[..prefix_len]
+        .iter()
+        .rev()
+        .chain(&EFFORT_LEVELS)
+        .find(|&&level| accepted.iter().any(|value| value == level))
+        .map(|&level| level.to_owned());
+    Ok(selection)
 }
 
 /// What a dismissed run was, returned and logged because dismissal removes
@@ -458,5 +513,96 @@ mod tests {
             set.model.apply(Some("opus".to_owned())).as_deref(),
             Some("haiku")
         );
+    }
+
+    fn antigravity_selection(model: &str, effort: Option<&str>) -> AgentSelection {
+        AgentSelection {
+            model: Some(model.to_owned()),
+            effort: effort.map(str::to_owned),
+            ..AgentSelection::default()
+        }
+    }
+
+    #[test]
+    fn mcp_effort_rules_cover_every_callable_model_and_rank() {
+        const RANKED: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        let catalog = model_catalog::catalog().unwrap();
+        for model in catalog.callable_models() {
+            let accepted = model.efforts.as_deref().unwrap_or_default();
+            for (rank, level) in RANKED.into_iter().enumerate() {
+                let selection = antigravity_selection(&model.value, Some(level));
+                let explicit =
+                    resolve_mcp_effort(HarnessKind::Antigravity, selection.clone(), true);
+                if accepted.iter().any(|effort| effort == level) {
+                    assert_eq!(explicit.unwrap(), selection);
+                } else {
+                    let error = explicit.unwrap_err();
+                    let AppError::InvalidArgument(message) = error else {
+                        panic!(
+                            "expected invalid_argument for {} at {level}: {error}",
+                            model.value
+                        );
+                    };
+                    if accepted.is_empty() {
+                        assert_eq!(
+                            message,
+                            format!("Model {:?} takes no effort level.", model.value)
+                        );
+                    } else {
+                        assert!(
+                            message
+                                .ends_with(&format!("Accepted levels: {}.", accepted.join(", "))),
+                            "{message}"
+                        );
+                    }
+                }
+
+                let expected = RANKED[..=rank]
+                    .iter()
+                    .copied()
+                    .rfind(|candidate| accepted.iter().any(|effort| effort == candidate))
+                    .or_else(|| {
+                        RANKED
+                            .into_iter()
+                            .find(|candidate| accepted.iter().any(|effort| effort == candidate))
+                    });
+                let inherited =
+                    resolve_mcp_effort(HarnessKind::Antigravity, selection, false).unwrap();
+                assert_eq!(
+                    inherited.effort.as_deref(),
+                    expected,
+                    "{} at {level}",
+                    model.value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_effort_unranked_inheritance_uses_the_lowest_level_and_clear_stays_unset() {
+        for (input, explicit, expected) in [
+            (Some("unranked"), false, Some("low")),
+            (Some("  "), true, None),
+            (None, false, None),
+        ] {
+            let selection = antigravity_selection("gemini-4-carbon", input);
+            let resolved =
+                resolve_mcp_effort(HarnessKind::Antigravity, selection, explicit).unwrap();
+            assert_eq!(resolved.effort.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn mcp_effort_does_not_validate_against_unknown_or_retired_models() {
+        for id in ["custom-model", "gemini-4-argon"] {
+            let selection = antigravity_selection(id, Some("max"));
+            for explicit in [false, true] {
+                assert_eq!(
+                    resolve_mcp_effort(HarnessKind::Antigravity, selection.clone(), explicit)
+                        .unwrap(),
+                    selection
+                );
+            }
+        }
     }
 }

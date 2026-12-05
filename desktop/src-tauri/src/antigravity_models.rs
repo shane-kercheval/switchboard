@@ -1,8 +1,7 @@
-//! The window's Antigravity model table, checked from Rust.
+//! The shared Antigravity model catalog, checked against agy.
 //!
 //! The table is `desktop/src/lib/antigravityModels.json`. The frontend reads it
-//! for the model and effort pickers, and these tests read the same file, so
-//! there is one list and nothing here can drift from what the window offers.
+//! for its pickers, and the harness crate embeds it for Rust clients.
 //! The file holds the models the pickers offer, the models left out on
 //! purpose, and the retired models `agy` no longer accepts, which the window
 //! still names for agents saved on them. Google adds and retires Antigravity
@@ -19,6 +18,9 @@ use futures::StreamExt;
 use serde::Deserialize;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::EFFORT_LEVELS;
+use switchboard_harness::antigravity::model_catalog::{
+    Model, ModelCatalog, UnlistedModel, catalog as model_catalog,
+};
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, DispatchOptions, HarnessAdapter, Turn, TurnOutcome,
     load_antigravity_transcript,
@@ -27,42 +29,14 @@ use uuid::Uuid;
 
 use crate::preferences::Preferences;
 
-const TABLE: &str = include_str!("../../src/lib/antigravityModels.json");
-
 /// Each model's effort levels, `None` for a model that takes no `--effort`.
 type Catalog = BTreeMap<String, Option<BTreeSet<String>>>;
 
-#[derive(Deserialize)]
-struct Table {
-    /// The models the pickers offer.
-    models: Vec<TableModel>,
-    /// Models `agy` lists that Switchboard leaves out on purpose.
-    left_out: Vec<NotOfferedModel>,
-    /// Models `agy` no longer lists or accepts. The window keeps their labels
-    /// for agents saved on them.
-    retired: Vec<NotOfferedModel>,
+fn parsed_table() -> &'static ModelCatalog {
+    model_catalog().expect("antigravityModels.json parses")
 }
 
-#[derive(Deserialize)]
-struct TableModel {
-    value: String,
-    label: String,
-    efforts: Option<Vec<String>>,
-}
-
-/// A left-out or retired model, with why it is not offered.
-#[derive(Deserialize)]
-struct NotOfferedModel {
-    #[serde(flatten)]
-    model: TableModel,
-    reason: String,
-}
-
-fn parsed_table() -> Table {
-    serde_json::from_str(TABLE).expect("antigravityModels.json parses")
-}
-
-fn as_catalog<'a>(models: impl IntoIterator<Item = &'a TableModel>) -> Catalog {
+fn as_catalog<'a>(models: impl IntoIterator<Item = &'a Model>) -> Catalog {
     models
         .into_iter()
         .map(|model| {
@@ -75,13 +49,7 @@ fn as_catalog<'a>(models: impl IntoIterator<Item = &'a TableModel>) -> Catalog {
 /// The offered and the left-out models together: every model `agy` should
 /// list, which is what must equal `agy`'s list.
 fn table() -> Catalog {
-    let table = parsed_table();
-    as_catalog(
-        table
-            .models
-            .iter()
-            .chain(table.left_out.iter().map(|left_out| &left_out.model)),
-    )
+    as_catalog(parsed_table().callable_models())
 }
 
 #[derive(Deserialize)]
@@ -109,34 +77,51 @@ struct CliModel {
 /// `agy` lists a model with effort levels once per level, the level folded
 /// into both the id and the label (`gemini-3.8-flash-high`,
 /// `Gemini 3.8 Flash (High)`), and a model without levels once, bare.
-fn cli_catalog(stdout: &str) -> Result<Catalog, serde_json::Error> {
-    let output: CliOutput = serde_json::from_str(stdout)?;
+fn cli_catalog(rows: &[CliModel]) -> Catalog {
     let mut catalog = Catalog::new();
-    for CliModel { id, label } in output.command.data.models {
-        if let Some((base, level)) = folded_level(&id, &label) {
+    for CliModel { id, label } in rows {
+        if let Some((base, _, level)) = folded_level(id, label) {
             catalog
                 .entry(base.to_owned())
                 .or_insert(None)
                 .get_or_insert_with(BTreeSet::new)
                 .insert(level);
         } else {
-            catalog.entry(id).or_insert(None);
+            catalog.entry(id.clone()).or_insert(None);
         }
     }
-    Ok(catalog)
+    catalog
 }
 
-/// The base model and level of a folded entry, or `None` for a bare one. A
+/// The base ID, base label and level of a folded entry, or `None` for a bare one. A
 /// trailing parenthetical is a folded level only when it names one of
 /// [`EFFORT_LEVELS`]; anything else, like `(Thinking)`, is part of the name.
-fn folded_level<'a>(id: &'a str, label: &str) -> Option<(&'a str, String)> {
-    let (_, suffix) = label.strip_suffix(')')?.rsplit_once(" (")?;
+fn folded_level<'a, 'b>(id: &'a str, label: &'b str) -> Option<(&'a str, &'b str, String)> {
+    let (base_label, suffix) = label.strip_suffix(')')?.rsplit_once(" (")?;
     let level = suffix.to_lowercase();
     if !EFFORT_LEVELS.contains(&level.as_str()) {
         return None;
     }
     let base = id.strip_suffix(level.as_str())?.strip_suffix('-')?;
-    Some((base, level))
+    Some((base, base_label, level))
+}
+
+fn label_differences(offered: &[Model], rows: &[CliModel]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|CliModel { id, label }| {
+            let (base, label) = folded_level(id, label)
+                .map_or((id.as_str(), label.as_str()), |(base, label, _)| {
+                    (base, label)
+                });
+            let model = offered.iter().find(|model| model.value == base)?;
+            (label != model.label).then(|| {
+                format!(
+                    "{id}: the table's base label is {:?}, agy lists {label:?}",
+                    model.label
+                )
+            })
+        })
+        .collect()
 }
 
 /// Every way `cli` differs from `table`, one line each, so a failure says what
@@ -163,7 +148,7 @@ fn differences(table: &Catalog, cli: &Catalog) -> Vec<String> {
 }
 
 /// The retired models `cli` lists again, one line each.
-fn restored(retired: &[NotOfferedModel], cli: &Catalog) -> Vec<String> {
+fn restored(retired: &[UnlistedModel], cli: &Catalog) -> Vec<String> {
     retired
         .iter()
         .filter(|retired| cli.contains_key(&retired.model.value))
@@ -199,8 +184,9 @@ fn the_cli_model_list_groups_folded_levels_by_base_model() {
         {"id":"claude-opus-4-6-thinking","label":"Claude Opus 4.6 (Thinking)"}
     ]}}}"#;
 
+    let output: CliOutput = serde_json::from_str(stdout).unwrap();
     assert_eq!(
-        cli_catalog(stdout).unwrap(),
+        cli_catalog(&output.command.data.models),
         catalog(&[
             ("gemini-3.8-flash", Some(&["high", "low"])),
             ("gpt-oss-120b", Some(&["medium"])),
@@ -208,6 +194,41 @@ fn the_cli_model_list_groups_folded_levels_by_base_model() {
             ("claude-opus-4-6-thinking", None),
         ])
     );
+}
+
+#[test]
+fn an_offered_label_must_match_at_each_level() {
+    let rows = [
+        CliModel {
+            id: "gemini-4-carbon-low".to_owned(),
+            label: "Gemini 4 Carbon (Low)".to_owned(),
+        },
+        CliModel {
+            id: "gemini-4-carbon-high".to_owned(),
+            label: "Gemini Carbon (High)".to_owned(),
+        },
+    ];
+    assert_eq!(
+        label_differences(&parsed_table().models, &rows),
+        [
+            r#"gemini-4-carbon-high: the table's base label is "Gemini 4 Carbon", agy lists "Gemini Carbon""#
+        ]
+    );
+}
+
+#[test]
+fn label_lookup_includes_left_out_and_retired_models() {
+    let catalog = parsed_table();
+    assert_eq!(catalog.label("gemini-4-carbon"), Some("Gemini 4 Carbon"));
+    assert_eq!(
+        catalog.label("gemini-pro-orchestrator"),
+        Some("Orchestrator (Carbon)")
+    );
+    assert_eq!(
+        catalog.label("gemini-pro-orchestrator-g1-pro"),
+        Some("Orchestrator (Argon, old id)")
+    );
+    assert!(catalog.label("custom-model").is_none());
 }
 
 #[test]
@@ -236,8 +257,8 @@ fn every_difference_names_the_model_and_what_changed() {
 
 #[test]
 fn a_retired_model_agy_lists_again_is_reported() {
-    let retired = |value: &str| NotOfferedModel {
-        model: TableModel {
+    let retired = |value: &str| UnlistedModel {
+        model: Model {
             value: value.to_owned(),
             label: value.to_owned(),
             efforts: None,
@@ -320,20 +341,24 @@ fn live_antigravity_model_table_matches_the_cli_model_list() {
         .expect("agy must be on PATH");
     assert!(
         output.status.success(),
-        "agy models failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "agy models failed ({}). Confirm agy is signed in.",
+        output.status
     );
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let cli = cli_catalog(&stdout).unwrap_or_else(|e| {
+    let output: CliOutput = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
         panic!(
-            "agy's model list is not the JSON shape this test reads ({e}); if agy is not \
-             signed in, run `agy` first. stdout: {stdout} stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "agy's model list is not the expected JSON ({:?}, line {}, column {}). \
+             Confirm agy is signed in.",
+            e.classify(),
+            e.line(),
+            e.column()
         )
     });
+    let rows = &output.command.data.models;
+    let cli = cli_catalog(rows);
     let mut differences = differences(&table(), &cli);
     differences.extend(restored(&parsed_table().retired, &cli));
+    differences.extend(label_differences(&parsed_table().models, rows));
     assert!(
         differences.is_empty(),
         "desktop/src/lib/antigravityModels.json no longer matches agy's model list for the \
@@ -442,7 +467,7 @@ async fn dispatch_ack(
 async fn live_antigravity_offered_models_dispatch_at_every_level() {
     let adapter = AntigravityAdapter::new();
     let mut failures = Vec::new();
-    for model in parsed_table().models {
+    for model in &parsed_table().models {
         let levels: Vec<Option<String>> = match &model.efforts {
             Some(levels) => levels.iter().cloned().map(Some).collect(),
             None => vec![None],

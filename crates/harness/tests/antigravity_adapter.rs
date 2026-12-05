@@ -961,11 +961,7 @@ async fn output_without_transcript_terminal_answer_fails_loud() {
     }
 }
 
-/// `agy` falls back to interactive OAuth when the keyring token is stale,
-/// printing `Authentication required…` to stdout and blocking ~30s. The
-/// producer fast-fails on that stdout line and emits `AuthFailure`. Driven by
-/// `fake_agy` (stdout drip) rather than a stderr fixture — it exercises the
-/// real stdout detection path non-destructively (no Keychain mutation).
+/// `agy` can print the sign-in prompt on stdout and wait for a browser login.
 #[tokio::test]
 async fn auth_failure_line_on_stdout_emits_auth_failure() {
     let home = tempfile::TempDir::new().unwrap();
@@ -978,13 +974,7 @@ async fn auth_failure_line_on_stdout_emits_auth_failure() {
         &json!({
             "conversation_uuid": Uuid::new_v4().to_string(),
             "create_brain_dir": false,
-            // `hang` (park after dripping, never self-exit) models real `agy`
-            // blocking ~30s on interactive OAuth, so the adapter's stdout
-            // auth-detection deterministically force-kills it. A clean self-exit
-            // (`exit_code: 0`) instead manufactures a race: on a loaded CI box the
-            // process-exit can beat detection, yielding AdapterFailure ("no
-            // answer") rather than AuthFailure. The detection path under test is
-            // unchanged — this just stops the fake from exiting out from under it.
+            // Park the child so a normal exit cannot hide a broken fast-fail.
             "stdout": [drip("Authentication required. Please visit the URL to log in:", 0)],
             "hang": true,
         }),
@@ -1042,27 +1032,8 @@ async fn error_line_on_stderr_surfaces_as_harness_error() {
     }
 }
 
-/// The auth fast-fail must fire from **stderr**, not just stdout.
-///
-/// Whether `agy` 1.1.19 still prints `Authentication required…` on stdout is
-/// **unverified** — reproducing it requires logging the developer out, and the
-/// probe that attempted it disrupted a live session. The adapter therefore
-/// watches both streams, and this test covers the stderr half.
-///
-/// It is deliberately end-to-end rather than a `classify_outcome` unit test.
-/// stderr is drained by a separate task that is only awaited *after* the child
-/// exits, so a post-exit classification test would pass even if the mid-run
-/// force-kill never fired — leaving a real logged-out turn hung for the ~30s
-/// OAuth window.
-///
-/// **What proves the contract is the fixture, not the clock.** `fake_agy`
-/// parks forever and never closes stdout, so the producer loop can never reach
-/// its `stdout_eof && exit_status` terminator on its own: the dispatch
-/// completing *at all* means the adapter detected the auth line and killed the
-/// child. The `timeout` only converts a regression from an infinite hang into
-/// a legible failure, so it is set generously rather than tightly — a tight
-/// bound would add load-sensitivity (this runs alongside the whole workspace
-/// suite) without strengthening the proof by one bit.
+/// `agy` waits for sign-in after printing the prompt on stderr.
+/// A parked child tests whether the adapter stops it, not just how it classifies an exit.
 #[tokio::test]
 async fn auth_failure_line_on_stderr_fast_fails_and_reaps_the_child() {
     let home = tempfile::TempDir::new().unwrap();
@@ -1210,6 +1181,90 @@ fn result_event(status: &str, error: Option<&str>) -> Value {
         result["error"] = json!(error);
     }
     drip(&json!({"event": "result", "result": result}).to_string(), 0)
+}
+
+async fn assert_stream_content_completes(update: Value, answer: &str) {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    let uuid = Uuid::new_v4();
+    let line = json!({"event": "step_update", "step_update": update}).to_string();
+    write_script(
+        cwd.path(),
+        &json!({
+            "conversation_uuid": uuid.to_string(),
+            "stream": [init_event(uuid), drip(&line, 0), result_event("SUCCESS", None)],
+            "records": [
+                {"json": terminal_record("2026-12-05T19:00:01Z", answer), "delay_ms": 0},
+            ],
+            "exit_code": 0,
+        }),
+    );
+
+    let events = dispatch(&adapter, &agy_agent(), cwd.path(), "hi").await;
+    assert!(
+        matches!(outcome(&events), TurnOutcome::Completed),
+        "expected Completed, got {:?}",
+        outcome(&events)
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::ContentChunk { text, .. } if text == answer
+    )));
+}
+
+#[tokio::test]
+async fn auth_words_in_successful_tool_output_do_not_fail_the_turn() {
+    assert_stream_content_completes(
+        json!({
+            "step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "view_file",
+            "tool_info": {"output": "Error: authentication timed out."},
+        }),
+        "ack",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn auth_words_in_answer_delta_do_not_fail_the_turn() {
+    let answer = "not logged into Antigravity";
+    assert_stream_content_completes(
+        json!({
+            "step_index": 3, "state": "ACTIVE", "step_type": "agent_response",
+            "text_delta": answer,
+        }),
+        answer,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_result_with_auth_error_emits_auth_failure() {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    write_script(
+        cwd.path(),
+        &json!({
+            "conversation_uuid": Uuid::new_v4().to_string(),
+            "create_brain_dir": false,
+            "stream": [result_event("ERROR", Some("authentication failed or timed out"))],
+            "exit_code": 1,
+        }),
+    );
+
+    let events = dispatch(&adapter, &agy_agent(), cwd.path(), "hi").await;
+    assert!(
+        matches!(
+            outcome(&events),
+            TurnOutcome::Failed {
+                kind: FailureKind::AuthFailure,
+                ..
+            }
+        ),
+        "expected AuthFailure, got {:?}",
+        outcome(&events)
+    );
 }
 
 /// The stream's `init` event is the primary conversation-id capture.

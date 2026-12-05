@@ -3934,6 +3934,130 @@ async fn live_antigravity_basic_turn_completes() {
 }
 
 #[tokio::test]
+#[ignore = "requires agy installed — run with: make test-live-antigravity"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_logged_out_fast_fails() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    // This test relies on agy looking under HOME for its sign-in.
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let agy = switchboard_harness::subprocess::resolve_binary(Path::new("agy")).unwrap();
+    std::os::unix::fs::symlink(agy, tmp.path().join("real-agy")).unwrap();
+    let wrapper = tmp.path().join("agy-wrapper");
+    for (path, script) in [
+        (tmp.path().join("open"), "#!/bin/sh\nexit 0\n"),
+        (
+            wrapper.clone(),
+            r#"#!/bin/sh
+scratch=${0%/*}
+agy=$(/usr/bin/readlink "$scratch/real-agy") || exit 1
+exec /usr/bin/env -i HOME="$scratch/home" PATH="$scratch:$PATH" "$agy" "$@" </dev/null
+"#,
+        ),
+    ] {
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let adapter = AntigravityAdapter::with_binary_and_home(wrapper, &home);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = std::time::Instant::now();
+    let mut stream = adapter
+        .dispatch(
+            &live_antigravity_agent(),
+            tmp.path(),
+            "Reply with only ack.",
+            Uuid::now_v7(),
+            DispatchOptions {
+                cancel_token: cancel.clone(),
+                ..DispatchOptions::default()
+            },
+        )
+        .await
+        .expect("dispatch should launch with an empty HOME");
+    let fast_fail_limit = std::time::Duration::from_secs(30);
+    let Ok(events) = tokio::time::timeout(fast_fail_limit, (&mut stream).collect::<Vec<_>>()).await
+    else {
+        cancel.cancel();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.collect::<Vec<_>>(),
+        )
+        .await;
+        panic!(
+            "the adapter did not stop the sign-in wait within {} seconds",
+            fast_fail_limit.as_secs()
+        );
+    };
+    match events.iter().find_map(|event| match event {
+        AdapterEvent::TurnEnd { outcome, .. } => Some(outcome),
+        _ => None,
+    }) {
+        Some(TurnOutcome::Completed) => panic!("an empty HOME no longer hides agy's sign-in"),
+        Some(TurnOutcome::Failed {
+            kind: FailureKind::AuthFailure,
+            ..
+        }) => {}
+        _ => panic!("expected AuthFailure from the isolated sign-in test"),
+    }
+    assert!(antigravity_capture(&events).is_none());
+    eprintln!(
+        "logged-out Antigravity fast-fail: {:.3}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires agy authenticated (run `agy`) — run with: make test-live-antigravity"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_finishes_after_reading_auth_diagnostic_text() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let diagnostic = "Error: authentication timed out.";
+    std::fs::write(tmp.path().join("note.txt"), diagnostic).unwrap();
+    let events = antigravity_live_turn(
+        &AntigravityAdapter::new(),
+        &live_antigravity_agent(),
+        tmp.path(),
+        "Run `cat note.txt >&2`, then reply with only ack.",
+        Uuid::now_v7(),
+        RetryPolicy::RetryOnKnownTransient,
+    )
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::TurnEnd {
+            outcome: TurnOutcome::Completed,
+            ..
+        }
+    )));
+    assert!(
+        events.iter().any(|event| {
+            let AdapterEvent::ToolCompleted {
+                tool_use_id,
+                output,
+                is_error: false,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            output.contains(diagnostic)
+                && events.iter().any(|start| {
+                    matches!(
+                        start,
+                        AdapterEvent::ToolStarted { tool_use_id: started_id, name, .. }
+                            if started_id == tool_use_id && name == "run_command"
+                    )
+                })
+        }),
+        "expected a successful run_command result containing the diagnostic"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::ContentChunk { kind: ContentKind::Text, text, .. } if text.trim() == "ack"
+    )));
+}
+
+#[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
 async fn live_antigravity_cli_log_names_the_conversation() {

@@ -1556,16 +1556,21 @@ async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
     let mut agent = agy_agent();
     let uuid = Uuid::new_v4();
     let mut live = Vec::new();
+    let mut live_first_payload = (false, false);
     let records: Vec<_> = include_str!("fixtures/antigravity/reply-model.transcript.jsonl")
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|line| {
+            (
+                line,
+                serde_json::from_str::<Value>(line).unwrap()["type"] == "USER_INPUT",
+            )
+        })
         .collect();
-    let turns = records.chunk_by(|_, next| next["type"] != "USER_INPUT");
-    for (turn, prompt) in turns.zip(["one", "two", "three", "four", "five", "six", "seven"]) {
-        let records: Vec<_> = turn
-            .iter()
-            .map(|record| drip(&record.to_string(), 0))
-            .collect();
+    let turns = records.chunk_by(|_, (_, starts_turn)| !starts_turn);
+    for (turn, prompt) in turns.zip([
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ]) {
+        let records: Vec<_> = turn.iter().map(|(line, _)| drip(line, 0)).collect();
         write_script(
             cwd.path(),
             &json!({
@@ -1596,12 +1601,14 @@ async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
             event, AdapterEvent::ContentChunk { kind: ContentKind::Text, text, .. } if text == "ack"
         )), "{prompt} retained answer");
         if prompt == "one" {
-            assert!(events.iter().any(|event| matches!(
-                event, AdapterEvent::ContentChunk { kind: ContentKind::Thinking, text, .. } if text == "checking"
-            )));
-            assert!(events.iter().any(|event| matches!(
-                event, AdapterEvent::ToolStarted { name, .. } if name == "run_command"
-            )));
+            live_first_payload = (
+                events.iter().any(|event| matches!(
+                    event, AdapterEvent::ContentChunk { kind: ContentKind::Thinking, text, .. } if text == "checking"
+                )),
+                events.iter().any(|event| matches!(
+                    event, AdapterEvent::ToolStarted { name, .. } if name == "run_command"
+                )),
+            );
         }
         assert_eq!(outcome(&events), &TurnOutcome::Completed);
     }
@@ -1624,6 +1631,7 @@ async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
         (Some("gemini-future-high-preview"), None),
         (Some("Gemini 4 Argon"), Some("xhigh")),
         (Some("Orchestrator (Neon)"), None),
+        (Some("Gemini 4 Carbon"), Some("xhigh")),
     ];
     let live: Vec<_> = live
         .iter()
@@ -1634,19 +1642,33 @@ async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
         (expected.as_slice(), expected.as_slice())
     );
     assert_eq!(loaded.meta.unwrap().model, "Gemini 4 Carbon");
-    assert_reopened_reply_payload(&loaded.turns);
+    assert_reopened_reply_payload(&loaded.turns, live_first_payload);
 }
 
-fn assert_reopened_reply_payload(turns: &[Turn]) {
+fn assert_reopened_reply_payload(turns: &[Turn], live_first_payload: (bool, bool)) {
     let Turn::Agent { items, .. } = &turns[1] else {
         panic!("expected first agent turn");
     };
+    let reopened_first_payload = (
+        items.iter().any(|item| {
+            matches!(
+                item, TurnItem::Text { kind: ContentKind::Thinking, text } if text == "checking"
+            )
+        }),
+        items.iter().any(|item| {
+            matches!(
+                item, TurnItem::Tool { name, is_error: Some(false), .. } if name == "run_command"
+            )
+        }),
+    );
     assert!(items.iter().any(|item| matches!(
-        item, TurnItem::Text { kind: ContentKind::Thinking, text } if text == "checking"
+        item, TurnItem::Text { kind: ContentKind::Text, text } if text == "ack"
     )));
-    assert!(items.iter().any(|item| matches!(
-        item, TurnItem::Tool { name, is_error: Some(false), .. } if name == "run_command"
-    )));
+    assert_eq!(
+        (live_first_payload, reopened_first_payload),
+        ((true, true), (true, true)),
+        "live and reopened (thinking, tool) from the record with duplicate model keys"
+    );
     let Turn::Agent { items, .. } = &turns[5] else {
         panic!("expected third agent turn");
     };

@@ -12,6 +12,7 @@ use futures::StreamExt;
 use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
+use switchboard_harness::antigravity::paths as agy_paths;
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, CODEX_FORK_TIMEOUT, ClaudeCodeAdapter, CodexAdapter,
     CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, EditPair,
@@ -3752,6 +3753,70 @@ async fn assert_antigravity_cli_lists_workspace_skill(cwd: &Path, skill: &str) {
     );
 }
 
+async fn assert_saved_antigravity_reply_model(home: &Path, conversation_id: Uuid) {
+    let assert_model = |path: &Path| {
+        let name = path
+            .file_name()
+            .expect("transcript file name")
+            .to_string_lossy();
+        let saved = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{name}: cannot read saved transcript: {error}"));
+        let answer = transcript_records(&saved)
+            .filter(|record| {
+                record["source"] == "MODEL"
+                    && record["type"] == "PLANNER_RESPONSE"
+                    && record["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+            .last()
+            .unwrap_or_else(|| panic!("{name}: no saved planner reply with answer text"));
+        assert_eq!(
+            answer["model"].as_str(),
+            Some("gemini-4-neon-low"),
+            "{name}: saved planner reply model"
+        );
+    };
+
+    let compact = agy_paths::transcript_path(home, conversation_id);
+    assert_model(&compact);
+    let full = compact.with_file_name("transcript_full.jsonl");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if agy_paths::preferred_transcript_path(home, conversation_id) == full {
+            assert_model(&full);
+            eprintln!("transcript_full.jsonl checked: the saved planner model matched");
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!("transcript_full.jsonl not checked: did not catch up within three seconds");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "transcript_full.jsonl: saved planner reply model")]
+async fn antigravity_saved_reply_model_guard_rejects_missing_full_metadata() {
+    let home = tempfile::TempDir::new().unwrap();
+    let conversation_id = Uuid::now_v7();
+    let compact = agy_paths::transcript_path(home.path(), conversation_id);
+    std::fs::create_dir_all(compact.parent().unwrap()).unwrap();
+    std::fs::write(
+        &compact,
+        "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"ack\",\"model\":\"gemini-4-neon-low\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        compact.with_file_name("transcript_full.jsonl"),
+        "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"ack\"}\n",
+    )
+    .unwrap();
+
+    assert_saved_antigravity_reply_model(home.path(), conversation_id).await;
+}
+
 #[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
@@ -3848,23 +3913,7 @@ async fn live_antigravity_basic_turn_completes() {
         !conversation_id.is_nil(),
         "captured conversation UUID must be non-nil"
     );
-    let path =
-        switchboard_harness::antigravity::paths::transcript_path(&home_dir(), conversation_id);
-    let saved = std::fs::read_to_string(path).expect("read the saved compact transcript");
-    let answer = transcript_records(&saved)
-        .filter(|record| {
-            record["source"] == "MODEL"
-                && record["type"] == "PLANNER_RESPONSE"
-                && record["content"]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty())
-        })
-        .last()
-        .expect("find a saved planner reply with answer text");
-    assert!(
-        answer["model"].as_str() == Some("gemini-4-neon-low"),
-        "the saved planner reply must name gemini-4-neon-low in its model field"
-    );
+    assert_saved_antigravity_reply_model(&home_dir(), conversation_id).await;
     let loaded =
         load_antigravity_transcript(&home_dir(), tmp.path(), Some(conversation_id), agent.id)
             .expect("load the saved Antigravity conversation");
@@ -5511,13 +5560,9 @@ async fn live_codex_compact_of_a_fork_keeps_its_inherited_context() {
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
 #[serial_test::serial(antigravity)]
-async fn live_antigravity_model_change_announced_on_resume() {
-    // The `USER_SETTINGS_CHANGE` sentence supplies a fallback for reply
-    // metadata. Each turn passes its model with `--model`,
-    // the way Switchboard does; probed @ 1.5.12, a resume on a different model
-    // writes "from Gemini 4 Hydrogen (Low) to Gemini 4 Neon (Low)" and leaves
-    // `~/.gemini/antigravity-cli/settings.json` untouched. The test therefore
-    // never writes the developer's global `agy` settings.
+async fn live_antigravity_model_change_is_reported_on_resume() {
+    // The adapter passes the model with `--model` on each turn without
+    // changing the harness's global settings.
     let cwd = tempfile::TempDir::new().unwrap();
     let adapter = AntigravityAdapter::new();
     let agent_id = Uuid::now_v7();
@@ -5577,7 +5622,7 @@ async fn live_antigravity_model_change_announced_on_resume() {
         "turn 2 per-turn model = Gemini 4 Neon; got {m2:?}"
     );
 
-    // Hydration reconstructs the carry-forward from the transcript.
+    // The reopened transcript reports the model each turn ran on.
     let hydrated =
         load_antigravity_transcript(&home_dir(), cwd.path(), Some(conversation_id), agent_id)
             .expect("hydrate");

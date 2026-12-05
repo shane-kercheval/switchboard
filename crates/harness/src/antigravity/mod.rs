@@ -1362,13 +1362,11 @@ fn drain_transcript(
     tx: &tokio::sync::mpsc::UnboundedSender<AdapterEvent>,
 ) {
     let full_transcript = paths::is_full_transcript_path(path);
-    let (records, new_cursor) = read_records_past_cursor(path, *cursor);
-    *cursor = new_cursor;
-    for rec in &records {
+    *cursor = visit_records_past_cursor(path, *cursor, |rec, line| {
         if rec.is_terminal_answer() {
             *saw_terminal_answer = true;
         }
-        model.observe(rec);
+        model.observe(rec, line);
         let events = if full_transcript {
             record_to_live_events_with_encoding(
                 rec,
@@ -1382,7 +1380,7 @@ fn drain_transcript(
         for event in events {
             let _ = tx.send(event);
         }
-    }
+    });
 }
 
 /// Upgrade a compact live tail only after the full transcript has reached the
@@ -1578,15 +1576,16 @@ fn transcript_echoes_prompt(path: &Path, prompt: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let (records, _) = read_records_past_cursor(path, 0);
-    records.iter().any(|rec| {
-        rec.record_type == "USER_INPUT"
+    let mut matched = false;
+    visit_records_past_cursor(path, 0, |rec, _| {
+        matched |= rec.record_type == "USER_INPUT"
             && rec
                 .content
                 .as_deref()
                 .and_then(user_request_body)
-                .is_some_and(|body| body == needle)
-    })
+                .is_some_and(|body| body == needle);
+    });
+    matched
 }
 
 /// Extract the text between `<USER_REQUEST>` and `</USER_REQUEST>` (trimmed)
@@ -1602,38 +1601,41 @@ fn user_request_body(content: &str) -> Option<&str> {
 }
 
 /// Read complete (newline-terminated) lines past `cursor` line index, parse
-/// each into a [`TranscriptRecord`], and return the records plus the new
-/// cursor (total complete-line count). A trailing line not yet terminated by
+/// each into a [`TranscriptRecord`], visit it alongside the raw line, and return
+/// the new cursor (total complete-line count). A trailing line not yet terminated by
 /// `\n` is treated as a partial write and excluded — it'll be picked up once
 /// `agy` finishes writing it. Per-line parse failures are logged and skipped
 /// (the `type` vocabulary grows; we don't fail the turn on an unknown shape).
-fn read_records_past_cursor(path: &Path, cursor: usize) -> (Vec<TranscriptRecord>, usize) {
+fn visit_records_past_cursor(
+    path: &Path,
+    cursor: usize,
+    mut visit: impl FnMut(&TranscriptRecord, &str),
+) -> usize {
     let Ok(content) = std::fs::read_to_string(path) else {
-        return (Vec::new(), cursor);
+        return cursor;
     };
     // Only consider content up to the last newline (complete lines).
     let complete = match content.rfind('\n') {
         Some(idx) => &content[..=idx],
-        None => return (Vec::new(), cursor),
+        None => return cursor,
     };
     let lines: Vec<&str> = complete.lines().collect();
     let total = lines.len();
     if total <= cursor {
-        return (Vec::new(), total);
+        return total;
     }
-    let mut records = Vec::new();
     for line in &lines[cursor..] {
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<TranscriptRecord>(line) {
-            Ok(rec) => records.push(rec),
+            Ok(rec) => visit(&rec, line),
             Err(e) => {
                 tracing::debug!(error = %e, "antigravity: skipping unparseable transcript line");
             }
         }
     }
-    (records, total)
+    total
 }
 
 /// Seed the live fallback from the last settings announcement before the resume
@@ -1667,13 +1669,13 @@ struct TurnModel {
 }
 
 impl TurnModel {
-    fn observe(&mut self, record: &TranscriptRecord) {
+    fn observe(&mut self, record: &TranscriptRecord, line: &str) {
         if record.record_type == "USER_INPUT" {
             self.reply = None;
             if let Some(announced) = extract_model_from_record(record) {
                 self.announced = Some(announced);
             }
-        } else if let Some(reply) = record.reply_model() {
+        } else if let Some(reply) = parser::reply_model_from_line(record, line) {
             self.reply = Some(reply);
         }
     }
@@ -3040,7 +3042,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
     }
 
     #[test]
-    fn read_records_past_cursor_skips_consumed_and_partial_lines() {
+    fn visit_records_past_cursor_skips_consumed_and_partial_lines() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("transcript.jsonl");
         // Two complete lines + a partial (no trailing newline).
@@ -3051,20 +3053,23 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
              {\"step_index\":3,\"source\":\"MODEL\",\"type\":\"RUN_COMMAND\"",
         )
         .unwrap();
-        let (records, cursor) = read_records_past_cursor(&path, 0);
-        assert_eq!(records.len(), 2, "partial third line excluded");
+        let mut steps = Vec::new();
+        let cursor = visit_records_past_cursor(&path, 0, |rec, _| steps.push(rec.step_index));
+        assert_eq!(steps, [0, 2], "partial third line excluded");
         assert_eq!(cursor, 2);
         // Re-read past the new cursor: nothing new (partial still partial).
-        let (more, cursor2) = read_records_past_cursor(&path, cursor);
-        assert!(more.is_empty());
+        let cursor2 = visit_records_past_cursor(&path, cursor, |_, _| {
+            panic!("no new complete records");
+        });
         assert_eq!(cursor2, 2);
     }
 
     #[test]
-    fn read_records_past_cursor_missing_file_returns_cursor_unchanged() {
+    fn visit_records_past_cursor_missing_file_returns_cursor_unchanged() {
         let tmp = TempDir::new().unwrap();
-        let (records, cursor) = read_records_past_cursor(&tmp.path().join("absent.jsonl"), 7);
-        assert!(records.is_empty());
+        let cursor = visit_records_past_cursor(&tmp.path().join("absent.jsonl"), 7, |_, _| {
+            panic!("no file to read");
+        });
         assert_eq!(cursor, 7);
     }
 

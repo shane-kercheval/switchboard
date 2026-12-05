@@ -138,7 +138,7 @@ fn parse_antigravity_transcript_content_with_encoding(
             continue;
         }
         match serde_json::from_str::<TranscriptRecord>(line) {
-            Ok(rec) => recon.ingest(line_number, &rec),
+            Ok(rec) => recon.ingest(line_number, &rec, line),
             Err(e) => recon.warn(line_number, format!("malformed JSON: {e}")),
         }
     }
@@ -264,7 +264,7 @@ impl Reconstruction {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn ingest(&mut self, line_number: usize, rec: &TranscriptRecord) {
+    fn ingest(&mut self, line_number: usize, rec: &TranscriptRecord, line: &str) {
         let ts = self.resolve_timestamp(line_number, rec);
         self.last_ts = ts;
 
@@ -273,7 +273,7 @@ impl Reconstruction {
             // user turn. Boundary is the record type, not `step_index`
             // arithmetic (indices are non-contiguous — internal steps elided).
             self.close_current();
-            self.turn_model.observe(rec);
+            self.turn_model.observe(rec, line);
             if self.first_model.is_none() {
                 self.first_model = self
                     .turn_model
@@ -297,7 +297,7 @@ impl Reconstruction {
             });
             return;
         }
-        self.turn_model.observe(rec);
+        self.turn_model.observe(rec, line);
 
         // Most non-MODEL internal steps carry no user-visible content. Invalid
         // tool calls are the exception: Antigravity records their completion
@@ -667,10 +667,9 @@ mod tests {
     }
 
     #[test]
-    fn per_turn_model_carries_forward_across_unannounced_turns() {
-        // Turn 1 announces a model; turns 2–3 don't → inherit it; turn 4
-        // announces a change → flips. Antigravity emits the
-        // `USER_SETTINGS_CHANGE` sentence only when the model changes.
+    fn per_turn_model_fallback_carries_forward_without_reply_models() {
+        // Without reply models, the first settings announcement covers the
+        // first three turns and the fourth turn uses the new announcement.
         let user_announce = |req: &str, change: &str, ts: &str| {
             format!(
                 r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"{ts}","content":"<USER_REQUEST>\n{req}\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` {change}.</USER_SETTINGS_CHANGE>"}}"#
@@ -720,18 +719,16 @@ mod tests {
                 Some("Gemini 3.5 Flash".to_owned()),
                 Some("Gemini 3.5 Flash".to_owned()),
                 Some("Gemini 3.5 Flash".to_owned()),
-                // "(Thinking)" is part of this model's name, not an effort
-                // level — no longer stripped, and `agy` rejects `--effort` for
-                // it, so there is nothing to split off.
+                // In the announcement, "(Thinking)" is part of the model name.
                 Some("Claude Sonnet 4.6 (Thinking)".to_owned()),
             ]
         );
     }
 
     #[test]
-    fn per_turn_model_is_none_when_never_announced() {
-        // An attached conversation truncated before its first announcement →
-        // no model on the turn, no error.
+    fn per_turn_model_fallback_is_none_without_reply_models_or_announcements() {
+        // Without a reply model or a settings announcement, the turn has no
+        // model to display.
         let content = concat!(
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-05-19T19:00:00Z","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}"#,
             "\n",

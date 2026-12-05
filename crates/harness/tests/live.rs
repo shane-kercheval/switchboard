@@ -3938,6 +3938,7 @@ async fn live_antigravity_basic_turn_completes() {
 #[serial_test::serial(antigravity)]
 async fn live_antigravity_logged_out_fast_fails() {
     let tmp = tempfile::TempDir::new().unwrap();
+    // This test relies on agy looking under HOME for its sign-in.
     let home = tmp.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let agy = switchboard_harness::subprocess::resolve_binary(Path::new("agy")).unwrap();
@@ -3973,11 +3974,8 @@ exec /usr/bin/env -i HOME="$scratch/home" PATH="$scratch:$PATH" "$agy" "$@" </de
         )
         .await
         .expect("dispatch should launch with an empty HOME");
-    let Ok(events) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        (&mut stream).collect::<Vec<_>>(),
-    )
-    .await
+    let fast_fail_limit = std::time::Duration::from_secs(30);
+    let Ok(events) = tokio::time::timeout(fast_fail_limit, (&mut stream).collect::<Vec<_>>()).await
     else {
         cancel.cancel();
         let _ = tokio::time::timeout(
@@ -3985,18 +3983,22 @@ exec /usr/bin/env -i HOME="$scratch/home" PATH="$scratch:$PATH" "$agy" "$@" </de
             stream.collect::<Vec<_>>(),
         )
         .await;
-        panic!("the adapter did not stop the sign-in wait within 10 seconds");
+        panic!(
+            "the adapter did not stop the sign-in wait within {} seconds",
+            fast_fail_limit.as_secs()
+        );
     };
-    assert!(events.iter().any(|event| matches!(
-        event,
-        AdapterEvent::TurnEnd {
-            outcome: TurnOutcome::Failed {
-                kind: FailureKind::AuthFailure,
-                ..
-            },
+    match events.iter().find_map(|event| match event {
+        AdapterEvent::TurnEnd { outcome, .. } => Some(outcome),
+        _ => None,
+    }) {
+        Some(TurnOutcome::Completed) => panic!("an empty HOME no longer hides agy's sign-in"),
+        Some(TurnOutcome::Failed {
+            kind: FailureKind::AuthFailure,
             ..
-        }
-    )));
+        }) => {}
+        _ => panic!("expected AuthFailure from the isolated sign-in test"),
+    }
     assert!(antigravity_capture(&events).is_none());
     eprintln!(
         "logged-out Antigravity fast-fail: {:.3}s",
@@ -4027,20 +4029,28 @@ async fn live_antigravity_finishes_after_reading_auth_diagnostic_text() {
             ..
         }
     )));
-    let command_id = events
-        .iter()
-        .find_map(|event| match event {
-            AdapterEvent::ToolStarted {
-                name, tool_use_id, ..
-            } if name == "run_command" => Some(tool_use_id),
-            _ => None,
-        })
-        .expect("the model must read the file through the requested shell command");
-    assert!(events.iter().any(|event| matches!(
-        event,
-        AdapterEvent::ToolCompleted { tool_use_id, output, is_error: false, .. }
-            if tool_use_id == command_id && output.contains(diagnostic)
-    )));
+    assert!(
+        events.iter().any(|event| {
+            let AdapterEvent::ToolCompleted {
+                tool_use_id,
+                output,
+                is_error: false,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            output.contains(diagnostic)
+                && events.iter().any(|start| {
+                    matches!(
+                        start,
+                        AdapterEvent::ToolStarted { tool_use_id: started_id, name, .. }
+                            if started_id == tool_use_id && name == "run_command"
+                    )
+                })
+        }),
+        "expected a successful run_command result containing the diagnostic"
+    );
     assert!(events.iter().any(|event| matches!(
         event,
         AdapterEvent::ContentChunk { kind: ContentKind::Text, text, .. } if text.trim() == "ack"

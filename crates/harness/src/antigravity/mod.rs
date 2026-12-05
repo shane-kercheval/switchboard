@@ -12,14 +12,12 @@
 //!   the conversation transcript**, because the stream carries no reasoning
 //!   text (probed: `agent_response` events have `text_delta` and `usage`, no
 //!   `thinking`), and because live and hydrated views must reconstruct the same
-//!   text from the same source or they diverge on reopen. The pre-stream
-//!   detectors below remain beneath it as fallbacks: the two failure shapes
-//!   that cannot be probed without destroying developer state (auth, quota) are
-//!   exactly the ones not to cut over blind on, and `stream-json` is young —
-//!   1.1.18 was still fixing a dropped stream that reported a failed turn as a
-//!   clean success. Hence, for the turn's verdict: a stream *failure* is
-//!   authoritative, a stream *success* only corroborates. A single tool step
-//!   is the other way round: the transcript's result settles it, and the
+//!   text from the same source or they diverge on reopen. A sign-in prompt can
+//!   precede any stream verdict, and some quota failures appear only in the
+//!   CLI log. A saved terminal answer can outweigh a failed stream result,
+//!   except when the stream reports a print timeout. A successful stream
+//!   result only corroborates completion. For a tool step, the transcript's
+//!   result settles it, and the
 //!   stream's report is used only when the transcript has none (see
 //!   `AntigravityParserState::close_pending_tools`).
 //! - **The stream is the fallback witness to a failed tool call.** agy 1.1.19
@@ -1932,15 +1930,8 @@ fn extract_rpc_descriptive_tail(detail: &str) -> String {
 /// Build the terminal `TurnOutcome` from the post-exit signals. Pure so the
 /// classification logic is unit-tested without spawning `agy`.
 ///
-/// Precedence: auth fast-fail → ambiguous capture →
-/// stdout `Error:` line → log-derived RPC error → unresumable-with-a-streamed-reply
-/// (required recapture failed) → **transcript terminal answer → Completed** →
-/// output-but-no-answer (adapter failure) → no output (adapter failure). A
-/// concrete stdout `Error:` line wins over a log-derived RPC error (more direct
-/// signal); the log-derived RPC error wins over the diagnostic
-/// "transcript-path-may-have-changed" branch (the RPC error is the real root
-/// cause). `agy` exits 0 universally, so neither the exit code nor a transcript
-/// `status` drives this.
+/// `agy` can exit successfully without producing an answer, so exit status
+/// alone cannot classify a turn. The CLI log can explain an otherwise silent failure.
 ///
 /// **Completed requires a transcript-derived terminal answer** (`saw_terminal_answer`).
 /// stdout is no longer the displayed answer — `agy` replays the whole

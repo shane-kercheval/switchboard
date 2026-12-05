@@ -108,8 +108,6 @@
         }
         continue;
       }
-      // A harness with no quota surface contributes no row rather than an empty
-      // one. Antigravity reports nothing by decision, not by absence.
     }
     return built;
   });

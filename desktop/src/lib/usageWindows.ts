@@ -658,7 +658,8 @@ function antigravityResetMs(value: unknown): number | null {
   if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) {
     return null;
   }
-  const ms = Date.parse(value);
+  // JavaScriptCore rejects a lowercase zone marker even in a valid timestamp.
+  const ms = Date.parse(value.toUpperCase());
   return Number.isFinite(ms) ? ms : null;
 }
 
@@ -672,6 +673,7 @@ export function antigravityAccountWindows(payload: unknown, nowMs: number): Usag
   if (!Array.isArray(groups)) return [];
 
   const windows: UsageWindow[] = [];
+  const seen = new Set<string>();
   for (const group of groups as unknown[]) {
     if (typeof group !== "object" || group === null) continue;
     const { name, buckets } = group as { name?: unknown; buckets?: unknown };
@@ -685,7 +687,7 @@ export function antigravityAccountWindows(payload: unknown, nowMs: number): Usag
         reset_time,
         name: bucketName,
       } = entry as Record<string, unknown>;
-      if (typeof id !== "string" || id.trim() === "") continue;
+      if (typeof id !== "string" || id.trim() === "" || seen.has(id)) continue;
       if (
         typeof remaining_fraction !== "number" ||
         !Number.isFinite(remaining_fraction) ||
@@ -705,6 +707,7 @@ export function antigravityAccountWindows(payload: unknown, nowMs: number): Usag
           ? "Claude/GPT"
           : nonblankName(name);
       if (period === null || pool === null) continue;
+      seen.add(id);
       windows.push({
         key: id,
         label: `${period} · ${pool}`,

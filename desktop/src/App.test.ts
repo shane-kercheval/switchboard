@@ -593,8 +593,6 @@ describe("App", () => {
     await accountUsage._testing.settled();
     const harnessUsage = await import("$lib/state/harnessUsage.svelte");
     await harnessUsage._testing.settled();
-    accountUsage._testing.reset();
-    harnessUsage._testing.reset();
     const idx = await import("$lib/state/index.svelte");
     idx._testing.reset();
     const ws = await import("$lib/state/workspace.svelte");

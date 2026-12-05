@@ -33,9 +33,10 @@ export function requestAccountUsageRefresh(
   trigger: "panel_open" | "turn_end" = "panel_open",
 ): void {
   const slot = slots[harness];
-  slot.pendingAt =
-    performance.now() +
-    (harness === "antigravity" && trigger === "turn_end" ? ANTIGRAVITY_TURN_END_DELAY_MS : 0);
+  const now = performance.now();
+  const delay =
+    harness === "antigravity" && trigger === "turn_end" ? ANTIGRAVITY_TURN_END_DELAY_MS : 0;
+  slot.pendingAt = Math.max(slot.pendingAt ?? now, now + delay);
   startPendingRead(harness, slot);
 }
 

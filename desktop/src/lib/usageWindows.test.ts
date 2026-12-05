@@ -1032,6 +1032,25 @@ describe("the shared usage fixture", () => {
 });
 
 describe("Antigravity meter edge cases", () => {
+  it.each([
+    ["invalid", { remaining_fraction: -1 }],
+    ["expired", { reset_time: "2026-12-04T22:44:00Z" }],
+    ["unused", { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }],
+  ] as const)("keeps the first displayable bucket after an %s copy of its ID", (_, rejected) => {
+    const now = Date.parse("2026-12-04T22:45:00Z");
+    const gemini = { id: "gemini-5h", window: "5h", remaining_fraction: 0.75 };
+    const sibling = { id: "3p-5h", window: "5h", remaining_fraction: 0.5 };
+    const groups = [
+      { buckets: [{ ...gemini, ...rejected }] },
+      { buckets: [gemini] },
+      { buckets: [{ ...gemini, remaining_fraction: 0.1 }, sibling] },
+    ];
+    expect(antigravityAccountWindows({ groups }, now).map((w) => [w.key, w.usedFraction])).toEqual([
+      ["gemini-5h", 0.25],
+      ["3p-5h", 0.5],
+    ]);
+  });
+
   it("keeps named buckets with invalid resets and warns only at exact exhaustion", () => {
     const now = Date.parse("2026-12-04T22:45:00Z");
     const buckets = [

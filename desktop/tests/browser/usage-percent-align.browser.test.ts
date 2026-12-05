@@ -187,3 +187,37 @@ test("the sidebar shows Antigravity's four windows and each harness's refresh ru
       );
   }
 });
+
+test("WebKit shows an upcoming lowercase reset and hides a past lowercase reset", async () => {
+  const reset = (seconds: number): string =>
+    new Date(future(seconds) * 1000).toISOString().toLowerCase();
+  observeUsage("antigravity", {
+    observed_at: new Date().toISOString(),
+    payload: {
+      groups: [
+        {
+          buckets: [
+            {
+              id: "gemini-5h",
+              window: "5h",
+              remaining_fraction: 0.62,
+              reset_time: reset(3 * 3600),
+            },
+            {
+              id: "gemini-weekly",
+              window: "weekly",
+              remaining_fraction: 0.29,
+              reset_time: reset(-3600),
+            },
+          ],
+        },
+      ],
+    },
+  });
+  render(SidebarHost, { projectId: PROJECT_ID, agents: [ALICE] });
+
+  const row = page.getByTestId("harness-usage-antigravity");
+  const upcoming = row.getByTestId("harness-usage-window").filter({ hasText: "5-hour · Gemini" });
+  await expect.element(upcoming.getByText(/^in 3 h$/)).toBeVisible();
+  await expect.element(row.getByText("Weekly · Gemini", { exact: true })).not.toBeInTheDocument();
+});

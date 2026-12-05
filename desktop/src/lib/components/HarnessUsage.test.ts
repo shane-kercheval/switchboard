@@ -893,6 +893,44 @@ describe("Codex account quotas", () => {
 });
 
 describe("Antigravity account meters", () => {
+  it("keeps valid meters on all harnesses when an Antigravity bucket repeats", async () => {
+    const gemini = { id: "gemini-5h", window: "5h", remaining_fraction: 0.75 };
+    usage.observeUsage("antigravity", {
+      payload: {
+        groups: [
+          { buckets: [gemini] },
+          {
+            buckets: [
+              { ...gemini, remaining_fraction: 0.1 },
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5 },
+            ],
+          },
+        ],
+      },
+    });
+    usage.observeUsage("codex", {
+      payload: codexAccount({ codex: codexBucket({ primary: { usedPercent: 12 } }) }),
+    });
+    seedClaude(
+      {
+        status: "allowed",
+        unifiedWindows: { five_hour: { utilization: 0.33, resetsAt: epochFromNow(3600) } },
+      },
+      new Date().toISOString(),
+    );
+
+    render(HarnessUsage);
+    await tick();
+    const agy = within(screen.getByTestId("harness-usage-antigravity"));
+    expect(agy.getAllByTestId("harness-usage-window")).toHaveLength(2);
+    expect(
+      agy.getByText("5-hour · Gemini").closest('[data-testid="harness-usage-window"]'),
+    ).toHaveTextContent("25%");
+    expect(agy.getByText("Weekly · Claude/GPT")).toBeVisible();
+    expect(screen.getByTestId("harness-usage-codex")).toHaveTextContent("12%");
+    expect(screen.getByTestId("harness-usage-claude_code")).toHaveTextContent("33%");
+  });
+
   it("updates from the Antigravity read while the Codex read is held open", async () => {
     let release: () => void = () => {};
     const codex = new Promise<undefined>((resolve) => {

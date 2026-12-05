@@ -23,11 +23,14 @@ beforeEach(() => {
 /// real state rather than a race against the microtask queue.
 function heldRead(command = "read_codex_account_usage"): {
   release: () => void;
+  fail: () => void;
   calls: () => number;
 } {
   let release = (): void => {};
-  const gate = new Promise<void>((resolve) => {
+  let fail = (): void => {};
+  const gate = new Promise<void>((resolve, reject) => {
     release = () => resolve();
+    fail = () => reject(new Error("IPC unavailable"));
   });
   let calls = 0;
   invokeMock.mockImplementation(async (cmd: string) => {
@@ -36,7 +39,7 @@ function heldRead(command = "read_codex_account_usage"): {
     await gate;
     return undefined;
   });
-  return { release, calls: () => calls };
+  return { release, fail, calls: () => calls };
 }
 
 describe("coalescing", () => {
@@ -354,13 +357,64 @@ describe("Antigravity refresh timing", () => {
     expect(read.calls()).toBe(2);
   });
 
-  it("does not delay a panel-open read or a Codex turn-end read", async () => {
-    requestTurnEnd();
-    accountUsage.requestAccountUsageRefresh("codex", "turn_end");
-    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["read_codex_account_usage"]);
+  it("reads immediately when the Antigravity panel opens without a pending refresh", async () => {
     accountUsage.requestAccountUsageRefresh("antigravity");
     expect(count()).toBe(1);
     await vi.advanceTimersByTimeAsync(2000);
     expect(count()).toBe(1);
+  });
+
+  it("keeps the Antigravity deadline on reopen without delaying Codex", async () => {
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(500);
+    accountUsage.requestAccountUsageRefresh("codex", "turn_end");
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["read_codex_account_usage"]);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(count()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(1);
+  });
+
+  it("keeps the deadline on reopen when an active read fails early", async () => {
+    const read = heldRead(agy);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    expect(count()).toBe(1);
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(500);
+    accountUsage.requestAccountUsageRefresh("antigravity");
+    invokeMock.mockResolvedValue(undefined);
+    read.fail();
+    await accountUsage._testing.settled();
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(2);
+  });
+
+  it("cancels an armed timer on reset", async () => {
+    requestTurnEnd();
+    accountUsage._testing.reset();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(0);
+  });
+
+  it("does not retry a failed delayed read until another turn ends", async () => {
+    invokeMock.mockRejectedValueOnce(new Error("IPC unavailable"));
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(count()).toBe(1);
+
+    requestTurnEnd();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(count()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(count()).toBe(2);
   });
 });

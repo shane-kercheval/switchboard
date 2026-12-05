@@ -151,6 +151,18 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - `begin_maintenance` in `desktop/src-tauri/src/commands.rs`, and `finish_orderly_quit` in `desktop/src-tauri/src/lib.rs`.
 - G52 in `docs/harness-behavior.md`, whose quit claim names this exception.
 
+## Quit can leave an account usage read running
+
+**What a user would get.** After confirmed Quit, a quick relaunch would not overlap an account usage read left running by the previous Switchboard process.
+
+**What we know.** Quit stops agent work and the MCP server but does not close admission to window usage reads or wait for all readers to finish. The window can request a refresh while Quit drains turns. A fake child in its own process group continued after its parent exited on macOS. No surviving real CLI process has been observed during Switchboard Quit. In the `agy` 1.5.25 overlap probe, normal usage reads finished within a few seconds.
+
+**Why it waits.** This is an app shutdown gap that already affects Codex window reads and MCP reads. Fixing it crosses both paths and needs a separate lifecycle review.
+
+**A candidate approach.** Stop admitting reads at confirmed Quit, cancel and reap active children before exit, and cover reads that are still waiting for PATH or checking the CLI version. Leave refreshes alone when the window is hidden or the Quit dialog is cancelled. Test with a pending refresh and a stalled fake child.
+
+**Where the detail is.** See `finish_orderly_quit` in `desktop/src-tauri/src/lib.rs`, the account readers in `desktop/src-tauri/src/commands.rs` and `desktop/src-tauri/src/ops/usage.rs`, and the overlap probe in [Harness behavior](harness-behavior.md) §7.4.
+
 ## An agent card does not say it is waiting on a forward an MCP client made
 
 **What a user would get.** When an agent such as an orchestrator calls Switchboard's MCP `forward` tool to send one agent's answer to another, the recipient's card reads "Waiting for" and the source agent's name while the forward waits for that source to finish, as it already does for a forward the user holds in the compose bar.

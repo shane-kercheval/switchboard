@@ -504,12 +504,11 @@ pub enum AdapterEvent {
         /// The model this turn ran on — the live per-turn carrier, mirroring
         /// `spend` (stamped by the adapter, carried through to the frontend).
         /// Per harness: Claude the most-recent `SessionMeta`/`init`; Codex
-        /// the current-turn `turn_context.model` (enrichment re-read); Antigravity
-        /// the carry-forward state. `None` when the harness exposes no model.
+        /// the current-turn `turn_context.model`; Antigravity the latest usable
+        /// reply model, or the carried settings announcement.
         model: Option<String>,
-        /// The reasoning effort this turn ran at — **Codex only**
-        /// (`turn_context.effort`), `None` elsewhere. Live per-turn carrier; the
-        /// reopen counterpart is reconstructed from the session file.
+        /// The reasoning effort reported for this turn. The reopen counterpart
+        /// comes from the session file.
         effort: Option<String>,
         /// Cost-join key: the **final** non-subagent assistant message's
         /// Anthropic `message.id`, which appears identically in the live stream

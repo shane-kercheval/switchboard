@@ -1,0 +1,21 @@
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\none\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Carbon (Low).</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-medium"}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"checking","model":{"id":"bad"},"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"pwd\""}}]}
+{"step_index":4,"source":"MODEL","type":"RUN_COMMAND","status":"DONE","content":"ok","model":"gemini-4-carbon-low"}
+{"step_index":5,"source":"SYSTEM","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-low"}
+{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","model":"  "}
+{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack"}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\ntwo\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high"}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack","model":"gemini-pro-orchestrator-neon"}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nthree\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack","model":[42]}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nfour\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 4 Carbon (Low) to Orchestrator (Neon).</USER_SETTINGS_CHANGE>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack","model":null}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nfive\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack","model":"gemini-future-high-preview"}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nsix\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack","model":"gemini-4-argon-xhigh"}
+{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nseven\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"ack"}

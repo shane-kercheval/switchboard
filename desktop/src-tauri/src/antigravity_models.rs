@@ -456,11 +456,8 @@ async fn dispatch_ack(
 
 /// Dispatches every offered model at every level the table lists for it, and
 /// checks that the turn footer and the reopened history name the model by its
-/// picker label and the level the agent was set to. `agy` announces the pair as
-/// one display name, `Gemini 4 Neon (XHigh)`, and the adapter splits the level
-/// off only when it names a real one, so a level the split does not know, or a
-/// label that drifts from agy's name, shows here. Eleven `ack` turns since
-/// 2026-12-03; every mismatch is collected so one run reports them all.
+/// picker label and level. This checks the labels and levels passed to the
+/// footer, while the CLI model-list test compares the labels independently.
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
 #[serial_test::serial(antigravity)]

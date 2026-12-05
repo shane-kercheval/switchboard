@@ -160,9 +160,8 @@ const FINAL_DRAIN_ATTEMPTS: u32 = 6;
 /// `finished_reason: "print_timeout"`, which `classify_outcome` fails.
 const PRINT_TIMEOUT: &str = "24h";
 
-/// The levels `agy --effort` accepts (`agy --help`). Which of them a model takes
-/// is per model (`desktop/src/lib/antigravityModels.json`); a level missing here
-/// makes its turns show the whole announcement as the model and no effort.
+/// The levels `agy --effort` accepts (`agy --help`). Readback uses this list to
+/// recognize effort suffixes without validating old replies against today's model.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Verify a binary name is on PATH, mapping a miss to `BinaryNotFound`.
@@ -772,17 +771,15 @@ async fn run_producer(ctx: ProducerCtx) {
     let mut parser_state = AntigravityParserState::default();
     let mut stdout_lines = crate::subprocess::PipeLines::new(stdout);
     let mut stdout_buf: Vec<String> = Vec::new();
-    // Seed the carry-forward model from prior turns so an unchanged resume's
-    // live `TurnEnd.model` matches the hydrator (Antigravity re-announces only
-    // on change). This dispatch's drain overwrites it last-wins if this turn
-    // announces a new model.
-    // Announced model plus, where the display name carries one, its effort.
-    let mut model: Option<(String, Option<String>)> = if is_resume {
-        transcript_path
-            .as_deref()
-            .and_then(|p| seed_carry_forward_model(p, cursor))
-    } else {
-        None
+    let mut model = TurnModel {
+        announced: if is_resume {
+            transcript_path
+                .as_deref()
+                .and_then(|p| seed_carry_forward_model(p, cursor))
+        } else {
+            None
+        },
+        reply: None,
     };
     let mut saw_terminal_answer = false;
     let mut saw_stdout_content = false;
@@ -1316,6 +1313,7 @@ async fn run_producer(ctx: ProducerCtx) {
         stderr_signals.first_error(),
         &stderr_tail,
     );
+    let (model, effort) = model.effective();
     let _ = tx.send(AdapterEvent::TurnEnd {
         turn_id,
         outcome,
@@ -1326,26 +1324,15 @@ async fn run_producer(ctx: ProducerCtx) {
         stable_message_id: None,
         first_message_id: None,
         spend: None,
-        // Per-turn model and effort: this dispatch's announcement if any, else
-        // the carry-forward seeded from prior turns on resume — so an unchanged
-        // resume's footer matches the hydrator live, not only on reopen. `None`
-        // only when no announcement has ever appeared (a truncated attach).
-        // Antigravity announces the two as one display name; the effort is
-        // split off only when the parenthetical names a real level, since for
-        // several models it is part of the name (see `split_announced_model`).
-        model: model.as_ref().map(|(name, _)| name.clone()),
-        effort: model.as_ref().and_then(|(_, effort)| effort.clone()),
+        model: model.clone(),
+        effort,
     });
 
-    // Post-terminal SessionMeta (mirrors Codex's enrichment ordering: flows
-    // between TurnEnd and AgentIdle). Model is the dispatch's announcement or
-    // the resume seed; empty only when no announcement has ever appeared — the
-    // reducer's empty-model-keeps-prior rule still covers that edge so the
-    // sidebar isn't blanked. MCP / skills are the display-only registries
-    // loaded at dispatch time.
+    // Post-terminal SessionMeta reports the same effective model as TurnEnd.
+    // Reopen's session summary instead keeps the first settings announcement.
     let _ = tx.send(AdapterEvent::SessionMeta {
         agent_id,
-        model: model.map(|(name, _)| name).unwrap_or_default(),
+        model: model.unwrap_or_default(),
         harness_version,
         inventory: SessionInventory {
             mcp_servers: Some(mcp_servers),
@@ -1371,7 +1358,7 @@ fn drain_transcript(
     turn_id: TurnId,
     parser_state: &mut AntigravityParserState,
     saw_terminal_answer: &mut bool,
-    model: &mut Option<(String, Option<String>)>,
+    model: &mut TurnModel,
     tx: &tokio::sync::mpsc::UnboundedSender<AdapterEvent>,
 ) {
     let full_transcript = paths::is_full_transcript_path(path);
@@ -1381,11 +1368,7 @@ fn drain_transcript(
         if rec.is_terminal_answer() {
             *saw_terminal_answer = true;
         }
-        // Last-wins: a new announcement this turn overwrites the resume seed
-        // (and any earlier announcement in the same drain).
-        if let Some(announced) = extract_model_from_record(rec) {
-            *model = Some(announced);
-        }
+        model.observe(rec);
         let events = if full_transcript {
             record_to_live_events_with_encoding(
                 rec,
@@ -1653,18 +1636,10 @@ fn read_records_past_cursor(path: &Path, cursor: usize) -> (Vec<TranscriptRecord
     (records, total)
 }
 
-/// Seed the live carry-forward model on **resume**: fold `extract_model_from_record`
-/// last-wins over the records that predate this dispatch (the first `cursor`
-/// complete lines — the same boundary [`read_records_past_cursor`] advances
-/// from). Antigravity only re-announces the model when it *changes*, so an
-/// unchanged resume's own records carry no announcement; without this seed the
-/// live `TurnEnd.model` would be `None` until reopen, disagreeing with the
-/// hydrator (which walks the same prefix). Bounding by `cursor` keeps live and
-/// hydrate reading the identical prefix, so they yield byte-identical models.
-/// `None` when no prior announcement exists (e.g. a truncated attach) — which
-/// already matches the hydrator. This dispatch's own drain overwrites it
-/// last-wins if a new announcement appears this turn.
-fn seed_carry_forward_model(path: &Path, cursor: usize) -> Option<(String, Option<String>)> {
+/// Seed the live fallback from the last settings announcement before the resume
+/// cursor, so an unchanged resume has the same fallback as reopen. A reply model
+/// from a previous turn is never a fallback.
+fn seed_carry_forward_model(path: &Path, cursor: usize) -> Option<ModelAndEffort> {
     let content = std::fs::read_to_string(path).ok()?;
     let complete = &content[..=content.rfind('\n')?];
     let mut model = None;
@@ -1681,20 +1656,45 @@ fn seed_carry_forward_model(path: &Path, cursor: usize) -> Option<(String, Optio
     model
 }
 
-/// Best-effort model extraction from a `USER_INPUT` record's
+type ModelAndEffort = (String, Option<String>);
+
+/// A reply observation belongs to one turn. Only settings announcements carry
+/// forward, so an older transcript can still supply a fallback on resume.
+#[derive(Default)]
+struct TurnModel {
+    announced: Option<ModelAndEffort>,
+    reply: Option<ModelAndEffort>,
+}
+
+impl TurnModel {
+    fn observe(&mut self, record: &TranscriptRecord) {
+        if record.record_type == "USER_INPUT" {
+            self.reply = None;
+            if let Some(announced) = extract_model_from_record(record) {
+                self.announced = Some(announced);
+            }
+        } else if let Some(reply) = record.reply_model() {
+            self.reply = Some(reply);
+        }
+    }
+
+    fn effective(&self) -> (Option<String>, Option<String>) {
+        self.reply
+            .as_ref()
+            .or(self.announced.as_ref())
+            .map_or((None, None), |(name, effort)| {
+                (Some(name.clone()), effort.clone())
+            })
+    }
+}
+
+/// Best-effort legacy model extraction from a `USER_INPUT` record's
 /// `<USER_SETTINGS_CHANGE>` envelope, e.g. "...changed setting
 /// `Model Selection` from None to Gemini 3.5 Flash (High). ...".
 ///
-/// **The envelope only appears when the selection changed** — which includes
-/// the first turn of a fresh conversation (None → default is recorded), but
-/// **not** resume turns where the model is unchanged. So the common resume
-/// path yields `None` (empty model), not just parse failures. That's why the
-/// emission path relies on the reducer's empty-model-keeps-prior rule rather
-/// than treating empty as authoritative. This string parse is also fragile
-/// to any rewording/localization of that sentence; it degrades to `None`
-/// (display-only, no dispatch impact). Prefer a structured source if one
-/// ever surfaces.
-fn extract_model_from_record(rec: &TranscriptRecord) -> Option<(String, Option<String>)> {
+/// The envelope appears only when the selection changes, including the first
+/// selection. Rewording or localization can leave the fallback unknown.
+fn extract_model_from_record(rec: &TranscriptRecord) -> Option<ModelAndEffort> {
     if rec.record_type != "USER_INPUT" {
         return None;
     }
@@ -2445,7 +2445,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
         turn_id: TurnId,
         parser_state: AntigravityParserState,
         saw_terminal_answer: bool,
-        model: Option<(String, Option<String>)>,
+        model: TurnModel,
         tx: tokio::sync::mpsc::UnboundedSender<AdapterEvent>,
         rx: tokio::sync::mpsc::UnboundedReceiver<AdapterEvent>,
     }
@@ -2458,7 +2458,7 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
                 turn_id: Uuid::now_v7(),
                 parser_state: AntigravityParserState::default(),
                 saw_terminal_answer: false,
-                model: None,
+                model: TurnModel::default(),
                 tx,
                 rx,
             }

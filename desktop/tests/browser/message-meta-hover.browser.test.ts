@@ -16,7 +16,7 @@ vi.mock("$lib/native", () => ({ copyText: vi.fn(async () => undefined) }));
 
 import { mountTranscript } from "./mount";
 import { registerAgent, resetState, seedTurns } from "./harness";
-import { ALICE, PROJECT_ID, longText, userTurn } from "./fixtures";
+import { ALICE, PROJECT_ID, agentTurn, longText, textItem, userTurn } from "./fixtures";
 
 beforeEach(() => {
   resetState();
@@ -47,4 +47,24 @@ test("clicking Pin does not leave hover-only message metadata visible", async ()
 
   await expect.poll(() => opacity("message-meta-details")).toBe("0");
   await expect.poll(() => opacity("turn-preview-toggle")).toBe("0");
+});
+
+test("hover reveals the completed Antigravity reply's exact model and effort", async () => {
+  const agent = { ...ALICE, harness: "antigravity" as const };
+  await registerAgent(agent);
+  seedTurns(agent.id, [
+    {
+      ...agentTurn({ id: "agent-1", agentId: agent.id, items: [textItem("ack")] }),
+      model: "Gemini 4 Neon",
+      effort: "high",
+    },
+  ]);
+  mountTranscript({ projectId: PROJECT_ID, agents: [agent] });
+
+  await page.getByTestId("turn").hover();
+  await expect.poll(() => opacity("message-meta-details")).toBe("1");
+  await expect
+    .element(page.getByTestId("message-model"))
+    .toHaveTextContent(/^Gemini 4 Neon \(high\)$/);
+  await page.getByTestId("unified-transcript").hover({ position: { x: 4, y: 590 } });
 });

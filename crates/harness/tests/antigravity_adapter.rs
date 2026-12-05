@@ -14,8 +14,9 @@ use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::paths;
 use switchboard_harness::antigravity::{FAKE_AGY_INVOCATIONS_FILE, FAKE_AGY_SCRIPT_FILE};
 use switchboard_harness::{
-    AdapterEvent, AntigravityAdapter, DispatchError, DispatchOptions, FailureKind, HarnessAdapter,
-    SessionInventory, Turn, TurnItem, TurnOutcome, TurnStatus, load_antigravity_transcript,
+    AdapterEvent, AntigravityAdapter, ContentKind, DispatchError, DispatchOptions, FailureKind,
+    HarnessAdapter, SessionInventory, Turn, TurnItem, TurnOutcome, TurnStatus,
+    load_antigravity_transcript,
 };
 use uuid::Uuid;
 
@@ -1545,6 +1546,113 @@ async fn dispatch_session_meta_carries_loaded_registries() {
         AdapterEvent::SessionMeta { inventory, .. } => assert_registries_loaded(inventory),
         other => panic!("expected SessionMeta, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = tempfile::TempDir::new().unwrap();
+    let adapter = AntigravityAdapter::with_binary_and_home(FAKE_AGY, home.path());
+    let mut agent = agy_agent();
+    let uuid = Uuid::new_v4();
+    let mut live = Vec::new();
+    let records: Vec<_> = include_str!("fixtures/antigravity/reply-model.transcript.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let turns = records.chunk_by(|_, next| next["type"] != "USER_INPUT");
+    for (turn, prompt) in turns.zip(["one", "two", "three", "four", "five", "six", "seven"]) {
+        let records: Vec<_> = turn
+            .iter()
+            .map(|record| drip(&record.to_string(), 0))
+            .collect();
+        write_script(
+            cwd.path(),
+            &json!({
+                "conversation_uuid": uuid.to_string(),
+                "records": records,
+                "stream": [init_event(uuid), result_event("success", None)],
+            }),
+        );
+        let events = dispatch(&adapter, &agent, cwd.path(), prompt).await;
+        agent.session_locator = Some(SessionLocator::Uuid(uuid));
+        let (model, effort) = events
+            .iter()
+            .find_map(|event| match event {
+                AdapterEvent::TurnEnd { model, effort, .. } => Some((model, effort)),
+                _ => None,
+            })
+            .expect("TurnEnd");
+        let meta = events
+            .iter()
+            .find_map(|event| match event {
+                AdapterEvent::SessionMeta { model, .. } => Some(model),
+                _ => None,
+            })
+            .expect("SessionMeta");
+        assert_eq!(Some(meta.as_str()), model.as_deref(), "{prompt} live meta");
+        live.push((model.clone(), effort.clone()));
+        assert!(events.iter().any(|event| matches!(
+            event, AdapterEvent::ContentChunk { kind: ContentKind::Text, text, .. } if text == "ack"
+        )), "{prompt} retained answer");
+        if prompt == "one" {
+            assert!(events.iter().any(|event| matches!(
+                event, AdapterEvent::ContentChunk { kind: ContentKind::Thinking, text, .. } if text == "checking"
+            )));
+            assert!(events.iter().any(|event| matches!(
+                event, AdapterEvent::ToolStarted { name, .. } if name == "run_command"
+            )));
+        }
+        assert_eq!(outcome(&events), &TurnOutcome::Completed);
+    }
+
+    let loaded =
+        load_antigravity_transcript(home.path(), cwd.path(), Some(uuid), agent.id).unwrap();
+    let reopened: Vec<_> = loaded
+        .turns
+        .iter()
+        .filter_map(|turn| match turn {
+            Turn::Agent { model, effort, .. } => Some((model.as_deref(), effort.as_deref())),
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        (Some("Gemini 4 Neon"), Some("high")),
+        (Some("Orchestrator (Neon)"), None),
+        (Some("Gemini 4 Carbon"), Some("low")),
+        (Some("Orchestrator (Neon)"), None),
+        (Some("gemini-future-high-preview"), None),
+        (Some("Gemini 4 Argon"), Some("xhigh")),
+        (Some("Orchestrator (Neon)"), None),
+    ];
+    let live: Vec<_> = live
+        .iter()
+        .map(|(model, effort)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(
+        (live.as_slice(), reopened.as_slice()),
+        (expected.as_slice(), expected.as_slice())
+    );
+    assert_eq!(loaded.meta.unwrap().model, "Gemini 4 Carbon");
+    assert_reopened_reply_payload(&loaded.turns);
+}
+
+fn assert_reopened_reply_payload(turns: &[Turn]) {
+    let Turn::Agent { items, .. } = &turns[1] else {
+        panic!("expected first agent turn");
+    };
+    assert!(items.iter().any(|item| matches!(
+        item, TurnItem::Text { kind: ContentKind::Thinking, text } if text == "checking"
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item, TurnItem::Tool { name, is_error: Some(false), .. } if name == "run_command"
+    )));
+    let Turn::Agent { items, .. } = &turns[5] else {
+        panic!("expected third agent turn");
+    };
+    assert!(items.iter().any(|item| matches!(
+        item, TurnItem::Text { kind: ContentKind::Text, text } if text == "ack"
+    )));
 }
 
 /// Wiring seam (hydration): the same loaders feed `merge_meta_with_loaders`, so

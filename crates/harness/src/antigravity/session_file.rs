@@ -9,10 +9,8 @@
 //! sidecar (server-assigned, never `AgentRecord.session_id`, which is always
 //! `None` for Antigravity).
 //!
-//! The reconstruction differs from the live path in one deliberate way: live
-//! dispatch streams the model's final answer over stdout and the transcript
-//! tail skips re-emitting it; hydration has no stdout to replay, so it **does**
-//! emit `PLANNER_RESPONSE.content` as a `Text` item.
+//! Like the live tail, hydration reads the reply text and model from planner
+//! records. The reopened session summary keeps the first settings announcement.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -28,7 +26,7 @@ use crate::transcript::{
 };
 
 use super::parser::TranscriptRecord;
-use super::{extract_model_from_record, paths, user_request_body};
+use super::{TurnModel, paths, user_request_body};
 
 /// Load an Antigravity conversation's transcript into a [`LoadedTranscript`].
 ///
@@ -154,17 +152,8 @@ struct Reconstruction {
     agent_id: AgentId,
     argument_encoding: super::facets::ArgumentEncoding,
     turns: Vec<Turn>,
-    model: Option<String>,
-    /// Running carry-forward model for per-turn stamping. Antigravity announces
-    /// the model (a `USER_SETTINGS_CHANGE` sentence) only on the turn it
-    /// *changes*; unchanged turns inherit the last announced value. Updated
-    /// last-wins on each announcing `USER_INPUT`, stamped on every `Turn::Agent`.
-    /// Distinct from `model` (first-wins, agent-scoped `meta.model`). `None`
-    /// before the first announcement.
-    current_model: Option<String>,
-    /// Carried forward alongside the model: Antigravity folds the effort into
-    /// the announced display name, and re-announces only on change.
-    current_effort: Option<String>,
+    first_model: Option<String>,
+    turn_model: TurnModel,
     current: Option<AgentBuilder>,
     warnings: Vec<ParseWarning>,
     /// Carried forward so a record missing `created_at` inherits the previous
@@ -241,9 +230,8 @@ impl Reconstruction {
             argument_encoding,
             turns: Vec::new(),
             current: None,
-            model: None,
-            current_model: None,
-            current_effort: None,
+            first_model: None,
+            turn_model: TurnModel::default(),
             warnings: Vec::new(),
             last_ts: DateTime::<Utc>::default(),
         }
@@ -285,6 +273,14 @@ impl Reconstruction {
             // user turn. Boundary is the record type, not `step_index`
             // arithmetic (indices are non-contiguous — internal steps elided).
             self.close_current();
+            self.turn_model.observe(rec);
+            if self.first_model.is_none() {
+                self.first_model = self
+                    .turn_model
+                    .announced
+                    .as_ref()
+                    .map(|(model, _)| model.clone());
+            }
             let text = rec
                 .content
                 .as_deref()
@@ -299,18 +295,9 @@ impl Reconstruction {
                 text,
                 source: crate::transcript::UserPromptSource::Unknown,
             });
-            // `close_current()` above already stamped the prior turn with the
-            // old `current_model`; now fold in this turn's announcement (if any)
-            // for the turn that follows. `model` stays first-wins (meta).
-            if let Some((model, effort)) = extract_model_from_record(rec) {
-                if self.model.is_none() {
-                    self.model = Some(model.clone());
-                }
-                self.current_model = Some(model);
-                self.current_effort = effort;
-            }
             return;
         }
+        self.turn_model.observe(rec);
 
         // Most non-MODEL internal steps carry no user-visible content. Invalid
         // tool calls are the exception: Antigravity records their completion
@@ -484,6 +471,7 @@ impl Reconstruction {
         } else {
             TurnStatus::Failed
         };
+        let (model, effort) = self.turn_model.effective();
         self.turns.push(Turn::Agent {
             turn_id: b.turn_id,
             agent_id: b.agent_id,
@@ -492,11 +480,8 @@ impl Reconstruction {
             status,
             items: b.items,
             usage: None,
-            // Per-turn model carried forward from the last announcement (the
-            // model name embeds Antigravity's effort tier, so there's no
-            // separate effort axis).
-            model: self.current_model.clone(),
-            effort: self.current_effort.clone(),
+            model,
+            effort,
             // Antigravity has no cost/overage, no `stable_message_id`, and no
             // native per-turn id at all — so no hydration key. The merge falls
             // back to `turn_id` for keyless turns; it's the one harness never
@@ -513,7 +498,7 @@ impl Reconstruction {
         LoadedTranscript {
             turns: self.turns,
             meta: Some(SessionMetaInfo {
-                model: self.model.unwrap_or_default(),
+                model: self.first_model.unwrap_or_default(),
                 harness_version: String::new(),
                 // Antigravity's transcript carries no inventory; every list
                 // stays `None` so the loaders may fill them.

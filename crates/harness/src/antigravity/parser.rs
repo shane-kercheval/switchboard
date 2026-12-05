@@ -17,7 +17,7 @@
 //!   exit behavior varies by failure shape (timeout and empty prompt exit 1, an
 //!   exactly-a-flag-token prompt exits 2) but the full map is unprobed.
 //! - **the conversation transcript** carries one record per "step": user input,
-//!   model planner responses (with `thinking` + `tool_calls`), and tool
+//!   model planner responses (with `model`, `thinking` and `tool_calls`), and tool
 //!   results (`RUN_COMMAND`, `VIEW_FILE`, other `CortexStep*` types). It
 //!   has no top-level metadata record and no terminal "turn complete"
 //!   record — the conversation UUID lives in the directory name, and the
@@ -63,6 +63,9 @@ pub struct TranscriptRecord {
     pub error: Option<String>,
     #[serde(default)]
     pub thinking: Option<String>,
+    /// A non-string model field must not discard the reply's other fields.
+    #[serde(default)]
+    pub model: Option<Value>,
     #[serde(default)]
     pub tool_calls: Option<Vec<ToolCall>>,
 }
@@ -84,6 +87,27 @@ impl TranscriptRecord {
     /// final answer `content`.
     pub(crate) fn is_planner_response(&self) -> bool {
         self.source == "MODEL" && self.record_type == "PLANNER_RESPONSE"
+    }
+
+    pub(super) fn reply_model(&self) -> Option<super::ModelAndEffort> {
+        if !self.is_planner_response() {
+            return None;
+        }
+        let id = self.model.as_ref()?.as_str()?;
+        if id.trim().is_empty() {
+            return None;
+        }
+        let (id, effort) = id
+            .rsplit_once('-')
+            .filter(|(base, effort)| {
+                !base.trim().is_empty() && super::EFFORT_LEVELS.contains(effort)
+            })
+            .map_or((id, None), |(id, effort)| (id, Some(effort.to_owned())));
+        let label = super::model_catalog::catalog()
+            .ok()
+            .and_then(|catalog| catalog.label(id))
+            .unwrap_or(id);
+        Some((label.to_owned(), effort))
     }
 
     /// A `MODEL` record that is not a planner response is a normal tool result

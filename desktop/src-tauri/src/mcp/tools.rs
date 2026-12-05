@@ -153,10 +153,9 @@ duration_seconds; accepted, rejected, and not_dispatched carry none.";
 const USAGE_NOTE: &str = "\
 carries usage: each harness account's limits as get_usage reports them, without each window's \
 credits and duration_minutes, from the last reading Switchboard holds; the wait reads no \
-account. A Claude reading is as old as the newest Claude reply anywhere in the app. A Codex \
-reading is as old as Switchboard's last account read, which it starts after each Codex turn \
-ends, so it can predate the turn that just finished. Each window's observed_at says. Call \
-get_usage for a fresh Codex reading.";
+account. A Claude reading is as old as the newest Claude reply anywhere in the app. Codex and \
+Antigravity readings can predate the turn that just finished. Each window's observed_at says. \
+Call get_usage to refresh Codex and Antigravity when eligible.";
 
 // --- the catalog ---------------------------------------------------------------
 
@@ -279,15 +278,16 @@ tools! {
          the work at hand. One entry per account the app has a reading for: {harness, \
          observed_at, ordinary_usage_allowed, plan, windows}, each window {key, scope, model, \
          used_fraction (0 to 1), resets_at, duration_minutes, observed_at, is_using_overage, \
-         credits}, fields a reading lacks left out. scope is account (ordinary work on any model) \
-         or model (a reserve for one model or a set, named in model when known): do not read a \
-         reserve's headroom as the allowance governing ordinary work. ordinary_usage_allowed and \
+         credits}, fields a reading lacks left out. scope is account (ordinary work on any model), \
+         model (a reserve for one model or a set), or model_pool (ordinary allowance for the listed \
+         models). The model field names the models when known. A reserve's headroom is not the \
+         ordinary allowance. ordinary_usage_allowed and \
          is_using_overage are observed facts, not permission to incur charges. Freshness: Claude \
          reports its limits only with a reply, so its reading is as old as the newest Claude \
-         reply in the app (each window's observed_at says); Codex is read from the account on \
-         request, unless a reading under a minute old is held or a read failed under a minute \
-         ago, and when the read does not finish in time the newest stored reading is returned \
-         with its own observed_at. Empty when no account has reported.";
+         reply in the app. Switchboard requests Codex and Antigravity readings together when \
+         eligible, skipping any harness with a reading or completed attempt under a minute old. \
+         After at most 45 seconds of waiting it returns the newest reading it holds for each \
+         harness. Each window's observed_at says when it was read. Empty when no account has reported.";
     ReadConversation = "read_conversation" (ReadConversationArgs) [Read, Look]
         "A project's conversation in time order: each message sent (text and recipients), each \
          agent turn's answer text with its send_id and status (complete, running, failed, \
@@ -1398,8 +1398,12 @@ pub async fn call(tool: ToolName, args: JsonObject, cx: &CallContext) -> Result<
         ToolName::GetUsage => {
             parse::<NoArgs>(args)?;
             Reply::plain(
-                &usage::get_usage(Arc::clone(&cx.handle), usage::CODEX_READ_BUDGET, &cx.cancel)
-                    .await?,
+                &usage::get_usage(
+                    Arc::clone(&cx.handle),
+                    usage::ACCOUNT_READ_BUDGET,
+                    &cx.cancel,
+                )
+                .await?,
             )
         }
         ToolName::ReadConversation => {

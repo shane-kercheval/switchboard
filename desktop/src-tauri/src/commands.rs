@@ -20,6 +20,10 @@ use switchboard_dispatcher::{
     EventEmitter, OnBusy, RemoveQueuedMessageError, RemovedQueuedMessage, SendOptions, SendOutcome,
     TurnKind,
 };
+use switchboard_harness::antigravity::account_usage::{
+    AccountUsageError as AntigravityAccountUsageError, AntigravityAccountUsage, UsageResponse,
+    read_usage_response,
+};
 use switchboard_harness::{
     CancelSource, ForwardedBlock, HarnessAdapter, MessageId, TurnOutcome,
     compose_forwarded_message, empty_sources_reason, is_forwardable_text,
@@ -7745,34 +7749,9 @@ pub fn account_usage_log_decision(
     }
 }
 
-/// Whether any agent the user has configured belongs to a harness that can
-/// report its account quota directly.
-///
-/// **Asked of the agents that exist, not of a harness this code already knows.**
-/// The gate's job is to decide whether the account read is warranted at all, and
-/// the honest form of that question is "does the user run a harness with this
-/// capability" — so the predicate is applied to each record's own `harness`
-/// field. Calling `HarnessKind::Codex.supports_account_usage_read()` at a site
-/// that already knows it means Codex would answer a question nobody asked and
-/// leave the predicate decorative.
-///
-/// Without this, a user who runs only Claude agents would still have a `codex`
-/// subprocess spawned on their behalf at startup and after every turn, failing
-/// every time with "binary not found" — work and a log line for a harness they
-/// do not use.
-///
-/// **An unreadable store answers "no".** The alternative is spawning a
-/// subprocess on the strength of a store read that just failed, and the cost of
-/// answering no is one skipped meter refresh: the gate is consulted per read,
-/// not once per session, so the next trigger asks again.
-///
-/// **Deliberately uncached, including on the Codex turn-end path.** Finding a
-/// match short-circuits the remaining projects but still reads a registry from
-/// disk, so this is not free on any call. Caching it would be: a remembered
-/// "no" would suppress the meter for a user who creates their first Codex agent
-/// mid-session, and invalidating correctly costs more machinery than the scan
-/// costs to repeat a handful of times per session.
-fn any_configured_agent_reports_account_usage(state: &AppState) -> bool {
+/// Scan the stored rosters, including inactive projects. A failed store read
+/// is not grounds to spawn a CLI, and caching a miss would hide newly added agents.
+fn any_configured_agent_reports_account_usage(state: &AppState, harness: HarnessKind) -> bool {
     let Ok(entries) = indexed_projects(state) else {
         return false;
     };
@@ -7781,9 +7760,9 @@ fn any_configured_agent_reports_account_usage(state: &AppState) -> bool {
             .store
             .read_project_registry(&entry)
             .is_ok_and(|agents| {
-                agents
-                    .iter()
-                    .any(|agent| agent.harness.supports_account_usage_read())
+                agents.iter().any(|agent| {
+                    agent.harness == harness && agent.harness.supports_account_usage_read()
+                })
             })
     })
 }
@@ -7858,55 +7837,91 @@ async fn read_codex_account_usage_with(
     timeout: std::time::Duration,
     path_ready: impl std::future::Future<Output = PathSource>,
 ) -> Option<switchboard_harness::CodexAccountUsage> {
-    // Mock mode means "this process spawns no harness CLIs". Resolved at
-    // startup beside the adapter choice; this is the one call that would
-    // otherwise bypass it.
-    if !state.spawns_real_harnesses {
+    if !account_usage_ready(state, HarnessKind::Codex, path_ready).await {
         return None;
     }
-    if !any_configured_agent_reports_account_usage(state) {
-        return None;
-    }
-    // **After the gates, before the spawn.** A GUI launch inherits a PATH that
-    // omits nvm, Homebrew and `~/.local/bin`, and the login-shell capture that
-    // recovers it can still be running when this first fires — the usage panel
-    // mounts as soon as a launch opens onto an agent roster. Resolving
-    // `codex` against the provisional PATH finds nothing on an install outside
-    // the fallback's well-known directories, and the completion event re-probes
-    // install status only — nothing asks for a quota again, so the section stays
-    // empty until a turn ends or the panel is reopened.
-    //
-    // The source is deliberately discarded: `Capturing` means the budget expired
-    // and the capture is still running, and proceeding on the fallback is then
-    // the same accepted residual dispatch takes. There is no better answer to be
-    // had by waiting longer.
-    let _ = path_ready.await;
     let outcome = switchboard_harness::read_account_usage(binary, timeout).await;
-    let kind = outcome
-        .as_ref()
-        .err()
-        .map(switchboard_harness::AccountUsageError::kind);
-    let mut last = match state.last_account_usage_failure.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    log_account_usage_outcome(
+        HarnessKind::Codex,
+        &state.last_codex_account_usage_failure,
+        outcome.as_ref().err(),
+        switchboard_harness::AccountUsageError::kind,
+    );
+    outcome.ok()
+}
+
+/// Read Antigravity's account pools without a turn. As for Codex, no new
+/// reading leaves the caller's existing reading untouched.
+pub async fn read_antigravity_account_usage_impl(
+    state: &AppState,
+    binary: &Path,
+    timeout: std::time::Duration,
+) -> Option<AntigravityAccountUsage> {
+    read_antigravity_account_usage_with(
+        state,
+        binary,
+        timeout,
+        switchboard_harness::subprocess::ensure_path_settled(ACCOUNT_USAGE_PATH_WAIT),
+    )
+    .await
+}
+
+async fn read_antigravity_account_usage_with(
+    state: &AppState,
+    binary: &Path,
+    timeout: std::time::Duration,
+    path_ready: impl std::future::Future<Output = PathSource>,
+) -> Option<AntigravityAccountUsage> {
+    if !account_usage_ready(state, HarnessKind::Antigravity, path_ready).await {
+        return None;
+    }
+    let outcome = read_usage_response(binary, timeout)
+        .await
+        .and_then(UsageResponse::into_usage);
+    log_account_usage_outcome(
+        HarnessKind::Antigravity,
+        &state.last_antigravity_account_usage_failure,
+        outcome.as_ref().err(),
+        AntigravityAccountUsageError::kind,
+    );
+    outcome.ok()
+}
+
+async fn account_usage_ready(
+    state: &AppState,
+    harness: HarnessKind,
+    path_ready: impl std::future::Future<Output = PathSource>,
+) -> bool {
+    if !state.spawns_real_harnesses || !any_configured_agent_reports_account_usage(state, harness) {
+        return false;
+    }
+
+    // A GUI launch can miss installs on the login-shell PATH until capture
+    // settles. If the wait expires, proceed on the fallback PATH like dispatch.
+    let _ = path_ready.await;
+    true
+}
+
+fn log_account_usage_outcome<E: std::fmt::Display>(
+    harness: HarnessKind,
+    last_failure: &Mutex<Option<&'static str>>,
+    error: Option<&E>,
+    kind_of: impl FnOnce(&E) -> &'static str,
+) {
+    let mut last = lock(last_failure);
+    let kind = error.map(kind_of);
     match account_usage_log_decision(*last, kind) {
-        // The full message rides along; only the *key* is the kind.
         Some(AccountUsageLog::Failure) => {
-            let reason = outcome
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            tracing::warn!(kind = kind.unwrap_or_default(), %reason, "codex account usage read produced no reading");
+            if let Some(reason) = error {
+                tracing::warn!(?harness, kind = kind.unwrap_or_default(), %reason, "account usage read produced no reading");
+            }
         }
         Some(AccountUsageLog::Recovery) => {
-            tracing::info!("codex account usage read recovered");
+            tracing::info!(?harness, "account usage read recovered");
         }
         None => {}
     }
     *last = kind;
-    outcome.ok()
 }
 
 /// Install status of a harness CLI, for the getting-started surface.
@@ -8182,6 +8197,8 @@ pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, AppError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -13330,7 +13347,7 @@ mod tests {
         // that skipped the read entirely would also return `None`, and the
         // point here is that the read *ran* and its failure collapsed.
         assert_eq!(
-            *state.last_account_usage_failure.lock().unwrap(),
+            *state.last_codex_account_usage_failure.lock().unwrap(),
             Some("binary-not-found")
         );
     }
@@ -13351,6 +13368,91 @@ mod tests {
         )
         .await;
         assert!(reading.is_none());
+    }
+
+    #[tokio::test]
+    async fn antigravity_mock_mode_and_antigravity_only_rosters_gate_reads_before_path() {
+        let (_tmp, state) = account_usage_state(HarnessKind::Antigravity);
+        let never_ready = || async { panic!("an ineligible read must not wait on PATH") };
+        let timeout = std::time::Duration::from_secs(5);
+        assert!(
+            read_antigravity_account_usage_with(&state, Path::new("agy"), timeout, never_ready())
+                .await
+                .is_none()
+        );
+        let state = state.with_real_harnesses(true);
+        assert!(
+            read_codex_account_usage_with(&state, Path::new("codex"), timeout, never_ready())
+                .await
+                .is_none()
+        );
+        assert!(lock(&state.last_codex_account_usage_failure).is_none());
+        assert!(lock(&state.last_antigravity_account_usage_failure).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_usage_failures_and_recoveries_are_independent_per_harness() {
+        let (_tmp, state) = account_usage_state(HarnessKind::Antigravity);
+        create_agent_impl(
+            &state,
+            "codex",
+            HarnessKind::Codex,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        let state = state.with_real_harnesses(true);
+        let dir = TempDir::new().unwrap();
+        let codex = dir.path().join("codex");
+        let agy = dir.path().join("agy");
+        let write_cli = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        let read_codex = || read_codex_account_usage_with(&state, &codex, timeout, path_settled());
+        let read_agy =
+            || read_antigravity_account_usage_with(&state, &agy, timeout, path_settled());
+        let failures = || {
+            (
+                *lock(&state.last_codex_account_usage_failure),
+                *lock(&state.last_antigravity_account_usage_failure),
+            )
+        };
+        write_cli(&agy, "echo 1.5.21");
+        assert!(read_codex().await.is_none());
+        assert_eq!(failures(), (Some("binary-not-found"), None));
+        assert!(read_agy().await.is_none());
+        assert_eq!(
+            failures(),
+            (Some("binary-not-found"), Some("unsupported-version"))
+        );
+        assert!(read_codex().await.is_none());
+        assert!(read_agy().await.is_none());
+        assert_eq!(
+            failures(),
+            (Some("binary-not-found"), Some("unsupported-version"))
+        );
+        write_cli(
+            &agy,
+            r#"case "$*" in
+                --version) echo 1.5.22;;
+                'usage --json') echo '{"command":{"data":{"groups":[]}}}';;
+                *) exit 2;;
+            esac"#,
+        );
+        assert!(read_agy().await.is_some());
+        assert_eq!(failures(), (Some("binary-not-found"), None));
+        assert!(read_codex().await.is_none());
+        write_cli(
+            &codex,
+            r#"read -r init
+printf '%s\n' '{"id":0,"result":{}}'
+read -r request
+printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
+        );
+        assert!(read_codex().await.is_some());
+        assert_eq!(failures(), (None, None));
     }
 
     #[test]
@@ -13412,7 +13514,7 @@ mod tests {
             )
             .await;
         }
-        let last = *state.last_account_usage_failure.lock().unwrap();
+        let last = *state.last_codex_account_usage_failure.lock().unwrap();
         assert_eq!(last, Some("binary-not-found"));
     }
 
@@ -13466,7 +13568,7 @@ mod tests {
         .await;
 
         assert!(reading.is_none());
-        let kind = *state.last_account_usage_failure.lock().unwrap();
+        let kind = *state.last_codex_account_usage_failure.lock().unwrap();
         assert_ne!(
             kind,
             Some("binary-not-found"),
@@ -13497,7 +13599,10 @@ mod tests {
         // No read ran, so there is no failure to remember. This is what
         // separates "skipped" from "ran and failed"; without it the assertion
         // above is satisfied by either.
-        assert_eq!(*state.last_account_usage_failure.lock().unwrap(), None);
+        assert_eq!(
+            *state.last_codex_account_usage_failure.lock().unwrap(),
+            None
+        );
     }
 
     #[test]

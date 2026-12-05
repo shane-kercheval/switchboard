@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use switchboard_core::{AgentId, AgentRecord, Project, ProjectId, SendId, Store};
 use switchboard_dispatcher::{Dispatcher, EventEmitter};
+use switchboard_harness::antigravity::account_usage::AntigravityAccountUsage;
 use switchboard_harness::{CodexConfigSources, HarnessAdapter, OwnMcpServer};
 use switchboard_prompts::PromptService;
 use switchboard_workflow::WorkflowStepInfo;
@@ -22,7 +23,7 @@ use crate::ops::context::ContextStore;
 use crate::ops::desktop_sync::{DesktopSync, NoopDesktopSync};
 use crate::ops::handle::AppStateHandle;
 use crate::ops::ledger::{OpsLedgerEmitter, SendLedger};
-use crate::ops::usage::CodexUsageReader;
+use crate::ops::usage::{AccountUsageReader, ReadFuture};
 use crate::preferences::{self, Preferences};
 use crate::wake_lock::WakeLock;
 use crate::workspace::{self, Workspace};
@@ -663,28 +664,41 @@ pub struct AppState {
     /// indefinitely and bury the transient failures that actually mean
     /// something. `None` is "nothing has failed since startup", which is why
     /// recovery logs too.
-    pub last_account_usage_failure: Mutex<Option<&'static str>>,
+    pub last_codex_account_usage_failure: Mutex<Option<&'static str>>,
+    pub last_antigravity_account_usage_failure: Mutex<Option<&'static str>>,
 
     /// Each agent's context fullness as the read tier reports it, fed by the
     /// emitter decorator and by every transcript parse (`ops::context`).
     pub context: Arc<ContextStore>,
-    /// Agent access's own Codex account reads, one in flight, never written
-    /// to `harness_usage` (`ops::usage`).
-    pub codex_usage_reader: Arc<CodexUsageReader>,
+    /// Agent access's account reads, one in flight per harness, never written
+    /// to `harness_usage`.
+    pub codex_usage_reader: Arc<AccountUsageReader<switchboard_harness::CodexAccountUsage>>,
+    pub antigravity_usage_reader: Arc<AccountUsageReader<AntigravityAccountUsage>>,
 }
 
 /// The production Codex account read, the same one the window's meter refreshes
 /// with: `codex` resolved on the login-shell PATH, under the read's own bound.
 fn production_codex_read(
     handle: Arc<dyn AppStateHandle>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Option<switchboard_harness::CodexAccountUsage>> + Send>,
-> {
+) -> ReadFuture<switchboard_harness::CodexAccountUsage> {
     Box::pin(async move {
         crate::commands::read_codex_account_usage_impl(
             handle.app_state(),
             std::path::Path::new("codex"),
             switchboard_harness::ACCOUNT_USAGE_TIMEOUT,
+        )
+        .await
+    })
+}
+
+fn production_antigravity_read(
+    handle: Arc<dyn AppStateHandle>,
+) -> ReadFuture<AntigravityAccountUsage> {
+    Box::pin(async move {
+        crate::commands::read_antigravity_account_usage_impl(
+            handle.app_state(),
+            std::path::Path::new("agy"),
+            switchboard_harness::antigravity::account_usage::ACCOUNT_USAGE_TIMEOUT,
         )
         .await
     })
@@ -769,9 +783,13 @@ impl AppState {
             spawns_real_harnesses: false,
             codex_binary: PathBuf::from("codex"),
             codex_config_sources: CodexConfigSources::from_env(),
-            last_account_usage_failure: Mutex::new(None),
+            last_codex_account_usage_failure: Mutex::new(None),
+            last_antigravity_account_usage_failure: Mutex::new(None),
             context,
-            codex_usage_reader: Arc::new(CodexUsageReader::new(Arc::new(production_codex_read))),
+            codex_usage_reader: Arc::new(AccountUsageReader::new(Arc::new(production_codex_read))),
+            antigravity_usage_reader: Arc::new(AccountUsageReader::new(Arc::new(
+                production_antigravity_read,
+            ))),
         }
     }
 

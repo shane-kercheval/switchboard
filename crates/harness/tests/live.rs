@@ -3638,6 +3638,79 @@ fn antigravity_capture(events: &[AdapterEvent]) -> Option<Uuid> {
 }
 
 #[tokio::test]
+#[ignore = "requires agy 1.5.22+ authenticated with a subscription — run with: make test-live-antigravity"]
+#[serial_test::serial(antigravity)]
+async fn live_antigravity_reads_account_usage() {
+    let response = switchboard_harness::antigravity::account_usage::read_usage_response(
+        Path::new("agy"),
+        switchboard_harness::antigravity::account_usage::ACCOUNT_USAGE_TIMEOUT,
+    )
+    .await
+    .expect("the authenticated CLI must answer agy usage --json");
+    assert!(
+        response.raw()["num_turns"].as_u64() == Some(0),
+        "usage must start no turn"
+    );
+    assert!(
+        response.raw()["conversation_id"].as_str() == Some(""),
+        "usage must create no conversation"
+    );
+    let usage = response
+        .into_usage()
+        .expect("command.data.groups must be an array");
+    assert!(
+        !usage.groups.is_empty(),
+        "the subscription must report a pool"
+    );
+    for group in &usage.groups {
+        assert!(
+            group["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        );
+        let membership = group["description"]
+            .as_str()
+            .and_then(|description| description.strip_prefix("Models within this group: "));
+        assert!(membership.is_some_and(|models| !models.trim().is_empty()));
+        let buckets = group["buckets"]
+            .as_array()
+            .expect("a pool must carry buckets");
+        assert!(!buckets.is_empty(), "a pool must carry at least one window");
+        for bucket in buckets {
+            assert!(
+                bucket["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+            );
+            assert!(
+                bucket["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty())
+            );
+            assert!(matches!(bucket["window"].as_str(), Some("5h" | "weekly")));
+            assert!(
+                bucket["remaining_fraction"]
+                    .as_f64()
+                    .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
+            );
+            let reset = bucket["reset_time"]
+                .as_str()
+                .expect("reset_time must be a string");
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
+                "reset_time must be RFC 3339"
+            );
+        }
+    }
+    let stored = serde_json::to_value(usage).unwrap();
+    assert!(
+        stored
+            .as_object()
+            .is_some_and(|object| object.len() == 1 && object.contains_key("groups"))
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires agy authenticated (run `agy`) — run with: make test-live"]
 #[serial_test::serial(antigravity)]
 async fn live_antigravity_basic_turn_completes() {

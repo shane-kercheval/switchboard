@@ -131,7 +131,8 @@ fn run_login_shell_path(cancel: &Arc<std::sync::atomic::AtomicBool>) -> Option<S
             return None;
         }
     };
-    let parsed = parse_sentinel_path(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed = parse_sentinel_path(&stdout);
     if parsed.is_none() {
         // The shell ran but its output carried no sentinels. Overwhelmingly a
         // startup file that exits early, replaces the shell (`exec`), or eats
@@ -142,7 +143,7 @@ fn run_login_shell_path(cancel: &Arc<std::sync::atomic::AtomicBool>) -> Option<S
             %shell_path,
             exit_status = ?output.success,
             captured_bytes = output.stdout.len(),
-            tail = %output.stdout.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>(),
+            tail = %stdout.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>(),
             "login-shell ran but printed no PATH sentinels"
         );
     }
@@ -190,8 +191,14 @@ pub const fn capture_attempt_budget() -> Duration {
 /// capping from the front would discard exactly the answer — turning a chatty
 /// profile into a capture failure. Reading always continues to EOF regardless,
 /// because stopping would close the read end and `SIGPIPE` the child mid-startup.
-#[cfg(unix)]
 const MAX_CAPTURED_OUTPUT: usize = 256 * 1024;
+
+#[cfg(unix)]
+#[derive(Default)]
+struct StdoutTail {
+    bytes: VecDeque<u8>,
+    exceeded_cap: bool,
+}
 
 /// A bounded command's result: the retained tail of stdout, plus what we could
 /// learn about how it exited.
@@ -209,11 +216,12 @@ const MAX_CAPTURED_OUTPUT: usize = 256 * 1024;
 /// `SIG_IGN` (GUI frameworks do) has the kernel auto-reap, and `waitpid` then
 /// returns `ECHILD` for a command that ran perfectly. The output is still valid
 /// and is still returned; only the verdict is unknown.
-#[cfg(unix)]
 #[derive(Debug)]
-struct BoundedOutput {
-    stdout: String,
-    success: Option<bool>,
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub success: Option<bool>,
+    pub exceeded_cap: bool,
+    pub reached_eof: bool,
 }
 
 /// Run a command to completion with a hard time bound. Fails only when the
@@ -259,7 +267,7 @@ impl std::fmt::Display for BoundedFailure {
 }
 
 #[cfg(unix)]
-fn run_bounded(
+pub(crate) fn run_bounded(
     command: std::process::Command,
     timeout: Duration,
 ) -> Result<BoundedOutput, BoundedFailure> {
@@ -306,8 +314,8 @@ fn run_bounded_cancellable(
     // ever arrives. A channel carrying the data would either be unbounded (the
     // memory problem) or block the reader (the pipe-fill problem) — sharing a
     // bounded buffer is neither.
-    let tail = Arc::new(Mutex::new(VecDeque::<u8>::new()));
-    let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+    let tail = Arc::new(Mutex::new(StdoutTail::default()));
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel();
     spawn_stdout_reader(
         stdout,
         Arc::clone(&tail),
@@ -348,11 +356,13 @@ fn run_bounded_cancellable(
     // in the background inherited the write end — so waiting on EOF outright can
     // block forever. Signalling the group instead would be racy at this point:
     // the child has been reaped, so its PID no longer reliably names the group.
-    let _ = eof_rx.recv_timeout(READ_DRAIN_GRACE);
-    let bytes: Vec<u8> = lock_cache_or_recover(&tail).iter().copied().collect();
+    let reached_eof = eof_rx.recv_timeout(READ_DRAIN_GRACE) == Ok(true);
+    let tail = lock_cache_or_recover(&tail);
     Ok(BoundedOutput {
-        stdout: String::from_utf8_lossy(&bytes).into_owned(),
+        stdout: tail.bytes.iter().copied().collect(),
         success,
+        exceeded_cap: tail.exceeded_cap,
+        reached_eof,
     })
 }
 
@@ -407,9 +417,9 @@ fn interpret_wait(result: std::io::Result<Option<std::process::ExitStatus>>) -> 
 #[cfg(unix)]
 fn spawn_stdout_reader(
     stdout: std::process::ChildStdout,
-    tail: Arc<Mutex<VecDeque<u8>>>,
+    tail: Arc<Mutex<StdoutTail>>,
     deadline_after: Duration,
-    eof_tx: std::sync::mpsc::Sender<()>,
+    eof_tx: std::sync::mpsc::Sender<bool>,
 ) {
     use std::io::Read as _;
 
@@ -425,21 +435,22 @@ fn spawn_stdout_reader(
         }
         let deadline = std::time::Instant::now() + deadline_after;
         let mut chunk = [0_u8; 8192];
-        loop {
+        let reached_eof = loop {
             // Checked every iteration, not only when a read would block. A
             // descendant that keeps *writing* never yields `WouldBlock`, so a
             // deadline consulted solely on that arm is never consulted at all and
             // the thread outlives `run_bounded` indefinitely.
             if std::time::Instant::now() >= deadline {
-                break;
+                break false;
             }
             match stdout.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break true,
                 Ok(read) => {
                     if let Ok(mut buf) = tail.lock() {
-                        buf.extend(&chunk[..read]);
-                        let excess = buf.len().saturating_sub(MAX_CAPTURED_OUTPUT);
-                        buf.drain(..excess);
+                        let excess = (buf.bytes.len() + read).saturating_sub(MAX_CAPTURED_OUTPUT);
+                        buf.exceeded_cap |= excess > 0;
+                        buf.bytes.drain(..excess);
+                        buf.bytes.extend(&chunk[..read]);
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -449,30 +460,29 @@ fn spawn_stdout_reader(
                 // one silently truncates the output — and the value we want is at
                 // the tail, so a truncated read is a failed capture.
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(_) => break false,
             }
-        }
-        let _ = eof_tx.send(());
+        };
+        let _ = eof_tx.send(reached_eof);
     });
 }
 
 #[cfg(not(unix))]
-struct BoundedOutput {
-    stdout: String,
-    success: Option<bool>,
-}
-
-#[cfg(not(unix))]
-fn run_bounded(
+pub(crate) fn run_bounded(
     mut command: std::process::Command,
     _timeout: Duration,
 ) -> Result<BoundedOutput, BoundedFailure> {
     let output = command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
         .map_err(|err| BoundedFailure::Spawn(err.to_string()))?;
+    let excess = output.stdout.len().saturating_sub(MAX_CAPTURED_OUTPUT);
     Ok(BoundedOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stdout: output.stdout[excess..].to_vec(),
         success: Some(output.status.success()),
+        exceeded_cap: excess > 0,
+        reached_eof: true,
     })
 }
 
@@ -915,7 +925,7 @@ impl Drop for CaptureGuard {
 /// PATH consumer — including turn dispatch — for the whole timeout. Callers that
 /// need the final answer use [`await_capture`] or [`ensure_path_settled`].
 #[cfg(target_os = "macos")]
-fn resolved_path() -> String {
+pub(crate) fn resolved_path() -> String {
     let mut cache = lock_path_cache();
     if let CaptureState::Resolved { path } = &cache.state {
         return path.clone();
@@ -1307,15 +1317,22 @@ pub fn fetch_version_in(
     cwd: Option<&Path>,
 ) -> Result<Option<String>, VersionNotStarted> {
     let resolved = resolve_binary(binary).map_err(|_| VersionNotStarted)?;
-    let mut command = std::process::Command::new(&resolved);
+    match fetch_resolved_version(&resolved, cwd, VERSION_PROBE_TIMEOUT) {
+        Ok(version) => Ok(version),
+        Err(BoundedFailure::Spawn(_)) => Err(VersionNotStarted),
+        Err(BoundedFailure::TimedOut | BoundedFailure::Cancelled) => Ok(None),
+    }
+}
+
+pub(crate) fn fetch_resolved_version(
+    resolved: &Path,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<Option<String>, BoundedFailure> {
+    let mut command = resolved_command(resolved);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    // Same PATH augmentation as a dispatched turn: a `--version` that shells
-    // out (or is an env-shebang script) must resolve its interpreter/tools the
-    // way a real turn would, so the displayed version matches what runs.
-    #[cfg(target_os = "macos")]
-    command.env("PATH", resolved_path());
     command.arg("--version");
     // Bounded like the PATH capture: this runs on a blocking pool thread, and a
     // `--version` that hangs (a wedged CLI, a stalled network check in a wrapper
@@ -1325,22 +1342,28 @@ pub fn fetch_version_in(
     // An *unknown* verdict is accepted rather than rejected — the command ran and
     // produced output, and `parse_cli_version` rejects anything that isn't a
     // version string, so the parse is the real gate in that case.
-    let output = match run_bounded(command, VERSION_PROBE_TIMEOUT) {
-        Ok(output) => output,
-        Err(BoundedFailure::Spawn(_)) => return Err(VersionNotStarted),
-        Err(BoundedFailure::TimedOut | BoundedFailure::Cancelled) => return Ok(None),
-    };
+    let output = run_bounded(command, timeout)?;
     if output.success == Some(false) {
         return Ok(None);
     }
-    let line = output.stdout.lines().next().unwrap_or("").trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().unwrap_or("").trim().to_owned();
     Ok((!line.is_empty()).then_some(line))
+}
+
+/// Spawn a resolved binary with the same PATH its dispatched turns use.
+pub(crate) fn resolved_command(resolved: &Path) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(resolved);
+    #[cfg(target_os = "macos")]
+    command.env("PATH", resolved_path());
+    command
 }
 
 /// Time bound for a `<binary> --version` probe. Far tighter than the PATH
 /// capture: printing a version string is local work with no startup files to
 /// source, so anything this slow is wedged rather than busy.
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Drain a child's stderr stream into a bounded tail buffer.
 ///
@@ -1858,6 +1881,24 @@ const GROUP_EXIT_POLL: Duration = Duration::from_millis(20);
 #[cfg(unix)]
 fn killpg_signal(pgid: nix::unistd::Pid, signal: nix::sys::signal::Signal) {
     let _ = nix::sys::signal::killpg(pgid, signal);
+}
+
+/// Serializes the tests that drive the real global PATH cache. They share
+/// one process-wide static, and an invalidation from one test supersedes a
+/// capture another is waiting on — so running them concurrently tests the
+/// harness, not the code.
+///
+/// A `tokio` mutex rather than a `std` one because the async cases must hold
+/// exclusion *across* an await (they invalidate, then wait for the capture);
+/// a `std` guard held over an await is both a lint error and a genuine
+/// deadlock risk. Sync cases take it with `blocking_lock`, which is valid
+/// because a plain `#[test]` is not inside a runtime.
+#[cfg(all(test, target_os = "macos"))]
+static PATH_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn serialized_path_cache_test() -> tokio::sync::MutexGuard<'static, ()> {
+    PATH_CACHE_TEST_LOCK.blocking_lock()
 }
 
 #[cfg(test)]
@@ -2391,9 +2432,11 @@ mod tests {
         // And it retains the *tail*: a login shell prints the value we want last,
         // so capping from the front would discard exactly the answer.
         assert!(
-            output.stdout.trim_end().ends_with("TAIL_MARKER"),
+            String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .ends_with("TAIL_MARKER"),
             "expected the tail to survive truncation, got: {:?}",
-            &output.stdout[output.stdout.len().saturating_sub(80)..]
+            String::from_utf8_lossy(&output.stdout[output.stdout.len().saturating_sub(80)..])
         );
     }
 
@@ -2481,12 +2524,14 @@ mod tests {
         // not be treated as failure — under an auto-reaping host every version
         // would silently disappear from the CLI list.
         let output = BoundedOutput {
-            stdout: "2.1.220 (Claude Code)".to_owned(),
+            stdout: b"2.1.220 (Claude Code)".to_vec(),
             success: None,
+            exceeded_cap: false,
+            reached_eof: true,
         };
         assert!(output.success != Some(false));
         assert_eq!(
-            parse_cli_version(&output.stdout).as_deref(),
+            parse_cli_version(&String::from_utf8_lossy(&output.stdout)).as_deref(),
             Some("2.1.220"),
             "the parse is the real gate when the verdict is unknown"
         );
@@ -2536,7 +2581,7 @@ mod tests {
 
         let output = run_bounded(command, Duration::from_secs(10)).expect("should complete");
 
-        assert_eq!(output.stdout, "hello");
+        assert_eq!(output.stdout, b"hello");
         assert_eq!(output.success, Some(false));
     }
 
@@ -2639,24 +2684,6 @@ mod tests {
         let expected = resolved_path();
         let output = command.output().await.expect("sh should run");
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
-    }
-
-    /// Serializes the tests that drive the real global PATH cache. They share
-    /// one process-wide static, and an invalidation from one test supersedes a
-    /// capture another is waiting on — so running them concurrently tests the
-    /// harness, not the code.
-    ///
-    /// A `tokio` mutex rather than a `std` one because the async cases must hold
-    /// exclusion *across* an await (they invalidate, then wait for the capture);
-    /// a `std` guard held over an await is both a lint error and a genuine
-    /// deadlock risk. Sync cases take it with `blocking_lock`, which is valid
-    /// because a plain `#[test]` is not inside a runtime.
-    #[cfg(target_os = "macos")]
-    static PATH_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[cfg(target_os = "macos")]
-    fn serialized_path_cache_test() -> tokio::sync::MutexGuard<'static, ()> {
-        PATH_CACHE_TEST_LOCK.blocking_lock()
     }
 
     /// Whether the developer's real login shell can run the capture from a

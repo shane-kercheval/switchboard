@@ -16,6 +16,7 @@ use rmcp::{ClientHandler, ServiceExt};
 use serde_json::{Value, json};
 use switchboard_core::{AgentId, ProjectId, SendId};
 use switchboard_harness::HarnessAdapter as _;
+use switchboard_harness::antigravity::account_usage::AntigravityAccountUsage;
 use switchboard_prompts::{InMemorySecretStore, SecretStore};
 use tokio::sync::Notify;
 
@@ -128,6 +129,57 @@ async fn send_in_process(env: &TestEnv, project_id: ProjectId, agent_id: AgentId
     .await
     .unwrap()
     .send_id
+}
+
+#[tokio::test]
+async fn a_pending_account_read_does_not_hold_other_mcp_tools_or_finished_waits() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "worker");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    env.state.antigravity_usage_reader.set_read(Arc::new({
+        let (entered, release, reads) = (entered.clone(), release.clone(), reads.clone());
+        move |_| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Some(AntigravityAccountUsage {
+                    groups: vec![json!({ "buckets": [{
+                        "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75,
+                    }] })],
+                })
+            })
+        }
+    }));
+    let (listener, url) = serve(&env).await;
+    let client = connect(&url, TOKEN).await;
+    let check_while_pending = async {
+        entered.notified().await;
+        let projects = ok(&client, "list_projects", json!({})).await;
+        assert_eq!(uuid(&projects[0]["id"]), project_id);
+        let waited = ok(
+            &client,
+            "wait_agent",
+            json!({ "project_id": project_id, "agent_id": agent_id, "timeout_seconds": 0 }),
+        )
+        .await;
+        assert_eq!(waited["status"], "idle");
+        assert_eq!(waited["usage"], json!([]));
+        release.notify_one();
+    };
+    let (reading, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(ok(&client, "get_usage", json!({})), check_while_pending)
+    })
+    .await
+    .expect("unrelated tools and finished waits must not wait on the account reader");
+    assert_eq!(reading[0]["windows"][0]["scope"], "model_pool");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    client.cancel().await.unwrap();
+    listener.stop().await;
 }
 
 #[tokio::test]

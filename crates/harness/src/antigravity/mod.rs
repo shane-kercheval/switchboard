@@ -68,6 +68,7 @@
 //!
 //! Ground-truth reference: `docs/research/archive/antigravity-cli-observed.md`.
 
+pub mod account_usage;
 #[cfg(target_os = "macos")]
 mod command_shells;
 pub mod config;

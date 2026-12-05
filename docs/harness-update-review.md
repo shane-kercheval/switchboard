@@ -94,10 +94,12 @@ Two further cautions this review earned the hard way. **`agy` auto-updates mid-r
 
 **How to re-probe: run `make test-live-antigravity`.** The `live_antigravity_*` suite now covers the checklist this section used to spell out by hand — a normal turn still writing a parseable `transcript.jsonl` with a terminal `PLANNER_RESPONSE`, the stream's `init`/`result` shapes, resume, cancel, tool call/result pairing, dash- and slash-shaped prompts, and attachment reads inside and outside the cwd. Read the list of test names as the checklist; a green suite is the re-probe.
 
-Two things the suite does **not** cover, so check them by hand:
+Check these separately from the suite:
 
 - **The auth-failure line**, which the suite can't reach without logging out. To reach `agy`'s logged-out path without signing out, run `agy -p "Reply with only the word ack." --output-format stream-json < /dev/null` with `HOME` set to a new empty folder and, first on `PATH`, a folder holding an `open` script that only exits 0, so no browser opens. At 1.5.24 the line arrived on **stderr** (`harness-behavior.md` §1.3). The adapter checks both stdout and stderr, so what matters is that the line still matches `is_auth_failure_line`; if it doesn't, the force-kill never fires and the turn waits out `agy`'s 60-second sign-in wait before it fails. The command takes those 60 seconds: `agy` ignores SIGALRM, so a `perl -e 'alarm 20; exec …'` wrapper does not cut it short.
 - **The quota / `RESOURCE_EXHAUSTED` message**, which can't be forced on demand. If the CLI-log line's shape moves, `scan_agy_log_for_error` goes quiet and a quota failure surfaces as a bare adapter error. Record it as a known gap rather than guessing the string (§7).
+
+- **Usage process cleanup.** Run `agy usage --json < /dev/null` twice in isolation and compare child exit with stdout EOF. Check for survivors in the child's process group and for newly started Antigravity processes at exit and again after 3 and 10 seconds.
 
 **The Antigravity model list can change without a CLI version bump** (Google retired Gemini 3.1 Pro server-side by 1.4.2), so `live_antigravity_model_table_matches_the_cli_model_list` is how we notice: it compares two of the lists in `desktop/src/lib/antigravityModels.json`, `models` and `left_out`, together with `agy`'s own list, and fails if `agy` lists a model from the third, `retired`, again, so run `make test-live-antigravity` now and then, not only on a bump. `live_antigravity_offered_models_dispatch_at_every_level` sends a turn for each offered model and level and checks the model and effort read back, which is how a new level, such as 1.5.12's `xhigh`, shows up if the display misreads it.
 

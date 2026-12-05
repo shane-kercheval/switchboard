@@ -335,6 +335,378 @@
           ]
         }
       }
+    },
+    {
+      "name": "Antigravity pools, unused sentinel and invalid siblings",
+      "now": "2026-12-04T22:45:00Z",
+      "harnesses": {
+        "antigravity": {
+          "observed_at": "2026-12-04T22:45:00Z",
+          "payload": {
+            "groups": [
+              {
+                "name": "Gemini Models",
+                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                "buckets": [
+                  {
+                    "id": "gemini-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.625,
+                    "name": "5-hour",
+                    "reset_time": "2026-12-05T03:00:00Z"
+                  },
+                  {
+                    "id": "gemini-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0,
+                    "name": "Weekly",
+                    "reset_time": "2026-12-06T00:00:00Z"
+                  },
+                  {
+                    "window": "weekly",
+                    "remaining_fraction": 0.5
+                  },
+                  {
+                    "id": "  ",
+                    "window": "weekly",
+                    "remaining_fraction": 0.5
+                  },
+                  {
+                    "id": "missing-fraction",
+                    "window": "5h"
+                  },
+                  {
+                    "id": "string-fraction",
+                    "window": "5h",
+                    "remaining_fraction": "0.5"
+                  },
+                  {
+                    "id": "negative-fraction",
+                    "window": "5h",
+                    "remaining_fraction": -0.25
+                  },
+                  {
+                    "id": "over-one",
+                    "window": "5h",
+                    "remaining_fraction": 1.25
+                  }
+                ]
+              },
+              {
+                "name": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus, Claude Sonnet",
+                "buckets": [
+                  {
+                    "id": "3p-5h",
+                    "window": "5h",
+                    "remaining_fraction": 1,
+                    "name": "5-hour",
+                    "reset_time": "1970-01-01T00:00:00Z"
+                  },
+                  {
+                    "id": "3p-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0.125,
+                    "name": "Weekly",
+                    "reset_time": "1970-01-01T00:00:00Z"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "antigravity": {
+          "harness": "antigravity",
+          "observed_at": "2026-12-04T22:45:00Z",
+          "windows": [
+            {
+              "key": "gemini-5h",
+              "scope": "model_pool",
+              "used_fraction": 0.375,
+              "resets_at": "2026-12-05T03:00:00Z",
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 300,
+              "model": "Gemini 4 Neon, Gemini 4 Carbon"
+            },
+            {
+              "key": "gemini-weekly",
+              "scope": "model_pool",
+              "used_fraction": 1.0,
+              "resets_at": "2026-12-06T00:00:00Z",
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 10080,
+              "model": "Gemini 4 Neon, Gemini 4 Carbon"
+            },
+            {
+              "key": "3p-5h",
+              "scope": "model_pool",
+              "used_fraction": 0.0,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 300,
+              "model": "Claude Opus, Claude Sonnet"
+            },
+            {
+              "key": "3p-weekly",
+              "scope": "model_pool",
+              "used_fraction": 0.875,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 10080,
+              "model": "Claude Opus, Claude Sonnet"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the same Antigravity reading at the 5-hour reset",
+      "now": "2026-12-05T03:00:00Z",
+      "harnesses": {
+        "antigravity": {
+          "observed_at": "2026-12-04T22:45:00Z",
+          "payload": {
+            "groups": [
+              {
+                "name": "Gemini Models",
+                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                "buckets": [
+                  {
+                    "id": "gemini-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.625,
+                    "name": "5-hour",
+                    "reset_time": "2026-12-05T03:00:00Z"
+                  },
+                  {
+                    "id": "gemini-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0,
+                    "name": "Weekly",
+                    "reset_time": "2026-12-06T00:00:00Z"
+                  },
+                  {
+                    "window": "weekly",
+                    "remaining_fraction": 0.5
+                  },
+                  {
+                    "id": "  ",
+                    "window": "weekly",
+                    "remaining_fraction": 0.5
+                  },
+                  {
+                    "id": "missing-fraction",
+                    "window": "5h"
+                  },
+                  {
+                    "id": "string-fraction",
+                    "window": "5h",
+                    "remaining_fraction": "0.5"
+                  },
+                  {
+                    "id": "negative-fraction",
+                    "window": "5h",
+                    "remaining_fraction": -0.25
+                  },
+                  {
+                    "id": "over-one",
+                    "window": "5h",
+                    "remaining_fraction": 1.25
+                  }
+                ]
+              },
+              {
+                "name": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus, Claude Sonnet",
+                "buckets": [
+                  {
+                    "id": "3p-5h",
+                    "window": "5h",
+                    "remaining_fraction": 1,
+                    "name": "5-hour",
+                    "reset_time": "1970-01-01T00:00:00Z"
+                  },
+                  {
+                    "id": "3p-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0.125,
+                    "name": "Weekly",
+                    "reset_time": "1970-01-01T00:00:00Z"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "antigravity": {
+          "harness": "antigravity",
+          "observed_at": "2026-12-04T22:45:00Z",
+          "windows": [
+            {
+              "key": "gemini-weekly",
+              "scope": "model_pool",
+              "used_fraction": 1.0,
+              "resets_at": "2026-12-06T00:00:00Z",
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 10080,
+              "model": "Gemini 4 Neon, Gemini 4 Carbon"
+            },
+            {
+              "key": "3p-5h",
+              "scope": "model_pool",
+              "used_fraction": 0.0,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 300,
+              "model": "Claude Opus, Claude Sonnet"
+            },
+            {
+              "key": "3p-weekly",
+              "scope": "model_pool",
+              "used_fraction": 0.875,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 10080,
+              "model": "Claude Opus, Claude Sonnet"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Antigravity resets and fallback names are independent of MCP window keys",
+      "now": "2026-12-04T22:45:00Z",
+      "harnesses": {
+        "antigravity": {
+          "observed_at": "2026-12-04T22:45:00Z",
+          "payload": {
+            "groups": [
+              {
+                "name": "Research Models",
+                "description": "unnamed membership",
+                "buckets": [
+                  {
+                    "id": "research-5h",
+                    "window": "5h",
+                    "remaining_fraction": 1
+                  },
+                  {
+                    "id": "research-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 1,
+                    "reset_time": null
+                  },
+                  {
+                    "id": "research-month",
+                    "window": "monthly",
+                    "remaining_fraction": 1,
+                    "name": "Monthly",
+                    "reset_time": "not a date"
+                  },
+                  {
+                    "id": "research-custom-missing",
+                    "window": "custom",
+                    "remaining_fraction": 1,
+                    "reset_time": "2026-12-07 01:02:03Z"
+                  },
+                  {
+                    "id": "research-custom-blank",
+                    "window": "custom",
+                    "remaining_fraction": 0.001,
+                    "name": "  "
+                  }
+                ]
+              },
+              {
+                "description": "Models within this group: ",
+                "buckets": [
+                  {
+                    "id": "unnamed-5h",
+                    "window": "5h",
+                    "remaining_fraction": 0.5
+                  }
+                ]
+              },
+              {
+                "name": "   ",
+                "description": "Models within this group:   ",
+                "buckets": [
+                  {
+                    "id": "blank-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": 0.25
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "antigravity": {
+          "harness": "antigravity",
+          "observed_at": "2026-12-04T22:45:00Z",
+          "windows": [
+            {
+              "key": "research-5h",
+              "scope": "model_pool",
+              "used_fraction": 0.0,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 300
+            },
+            {
+              "key": "research-weekly",
+              "scope": "model_pool",
+              "used_fraction": 0.0,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 10080
+            },
+            {
+              "key": "research-month",
+              "scope": "model_pool",
+              "used_fraction": 0.0,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z"
+            },
+            {
+              "key": "research-custom-missing",
+              "scope": "model_pool",
+              "used_fraction": 0.0,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z"
+            },
+            {
+              "key": "research-custom-blank",
+              "scope": "model_pool",
+              "used_fraction": 0.999,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z"
+            },
+            {
+              "key": "unnamed-5h",
+              "scope": "model_pool",
+              "used_fraction": 0.5,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 300
+            },
+            {
+              "key": "blank-weekly",
+              "scope": "model_pool",
+              "used_fraction": 0.75,
+              "resets_at": null,
+              "observed_at": "2026-12-04T22:45:00Z",
+              "duration_minutes": 10080
+            }
+          ]
+        }
+      }
     }
   ]
 }

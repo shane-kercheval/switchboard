@@ -370,11 +370,11 @@ impl Reconstruction {
             }
             match status {
                 Some("FAILED") => builder.failed = true,
-                Some("CANCELED") => builder.canceled_reply = true,
-                _ if terminal => builder.canceled_reply = false,
+                Some("CANCELED" | "INTERRUPTED") => builder.canceled_reply = true,
+                Some("DONE") | None if terminal => builder.canceled_reply = false,
                 _ => {}
             }
-            if terminal || matches!(status, Some("FAILED" | "CANCELED")) {
+            if terminal || matches!(status, Some("FAILED" | "CANCELED" | "INTERRUPTED")) {
                 builder.ended_at = Some(builder.ended_at.map_or(ts, |ended| ended.max(ts)));
             }
         } else if rec.is_tool_result() {
@@ -1227,6 +1227,63 @@ mod tests {
             r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ack","model":"gemini-4-neon-high"}"#,
             "\n",
             r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","thinking":"Preparing a reply"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        assert_eq!(agent_status(&transcript.turns[1]), TurnStatus::Failed);
+    }
+
+    #[test]
+    fn a_constructed_interrupted_reply_reopens_as_failed_with_its_text() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain rivers."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"INTERRUPTED","content":"Rivers carry"}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        let reply = &transcript.turns[1];
+        assert_eq!(agent_status(reply), TurnStatus::Failed);
+        assert!(matches!(
+            agent_items(reply),
+            [TurnItem::Text { kind: ContentKind::Text, text }] if text == "Rivers carry"
+        ));
+    }
+
+    #[test]
+    fn a_done_tool_call_does_not_clear_a_canceled_reply() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain rivers."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"Rivers carry"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/example.txt"}}]}"#,
+            "\n",
+        );
+        let transcript = parse_antigravity_transcript_content(content, agent_id());
+        assert!(transcript.warnings.is_empty());
+        assert_eq!(transcript.turns.len(), 2);
+        let reply = &transcript.turns[1];
+        assert_eq!(agent_status(reply), TurnStatus::Failed);
+        assert!(matches!(
+            agent_items(reply),
+            [TurnItem::Text { kind: ContentKind::Text, text }, TurnItem::Tool { name, .. }]
+                if text == "Rivers carry" && name == "read_file"
+        ));
+    }
+
+    #[test]
+    fn a_running_answer_does_not_clear_a_canceled_reply() {
+        let content = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain rivers."}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"Rivers carry"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":"Rivers carry water."}"#,
             "\n",
         );
         let transcript = parse_antigravity_transcript_content(content, agent_id());

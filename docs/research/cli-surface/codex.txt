@@ -1,4 +1,4 @@
-version: codex-cli 0.170.0
+version: codex-cli 0.174.0
 
 ===== codex --help
 Codex CLI
@@ -72,6 +72,12 @@ Options:
       --strict-config
           Error out when config.toml contains fields that are not recognized by this version of
           Codex
+
+      --cloud
+          Open the session on Codex Cloud
+
+      --env <ENV_ID>
+          Use this saved Cloud environment when starting a thread with --cloud
 
   -i, --image <FILE>...
           Optional image(s) to attach to the initial prompt
@@ -154,19 +160,25 @@ Options:
           Examples: - `-c model="o3"` - `-c 'sandbox_permissions=["disk-full-read-access"]'` - `-c
           shell_environment_policy.inherit=all`
 
-      --no-daemon
-          Run the agents overview with an embedded app server
+      --cloud
+          Open the session on Codex Cloud
 
       --enable <FEATURE>
           Enable a feature (repeatable). Equivalent to `-c features.<name>=true`
+
+      --env <ENV_ID>
+          Use this saved Cloud environment when starting a thread with --cloud
+
+      --disable <FEATURE>
+          Disable a feature (repeatable). Equivalent to `-c features.<name>=false`
+
+      --no-daemon
+          Run the agents overview with an embedded app server
 
       --remote <ADDR>
           Connect the TUI to a remote app server endpoint.
           
           Accepted forms: `ws://host:port`, `wss://host:port`, `unix://`, or `unix://PATH`.
-
-      --disable <FEATURE>
-          Disable a feature (repeatable). Equivalent to `-c features.<name>=false`
 
       --remote-auth-token-env <ENV_VAR>
           Name of the environment variable containing the bearer token to send to a remote app
@@ -213,6 +225,14 @@ Options:
 
       --disable <FEATURE>
           Disable a feature (repeatable). Equivalent to `-c features.<name>=false`
+
+      --remote <ADDR>
+          Connect to an existing app server. Explicit --model and -c model_reasoning_effort
+          overrides update the remote thread for this turn and subsequent turns; omitted settings
+          are inherited from the server
+
+      --remote-auth-token-env <ENV_VAR>
+          Environment variable containing the remote WebSocket bearer token
 
       --strict-config
           Error out when config.toml contains fields that are not recognized by this version of
@@ -342,6 +362,14 @@ Options:
   -i, --image <FILE>
           Optional image(s) to attach to the prompt sent after resuming
 
+      --remote <ADDR>
+          Connect to an existing app server. Explicit --model and -c model_reasoning_effort
+          overrides update the remote thread for this turn and subsequent turns; omitted settings
+          are inherited from the server
+
+      --remote-auth-token-env <ENV_VAR>
+          Environment variable containing the remote WebSocket bearer token
+
       --strict-config
           Error out when config.toml contains fields that are not recognized by this version of
           Codex
@@ -426,6 +454,14 @@ Options:
 
       --disable <FEATURE>
           Disable a feature (repeatable). Equivalent to `-c features.<name>=false`
+
+      --remote <ADDR>
+          Connect to an existing app server. Explicit --model and -c model_reasoning_effort
+          overrides update the remote thread for this turn and subsequent turns; omitted settings
+          are inherited from the server
+
+      --remote-auth-token-env <ENV_VAR>
+          Environment variable containing the remote WebSocket bearer token
 
       --strict-config
           Error out when config.toml contains fields that are not recognized by this version of
@@ -515,12 +551,20 @@ Options:
       --disable <FEATURE>
           Disable a feature (repeatable). Equivalent to `-c features.<name>=false`
 
-      --strict-config
-          Error out when config.toml contains fields that are not recognized by this version of
-          Codex
+      --remote <ADDR>
+          Connect to an existing app server. Explicit --model and -c model_reasoning_effort
+          overrides update the remote thread for this turn and subsequent turns; omitted settings
+          are inherited from the server
 
       --title <TITLE>
           Optional commit title to display in the review summary
+
+      --remote-auth-token-env <ENV_VAR>
+          Environment variable containing the remote WebSocket bearer token
+
+      --strict-config
+          Error out when config.toml contains fields that are not recognized by this version of
+          Codex
 
   -m, --model <MODEL>
           Model the agent should use
@@ -1264,11 +1308,15 @@ Options:
       --enable <FEATURE>
           Enable a feature (repeatable). Equivalent to `-c features.<name>=true`
 
-      --print-startup-config
-          Validate configuration and print requirements as JSON without starting the app server
+      --startup-oauth
+          Serve startup requirements and configuration-server OAuth requests over standard input and
+          output
 
       --disable <FEATURE>
           Disable a feature (repeatable). Equivalent to `-c features.<name>=false`
+
+      --print-startup-config
+          Validate configuration and print requirements as JSON without starting the app server
 
       --startup-client-info <STARTUP_CLIENT_INFO>
           ClientInfo JSON used for configuration/auth request identity
@@ -2188,6 +2236,12 @@ Options:
           Error out when config.toml contains fields that are not recognized by this version of
           Codex
 
+      --cloud
+          Open the session on Codex Cloud
+
+      --env <ENV_ID>
+          Use this saved Cloud environment when starting a thread with --cloud
+
   -i, --image <FILE>...
           Optional image(s) to attach to the initial prompt
 
@@ -2668,6 +2722,12 @@ Options:
           Error out when config.toml contains fields that are not recognized by this version of
           Codex
 
+      --cloud
+          Open the session on Codex Cloud
+
+      --env <ENV_ID>
+          Use this saved Cloud environment when starting a thread with --cloud
+
   -i, --image <FILE>...
           Optional image(s) to attach to the initial prompt
 
@@ -2965,6 +3025,12 @@ Options:
           
           [default: isolate]
 
+      --linux-sandbox-transparent-tcp
+          Route managed Linux sandbox TCP through the SOCKS proxy
+
+      --tcp-upstream-proxy <HOST:PORT>
+          Require this HTTP CONNECT proxy for raw TCP from the managed SOCKS listener
+
       --proxy-private-ips-via-upstream
           Allow permitted private IP destinations to use the configured upstream proxy. If no valid
           upstream proxy applies to the request protocol, connect directly. Loopback stays local.
@@ -3087,6 +3153,12 @@ Options:
           same-UID processes; enable only when provisioning a dedicated environment
           
           [default: isolate]
+
+      --linux-sandbox-transparent-tcp
+          Route managed Linux sandbox TCP through the SOCKS proxy
+
+      --tcp-upstream-proxy <HOST:PORT>
+          Require this HTTP CONNECT proxy for raw TCP from the managed SOCKS listener
 
       --proxy-private-ips-via-upstream
           Allow permitted private IP destinations to use the configured upstream proxy. If no valid
@@ -3303,6 +3375,7 @@ mcpServerStatus/list
 model/list
 modelProvider/capabilities/read
 modelProvider/config/write
+modelProvider/default/set
 modelProvider/list
 permissionProfile/list
 plugin/install
@@ -3363,6 +3436,8 @@ account/bedrock/checkGovCloudRequirements
 account/bedrock/discover
 account/bedrock/setup
 account/gcp/setup
+account/voiceSettings/read
+account/voiceSettings/write
 accountSession/list
 accountSession/switch
 collaborationMode/list
@@ -3419,12 +3494,16 @@ thread/readState/update
 thread/realtime/appendAudio
 thread/realtime/appendSpeech
 thread/realtime/appendText
+thread/realtime/list
 thread/realtime/listVoices
 thread/realtime/start
 thread/realtime/stop
 thread/sample
 thread/sample/cancel
 thread/search
+thread/search/cancel
+thread/search/stream
+thread/search/stream/cancel
 thread/searchOccurrences
 thread/settings/update
 thread/timeline/list

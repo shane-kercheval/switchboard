@@ -16796,7 +16796,13 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         let cmd = info
             .resume_command
             .expect("resume offered from record locator");
-        assert!(cmd.contains("codex resume sess-xyz"), "got: {cmd}");
+        assert!(
+            cmd.starts_with("cd '")
+                && cmd.ends_with(
+                    "' && codex resume sess-xyz --cd . --dangerously-bypass-approvals-and-sandbox"
+                ),
+            "got: {cmd}"
+        );
     }
 
     #[tokio::test]

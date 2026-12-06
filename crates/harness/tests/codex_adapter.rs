@@ -1971,7 +1971,7 @@ async fn a_resumed_turn_passes_the_own_server_overrides_before_the_prompt() {
     let (events, argv) = turn_with_own_server(&agent, SWITCHBOARD_ENTRY).await;
 
     assert!(matches!(outcome_of(&events), TurnOutcome::Completed));
-    assert_eq!(&argv[..2], ["exec", "resume"], "{argv:?}");
+    assert_eq!(&argv[..4], ["exec", "-C", ".", "resume"], "{argv:?}");
     let at = own_server_flags_at(&argv).unwrap_or_else(|| panic!("flags in {argv:?}"));
     assert!(at < separator_at(&argv), "{argv:?}");
 }

@@ -2,12 +2,12 @@
 //!
 //! Usage (mirrors how `CodexAdapter` invokes codex):
 //!
-//!   `fake_codex` [exec [resume <session-id>]] [flags…] <fixture-path-as-prompt>
+//!   `fake_codex` exec [-C . resume] [flags…] -- [<session-id>] <fixture-path-as-prompt>
 //!
 //! **Asymmetry with `fake_claude`.** `fake_claude` interprets the value after
 //! `-p` as the fixture path because the real claude CLI takes the prompt as
 //! `-p <prompt>`. Codex's CLI takes the prompt as the **last positional
-//! argument** (`codex exec [resume <id>] --json … -C <cwd> "<prompt>"`); the
+//! argument** (`codex exec [-C . resume] --json … -- [<id>] "<prompt>"`); the
 //! fake binary mirrors that shape by taking the LAST argv entry as the
 //! fixture path. Documented asymmetry is fine — both fakes interpret "what
 //! the real CLI calls the prompt arg" as the fixture path; the real CLIs

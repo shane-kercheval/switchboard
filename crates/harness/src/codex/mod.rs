@@ -13,12 +13,10 @@
 //!   persisted by the dispatcher onto the agent's registry record
 //!   (`SessionLocator::Codex`); on resume it's read back from that record.
 //!
-//! **Resume command-line asymmetry.** `codex exec resume` does **not**
-//! accept `-C` / `--cd`; verified against codex-cli 0.130.0 via the
-//! `--help` output and a live probe. The first-turn `codex exec` DOES
-//! accept `-C`. cwd is set instead via
-//! `tokio::process::Command::current_dir(cwd)` for both paths — Codex
-//! inherits cwd from the parent process automatically.
+//! **Working folder.** Every run starts in the project's folder and passes
+//! `-C .`, because since codex 0.172.0 a resume without `-C` runs in the folder
+//! saved with the thread; `-C` is an option of `codex exec`, so on a resume it
+//! goes before `resume` (`docs/harness-behavior.md` §3.15).
 //!
 //! **Prompt positional / leading dash.** Codex takes the prompt as a bare
 //! positional. We pass it after a `--` end-of-options separator so a prompt
@@ -432,13 +430,11 @@ fn resolve_home_dir(override_path: Option<&Path>) -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Build the args for `codex exec [resume <id>]`. Flag set verified against
-/// codex-cli 0.130.0; see the module-level docstring and
-/// `docs/research/archive/codex-cli-observed.md` for the `-C`-on-resume rejection
-/// finding. Positionals (session id, prompt) follow a `--` end-of-options
-/// separator so a prompt beginning with `-` is not misparsed as a flag (verified
-/// against codex-cli 0.136.0). `overrides` are `-c` pairs, placed with the
-/// other flags before the separator.
+/// Build the args for `codex exec [resume <id>]`. Both forms pass `-C .` (see
+/// the module docs for why and where). Positionals (session id, prompt) follow
+/// a `--` end-of-options separator so a prompt beginning with `-` is not
+/// misparsed as a flag (verified against codex-cli 0.136.0). `overrides` are
+/// `-c` pairs, placed with the other flags before the separator.
 ///
 /// `trust` adds `--trust`, from [`CodexRunFlags::for_run`].
 fn build_args(
@@ -449,10 +445,12 @@ fn build_args(
     trust: bool,
 ) -> Vec<String> {
     if let Some(thread_id) = resume_thread_id {
-        // Resume subcommand — NO `-C` (rejected by codex 0.130.0). cwd is
-        // pinned via `Command::current_dir(cwd)` instead.
+        // `-C` after `resume` is refused, and without it codex 0.172.0+ runs
+        // the turn in the thread's saved folder.
         let mut args = vec![
             "exec".to_owned(),
+            "-C".to_owned(),
+            ".".to_owned(),
             "resume".to_owned(),
             "--json".to_owned(),
             "--skip-git-repo-check".to_owned(),
@@ -477,16 +475,9 @@ fn build_args(
             "--dangerously-bypass-approvals-and-sandbox".to_owned(),
         ];
         push_trust_flag(&mut args, trust);
-        args.extend([
-            "-C".to_owned(),
-            // The Command's `current_dir(cwd)` already pins the child's
-            // process working directory; passing `-C cwd` is redundant but
-            // matches the captured invocation shape for the first turn.
-            // Using "." rather than the resolved cwd because cwd is already
-            // set by Command::current_dir — "." is interpreted relative to
-            // the child's pwd, which IS cwd. Avoids encoding the path twice.
-            ".".to_owned(),
-        ]);
+        // "." is the child's working folder, which `Command::current_dir`
+        // sets to the project's folder.
+        args.extend(["-C".to_owned(), ".".to_owned()]);
         push_selection_flags(&mut args, agent.model.as_deref(), agent.effort.as_deref());
         args.extend_from_slice(overrides);
         // End-of-options separator (see the resume branch) — guards the
@@ -1373,9 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn build_args_resume_includes_session_id_and_omits_dash_c() {
-        // Verified against codex-cli 0.130.0: `codex exec resume` rejects -C.
-        // This test pins the behaviour against regression.
+    fn build_args_resume_passes_dash_c_before_the_resume_subcommand() {
         let args = build_args(
             &codex_test_agent(),
             "hello again",
@@ -1407,10 +1396,16 @@ mod tests {
             "resume tail is `-- <thread_id> <prompt>`; got {args:?}"
         );
 
-        // Critical: no -C / --cd on resume
+        // Codex refuses `-C` after `resume`, and without it a resume runs in
+        // the thread's saved folder rather than the project's.
+        assert_eq!(
+            &args[..4],
+            &["exec", "-C", ".", "resume"],
+            "resume starts `exec -C . resume`; got {args:?}"
+        );
         assert!(
-            !args.iter().any(|a| a == "-C" || a == "--cd"),
-            "resume must NOT include -C — rejected by codex 0.130.0; got args: {args:?}"
+            !args[resume_idx..].iter().any(|a| a == "-C" || a == "--cd"),
+            "no -C or --cd after `resume`; got {args:?}"
         );
 
         // Flags that ARE accepted by resume

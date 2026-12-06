@@ -5,9 +5,9 @@
 //! terminal to pick a session back up by hand: the headless print/exec mode is
 //! dropped, but the harness's dangerous-skip flag is kept and no `--model` is
 //! passed (the adapters pass none, so resume uses the harness default — matching
-//! what Switchboard ran). The output is display/copy-only; Switchboard never
-//! executes it, which keeps it clear of the same-session-parallel-invocation
-//! hazard the app otherwise guards against.
+//! what Switchboard ran). The app shows the command for copying and can open it
+//! in the user's terminal app, but only while the agent has no work in
+//! Switchboard, since two processes on one session conflict.
 //!
 //! Flag knowledge lives here (with the adapters), not in the app layer.
 
@@ -20,11 +20,12 @@ use switchboard_core::HarnessKind;
 /// directory (`cwd`). `None` for a harness with no usable resume-by-id form.
 ///
 /// The returned tokens are unquoted; the caller shell-quotes and prepends a `cd`
-/// into `cwd` (Claude and Codex resolve the session file from the cwd, so the
-/// `cd` is all they need). **Antigravity additionally needs `--add-dir <cwd>`**:
-/// `cd` alone leaves it with "no active workspace," running file/command tools
-/// against `$HOME` — so the interactive command mirrors the headless dispatch's
-/// `--add-dir` (see `antigravity::build_args`).
+/// into `cwd`, where Claude looks up the session. Codex finds a thread by id
+/// anywhere and would offer to open it in the folder last recorded for it, so
+/// `--cd .` opens it in `cwd` without asking. **Antigravity additionally needs
+/// `--add-dir <cwd>`**: `cd` alone leaves it with "no active workspace," running
+/// file/command tools against `$HOME` — so the interactive command mirrors the
+/// headless dispatch's `--add-dir` (see `antigravity::build_args`).
 #[must_use]
 pub fn interactive_resume_command(
     harness: HarnessKind,
@@ -43,6 +44,8 @@ pub fn interactive_resume_command(
             "codex".to_owned(),
             "resume".to_owned(),
             id,
+            "--cd".to_owned(),
+            ".".to_owned(),
             "--dangerously-bypass-approvals-and-sandbox".to_owned(),
         ],
         HarnessKind::Antigravity => vec![
@@ -78,13 +81,17 @@ mod tests {
     }
 
     #[test]
-    fn codex_resume_uses_top_level_resume_subcommand() {
+    fn codex_resume_opens_the_thread_in_the_current_folder() {
+        // Without `--cd`, Codex asks whether to use the thread's recorded folder
+        // whenever it differs from the folder the command changed into.
         assert_eq!(
             interactive_resume_command(HarnessKind::Codex, "sid", Path::new(CWD)),
             Some(vec![
                 "codex".to_owned(),
                 "resume".to_owned(),
                 "sid".to_owned(),
+                "--cd".to_owned(),
+                ".".to_owned(),
                 "--dangerously-bypass-approvals-and-sandbox".to_owned(),
             ])
         );

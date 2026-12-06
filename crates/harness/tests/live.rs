@@ -2922,6 +2922,17 @@ async fn live_codex_resume_runs_in_the_project_folder_after_the_folder_moves() {
     std::fs::create_dir(&before).unwrap();
     let adapter = CodexAdapter::new();
     let agent = live_codex_agent();
+    let completed = |events: &[AdapterEvent]| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                AdapterEvent::TurnEnd {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        })
+    };
 
     let first: Vec<AdapterEvent> = adapter
         .dispatch(
@@ -2935,12 +2946,16 @@ async fn live_codex_resume_runs_in_the_project_folder_after_the_folder_moves() {
         .expect("first dispatch")
         .collect()
         .await;
+    assert!(
+        completed(&first),
+        "the first turn must complete; events: {first:?}"
+    );
     let (thread_id, partition_date) =
         codex_capture(&first).expect("first dispatch emits a captured Codex locator");
     std::fs::rename(&before, &after).unwrap();
     let resumed_agent = AgentRecord {
         session_locator: Some(SessionLocator::Codex {
-            thread_id,
+            thread_id: thread_id.clone(),
             partition_date,
         }),
         ..agent
@@ -2958,36 +2973,49 @@ async fn live_codex_resume_runs_in_the_project_folder_after_the_folder_moves() {
         .expect("resume dispatch")
         .collect()
         .await;
+    assert!(
+        completed(&events),
+        "the resumed turn must complete; events: {events:?}"
+    );
 
-    let outputs: Vec<&str> = events
+    // `pwd` can print the folder through the `/var` to `/private/var` link.
+    let canonical = std::fs::canonicalize(&after).unwrap();
+    let paths = [after.to_str().unwrap(), canonical.to_str().unwrap()];
+    let succeeded: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            AdapterEvent::ToolCompleted { output, .. } => Some(output.as_str()),
+            AdapterEvent::ToolCompleted {
+                output,
+                is_error: false,
+                ..
+            } => Some(output.trim()),
             _ => None,
         })
         .collect();
     assert!(
-        !outputs.is_empty(),
-        "the model ran no shell command, so this run tested nothing; events: {events:?}"
+        succeeded.iter().any(|output| paths.contains(output)),
+        "no successful tool call printed {paths:?}; events: {events:?}"
     );
-    // `pwd` can print the folder through the `/var` to `/private/var` link.
-    let canonical = std::fs::canonicalize(&after).unwrap();
-    let paths = [after.to_str().unwrap(), canonical.to_str().unwrap()];
+    // The model can pass `pwd` a working folder of its own, so the output alone
+    // does not show where the turn ran; the folder Codex records for it does.
+    let rollout = switchboard_harness::codex::session_file::locate_session_file(
+        &home_dir(),
+        partition_date,
+        &thread_id,
+    )
+    .expect("the resumed thread's rollout must be on disk");
+    let content = std::fs::read_to_string(&rollout).unwrap();
+    let resumed_cwd = content
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["type"] == "turn_context")
+        .and_then(|record| record["payload"]["cwd"].as_str().map(str::to_owned));
     assert!(
-        outputs
-            .iter()
-            .any(|output| paths.iter().any(|path| output.contains(path))),
-        "`pwd` did not run in {paths:?}; tool outputs: {outputs:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            AdapterEvent::TurnEnd {
-                outcome: TurnOutcome::Completed,
-                ..
-            }
-        )),
-        "the resumed turn must complete; events: {events:?}"
+        resumed_cwd
+            .as_deref()
+            .is_some_and(|cwd| paths.contains(&cwd)),
+        "the resumed turn's `turn_context.cwd` must be one of {paths:?}; got {resumed_cwd:?}"
     );
 }
 

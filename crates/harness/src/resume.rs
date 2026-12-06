@@ -1,13 +1,14 @@
 //! Interactive (TUI) resume-command construction, per harness.
 //!
 //! Switchboard drives harnesses headlessly (`claude -p`, `codex exec`, …). This
-//! module produces the *interactive* command a user would run in their own
-//! terminal to pick a session back up by hand: the headless print/exec mode is
-//! dropped, but the harness's dangerous-skip flag is kept and no `--model` is
-//! passed (the adapters pass none, so resume uses the harness default — matching
-//! what Switchboard ran). The app shows the command for copying and can open it
-//! in the user's terminal app, but only while the agent has no work in
-//! Switchboard, since two processes on one session conflict.
+//! module produces the interactive command a user runs in their own terminal to
+//! pick a session back up by hand. It passes no model flag even when Switchboard
+//! runs the agent with a selected model; by default Codex restores the thread's
+//! saved model and reasoning effort.
+//!
+//! The app shows the command for copying, and its button that runs the command
+//! in the user's terminal app refuses while the agent has pending work; nothing
+//! reserves the session afterward.
 //!
 //! Flag knowledge lives here (with the adapters), not in the app layer.
 

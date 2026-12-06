@@ -2910,6 +2910,87 @@ async fn live_codex_resume_reuses_session() {
     );
 }
 
+/// A project pointed at its moved folder resumes its threads from the new path.
+/// Since codex 0.172.0 a resume runs in the folder saved with the thread unless
+/// the command passes `-C`, and here that folder no longer exists.
+#[tokio::test]
+#[ignore = "requires codex installed — run with: make test-live"]
+async fn live_codex_resume_runs_in_the_project_folder_after_the_folder_moves() {
+    let parent = tempfile::TempDir::new().unwrap();
+    let before = parent.path().join("before");
+    let after = parent.path().join("after");
+    std::fs::create_dir(&before).unwrap();
+    let adapter = CodexAdapter::new();
+    let agent = live_codex_agent();
+
+    let first: Vec<AdapterEvent> = adapter
+        .dispatch(
+            &agent,
+            &before,
+            "Reply with the single word 'ack' and nothing else.",
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+        .expect("first dispatch")
+        .collect()
+        .await;
+    let (thread_id, partition_date) =
+        codex_capture(&first).expect("first dispatch emits a captured Codex locator");
+    std::fs::rename(&before, &after).unwrap();
+    let resumed_agent = AgentRecord {
+        session_locator: Some(SessionLocator::Codex {
+            thread_id,
+            partition_date,
+        }),
+        ..agent
+    };
+
+    let events: Vec<AdapterEvent> = adapter
+        .dispatch(
+            &resumed_agent,
+            &after,
+            "Run the shell command `pwd` once, then reply with only its output.",
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+        .expect("resume dispatch")
+        .collect()
+        .await;
+
+    let outputs: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::ToolCompleted { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !outputs.is_empty(),
+        "the model ran no shell command, so this run tested nothing; events: {events:?}"
+    );
+    // `pwd` can print the folder through the `/var` to `/private/var` link.
+    let canonical = std::fs::canonicalize(&after).unwrap();
+    let paths = [after.to_str().unwrap(), canonical.to_str().unwrap()];
+    assert!(
+        outputs
+            .iter()
+            .any(|output| paths.iter().any(|path| output.contains(path))),
+        "`pwd` did not run in {paths:?}; tool outputs: {outputs:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                ..
+            }
+        )),
+        "the resumed turn must complete; events: {events:?}"
+    );
+}
+
 /// Compress a rollout as Codex does (zstd, same name plus `.zst`, plain file
 /// deleted). Does nothing when there is no plain file to compress.
 fn compress_rollout(plain: &Path, compressed: &Path) {

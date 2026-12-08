@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Switchboard",
-  "version": "0.0.1",
   "identifier": "com.switchboard.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -42,6 +41,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "public.app-category.developer-tools",
+    "copyright": "Copyright © 2026 Shane Kercheval",
+    "publisher": "Shane Kercheval",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -50,7 +52,8 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "entitlements": "./Entitlements.plist"
     }
   }
 }

@@ -156,13 +156,13 @@ Delete the `version = "0.0.1"` key from the four path dependencies on workspace 
 
 Add `make set-version VERSION=x.y.z`. It rewrites the version line inside the `[workspace.package]` table only, then runs `cargo update --workspace` so that `Cargo.lock` matches, because CI builds with `--locked`. It fails unless `VERSION` is three integers separated by periods. A suffix such as `-rc.1` is refused, because the version becomes `CFBundleShortVersionString`.
 
-**Signing identity.** Add a Make variable named `SIGNING_IDENTITY`. When it is set, `build` and `release-bundle` add `--config '{"bundle":{"macOS":{"signingIdentity":"$(SIGNING_IDENTITY)"}}}'` to the Tauri command. When it is unset, `build` signs ad hoc as it does today, and `release-bundle` stops with a message that names the variable. `release-compile` signs nothing and never reads the variable. The identity stays out of committed files, so a fork signs with its own certificate.
+**Signing identity.** Add a Make variable named `SIGNING_IDENTITY`. When it is set, `build`, `debug-app`, and `release-bundle` set `APPLE_SIGNING_IDENTITY` from it on the Tauri command, because the bundler takes the identity from that environment variable in place of `bundle.macOS.signingIdentity`. When it is unset, `build` and `debug-app` remove `APPLE_SIGNING_IDENTITY` and sign ad hoc as they do today, and `release-bundle` stops with a message that names the variable. They always remove `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, and the notarization variables, because the bundler notarizes every app it signs while those are set, an ad hoc one included. A source build is never notarized. `release-compile` signs nothing and never reads the variable. The identity stays out of committed files, so a fork signs with its own certificate.
 
 A source build signed this way has the same designated requirement as a release. A maintainer who runs `make deploy SIGNING_IDENTITY="Developer ID Application: ..."` therefore keeps their Keychain approval from one local build to the next.
 
 **Entitlements and usage string.** Create `desktop/src-tauri/Entitlements.plist` with `com.apple.security.automation.apple-events` set to true, and point `bundle.macOS.entitlements` at it in `tauri.conf.json`. Create `desktop/src-tauri/Info.plist` with an `NSAppleEventsUsageDescription` string that says Switchboard opens a terminal window to resume an agent's session. Both apply to every build, signed ad hoc or with a Developer ID.
 
-**Bundle metadata.** Set `bundle.category` to `public.app-category.developer-tools`, and set `bundle.copyright` and `bundle.publisher`. The About panel already reads the last two.
+**Bundle metadata.** Set `bundle.category` to `public.app-category.developer-tools`, and set `bundle.copyright` and `bundle.publisher`. The About panel and Finder's Get Info show the copyright, and nothing on macOS shows the publisher.
 
 **Release config overlay.** Create `desktop/src-tauri/tauri.release.conf.json`. Only the release targets pass it, so it is the one place that turns a build into a release build:
 
@@ -181,17 +181,27 @@ A source build signed this way has the same designated requirement as a release.
 }
 ```
 
+Until the update key exists, `pubkey` holds the stand-in `REPLACE_WITH_UPDATE_PUBLIC_KEY`. `scripts/updater-pubkey.sh` prints the overlay's public key, decoded, and fails unless it is minisign public-key text. `release-compile` runs it before compiling, `release-bundle` runs it before bundling, and `scripts/verify-update-signature.sh` reads the key through it.
+
 **Release targets.** Add three targets. The split into a compile target and a bundle target is what lets milestone 3 run them in separate jobs.
 
-- `release-compile` needs no secret. It runs `tauri build --no-bundle --target aarch64-apple-darwin` with the overlay as `--config`, with `-- --locked` so that Cargo uses the committed lockfile, and with `CARGO_INCREMENTAL=0` like the other build-everything targets. It removes the six secret variables in the table under "Who does what" from that command's environment, so that code that runs during compilation cannot read them on a Mac where the maintainer has set them. The overlay is needed here because the updater configuration is compiled into the binary.
-- `release-bundle` stops if `SIGNING_IDENTITY` or `TAURI_SIGNING_PRIVATE_KEY` is unset. It then runs `scripts/check-bundle-hooks.sh` on `desktop/src-tauri/` and stops if the script fails, because a bundle hook would run on the machine that holds the keys. It does not depend on the pnpm install stamp, so it never starts an install, and the release job in milestone 3 decides how dependencies are installed. It runs `tauri bundle --target aarch64-apple-darwin --bundles app,dmg` with the overlay and the identity as two `--config` values. When `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` are set, Tauri notarizes and staples the app, and the target then submits the DMG with `xcrun notarytool submit --wait` and staples it with `xcrun stapler staple`. When they are unset, the target only signs.
-- `release-build` runs `release-compile`, then `release-bundle`, then `scripts/verify-release.sh` and `scripts/verify-update-signature.sh`.
+- `release-compile` needs no secret. It runs `tauri build --no-bundle --target aarch64-apple-darwin` with the overlay as `--config`, with `-- --locked` so that Cargo uses the committed lockfile, and with `CARGO_INCREMENTAL=0` like the other build-everything targets. It removes the six secret variables in the table under "Who does what" from that command's environment, so that code that runs during compilation cannot read them on a Mac where the maintainer has set them. It removes `MAKEFLAGS` and `MFLAGS` too, because they carry every variable given on the `make` command line. The overlay is needed here because the updater configuration is compiled into the binary.
+- `release-bundle` stops if `SIGNING_IDENTITY` or `TAURI_SIGNING_PRIVATE_KEY` is unset. It then runs `scripts/check-bundle-hooks.sh` on `desktop/src-tauri/` and stops if the script fails, because a bundle hook would run on the machine that holds the keys. It does not depend on the pnpm install stamp, so it never starts an install, and the release job in milestone 3 decides how dependencies are installed. It runs `tauri bundle --target aarch64-apple-darwin --bundles app,dmg` with the overlay as `--config`, with `APPLE_SIGNING_IDENTITY` set from `SIGNING_IDENTITY`, and with `CI=true`. With `CI=true` the bundler skips the AppleScript that arranges the DMG window in Finder, as it does in GitHub Actions, so a DMG built locally matches a released one and the build needs no permission to control Finder. When `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` are set, Tauri notarizes and staples the app, and the target then submits the DMG with `xcrun notarytool submit --wait` and staples it with `xcrun stapler staple`. When they are unset, the target only signs.
+- `release-build` stops at once if `SIGNING_IDENTITY`, `TAURI_SIGNING_PRIVATE_KEY`, or `minisign` is missing. It then runs `release-compile`, then `release-bundle`, then `scripts/verify-release.sh`, with `--notarized` when `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` are set, and then `scripts/verify-update-signature.sh`.
 
 The explicit `--target` puts the outputs under `target/aarch64-apple-darwin/release/bundle/`, in `macos/` and `dmg/`. They do not overwrite `target/release/bundle/macos/`, which `make install-app` copies from.
 
 **`scripts/check-bundle-hooks.sh`.** The script takes a directory and fails if a Tauri config file in it contains `beforeBundleCommand` or `before-bundle-command`. It treats as a Tauri config file every file whose name starts with `tauri` or `Tauri` and ends in `.json`, `.json5`, or `.toml`. That covers `tauri.conf.json`, the overlay, and each platform-specific file that Tauri merges without a `--config` flag. The script matches on the file's text and parses none of the three formats. Add `scripts/check-bundle-hooks.test.sh` and run it from `make test-scripts`. In that test, a directory whose only config file is a `tauri.conf.json` without a hook passes. Each of these fails: a `tauri.conf.json` that sets `beforeBundleCommand`, a `tauri.macos.conf.json5` that sets it, and a `Tauri.macos.toml` that sets `before-bundle-command`.
 
-**`scripts/verify-release.sh`.** The script takes the bundle directory, reads the expected team id from the parentheses at the end of `SIGNING_IDENTITY`, and exits non-zero on the first failed check:
+**Script tests.** Add three more tests and run them from `make test-scripts`:
+
+- `scripts/set-version.test.sh` runs `make set-version` on a one-crate workspace in a temporary directory, with Cargo offline. A valid version changes only the version line of `[workspace.package]` and the lockfile, and each invalid version changes nothing.
+- `scripts/updater-pubkey.test.sh` runs the key check on made-up keys, including the stand-in.
+- `scripts/verify-release.test.sh` compiles small app bundles and signs them ad hoc, and runs `scripts/verify-release.sh` on them with the real `codesign`, `lipo`, `spctl`, and `stapler`. Each of these fails its own check: no Apple events entitlement, another identifier, an Intel or universal executable, another version, an update archive that holds a different app, a change after signing, and a missing archive. An ad hoc signature never passes the designated-requirement and team checks, so only the maintainer's `make release-build` shows them passing.
+
+`scripts/verify-update-signature.sh` has no test in `make test-scripts`, because the CI runner has no `minisign`.
+
+**`scripts/verify-release.sh`.** The script takes the bundle directory and reads the expected team id from the parentheses at the end of `SIGNING_IDENTITY`. It runs every check below, prints each failed check, and exits non-zero if any failed:
 
 - `codesign --verify --deep --strict` passes on the app.
 - The app's designated requirement (`codesign -d -r-`) is not a `cdhash`, and `codesign -dv` reports the identifier `com.switchboard.desktop` and the expected team id.
@@ -202,6 +212,8 @@ The explicit `--target` puts the outputs under `target/aarch64-apple-darwin/rele
 - With `--notarized`: `spctl -a -vv` on the app reports `source=Notarized Developer ID`, and `xcrun stapler validate` passes on the app and on the DMG.
 
 **`scripts/verify-update-signature.sh`.** The script takes the update archive and its `.sig` file, and needs `minisign`. It verifies the signature against the public key in `tauri.release.conf.json`. Tauri stores both as base64 of minisign's text format, so the script decodes each and runs `minisign -V`. The trusted comment that `minisign -V` prints must end with a tab and `version:` followed by the workspace version, because an installed app rejects a signature that records another version or none. The release workflow does not run this script. The maintainer runs it on the files downloaded from each draft.
+
+**`AGENTS.md`.** Add `set-version`, `release-compile`, `release-bundle`, and `release-build` to the list of `make` targets, with one line each, and name the new script tests in the description of `make test-scripts`.
 
 ### Definition of done
 
@@ -276,7 +288,7 @@ The file also covers these cases:
 - **A leaked or lost app-specific password.** Revoke it in the Apple ID account, create a new one, and replace `APPLE_PASSWORD`.
 - **Key storage.** Where each key and password is kept.
 
-**`AGENTS.md`.** Add `set-version`, `release-compile`, `release-bundle`, and `release-build` to the list of `make` targets, with one line each.
+**`AGENTS.md`.** Name `scripts/stage-release-binary.test.sh` and `scripts/release-manifest.test.sh` in the description of `make test-scripts`.
 
 ### Definition of done
 

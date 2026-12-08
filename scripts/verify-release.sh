@@ -67,10 +67,18 @@ check_verifies() {
   fi
 }
 
-check_arm64() {
-  local code=$1 label=$2 executable archs
+# The code hash does not cover file modes, so a main executable that lost its
+# execute permission still verifies.
+check_executable() {
+  local code=$1 label=$2 executable path archs
   executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$code/Contents/Info.plist" 2>/dev/null)
-  archs=$(lipo -archs "$code/Contents/MacOS/$executable" 2>/dev/null)
+  path="$code/Contents/MacOS/$executable"
+  if [[ -n $executable && -f $path && ! -L $path && -x $path ]]; then
+    ok "$label: executable is a regular file with execute permission"
+  else
+    fail "$label: executable '$path' is not a regular file with execute permission"
+  fi
+  archs=$(lipo -archs "$path" 2>/dev/null)
   if [[ $archs == arm64 ]]; then
     ok "$label: executable is arm64 only"
   else
@@ -134,7 +142,7 @@ else
     fail "app: lacks the com.apple.security.automation.apple-events entitlement as the boolean true"
   fi
 
-  check_arm64 "$app" "app"
+  check_executable "$app" "app"
 
   short_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null)
   if [[ $short_version == "$version" ]]; then
@@ -159,8 +167,9 @@ fi
 # matching code hash proves the same executable, Info.plist, resources,
 # entitlements, identifier, team, flags, and designated requirement as the app
 # above, so those are not checked again. The hash covers neither the
-# certificate that signed it nor the stapled ticket, and covers only the arm64
-# code of the executable, so an added Intel slice keeps the same hash.
+# certificate that signed it, the stapled ticket, nor file types and modes, and
+# covers only the arm64 code of the executable, so an added Intel slice keeps
+# the same hash.
 extracted="$tmp/archive/Switchboard.app"
 if [[ ! -f $archive ]]; then
   fail "update archive: $archive does not exist"
@@ -173,7 +182,9 @@ else
   else
     fail "update archive: its top level holds '${roots% }', expected only Switchboard.app"
   fi
-  if [[ ! -d $extracted ]]; then
+  if [[ -L $extracted ]]; then
+    fail "update archive: its Switchboard.app is a symbolic link, not a directory"
+  elif [[ ! -d $extracted ]]; then
     fail "update archive: holds no Switchboard.app"
   else
     check_verifies "$extracted" "update archive"
@@ -185,7 +196,7 @@ else
     else
       fail "update archive: its app's code hash is '$archive_hash', the app's is '$app_hash'"
     fi
-    check_arm64 "$extracted" "update archive"
+    check_executable "$extracted" "update archive"
     if $notarized; then
       check_stapled "$extracted" "update archive"
     fi

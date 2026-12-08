@@ -13,6 +13,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 script="$repo/scripts/verify-release.sh"
 entitlements="$repo/desktop/src-tauri/Entitlements.plist"
 version=$("$repo/scripts/workspace-version.sh")
+other_version=$(awk -F. '{ print $1 "." $2 "." $3 + 1 }' <<<"$version")
 dmg_name="Switchboard_${version}_aarch64.dmg"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -138,14 +139,16 @@ expect "a well-formed ad hoc bundle fails only the signing-certificate checks" "
 
 name="a well-formed ad hoc bundle passes every other check"
 "$script" "$good" >"$out" 2>&1 || true
-if [[ $(grep -c '^ok ' "$out") -eq 12 ]] &&
+if [[ $(grep -c '^ok ' "$out") -eq 14 ]] &&
   grep -qxF "ok   app: is signed with the hardened runtime" "$out" &&
+  grep -qxF "ok   app: executable is a regular file with execute permission" "$out" &&
+  grep -qxF "ok   update archive: executable is a regular file with execute permission" "$out" &&
   grep -qxF "ok   app: has the com.apple.security.automation.apple-events entitlement as the boolean true" "$out" &&
   grep -qF "ok   update archive: its app has the same code hash as the app, " "$out" &&
   grep -qxF "ok   DMG: passes codesign --verify --strict" "$out"; then
   pass "$name"
 else
-  fail_test "$name" "expected 12 passing checks"
+  fail_test "$name" "expected 14 passing checks"
 fi
 
 # A malformed requirement makes codesign exit 1 with a syntax error, which would
@@ -191,8 +194,14 @@ expect "an Intel executable fails" "$(bundle_dir "$tmp/x86_64")" -- \
 expect "a universal executable fails" "$(bundle_dir "$tmp/universal")" -- \
   "${adhoc[@]}" "app: executable architectures are 'x86_64 arm64'" "update archive: executable architectures are 'x86_64 arm64'"
 
-expect "another version fails" "$(bundle_dir "$tmp/arm64" 99.99.99)" -- \
-  "${adhoc[@]}" "app: CFBundleShortVersionString is '99.99.99'"
+expect "another version fails" "$(bundle_dir "$tmp/arm64" "$other_version")" -- \
+  "${adhoc[@]}" "app: CFBundleShortVersionString is '$other_version'"
+
+# The code hash does not cover file modes, so only the executable check sees this.
+dir=$(bundle_dir)
+chmod 644 "$dir/macos/Switchboard.app/Contents/MacOS/switchboard-app"
+expect "an app whose executable lacks execute permission fails" "$dir" -- \
+  "${adhoc[@]}" "app: executable '$dir/macos/Switchboard.app/Contents/MacOS/switchboard-app' is not a regular file with execute permission"
 
 dir=$(bundle_dir)
 plutil -replace CFBundleShortVersionString -string "$version" "$dir/macos/Switchboard.app/Contents/Info.plist"
@@ -211,7 +220,7 @@ archive_differs() {
     "${adhoc[@]}" "update archive: its app's code hash is"
 }
 archive_differs "has another executable of the same version" "$tmp/arm64-other"
-archive_differs "has another version" "$tmp/arm64" 99.99.99
+archive_differs "has another version" "$tmp/arm64" "$other_version"
 archive_differs "has another identifier" "$tmp/arm64" "$version" com.example.other
 archive_differs "lacks the Apple events entitlement" "$tmp/arm64" "$version" com.switchboard.desktop none
 archive_differs "has the Apple events entitlement as a string" "$tmp/arm64" "$version" com.switchboard.desktop "$tmp/string-entitlement.plist"
@@ -230,6 +239,34 @@ printf '<!-- changed after signing -->\n' >>"$tmp/changed/Switchboard.app/Conten
 tar -czf "$dir/macos/Switchboard.app.tar.gz" -C "$tmp/changed" Switchboard.app
 expect "an update archive whose app changed after signing fails codesign --verify" "$dir" -- \
   "${adhoc[@]}" "update archive: fails codesign --verify --deep --strict"
+
+# repack_archive <bundle dir> <command run in the extracted copy's directory>
+repack_archive() {
+  local dir=$1 copy
+  copy=$(mktemp -d "$tmp/repack.XXXXXX")
+  tar -xzf "$dir/macos/Switchboard.app.tar.gz" -C "$copy"
+  (cd "$copy" && eval "$2")
+  tar -czf "$dir/macos/Switchboard.app.tar.gz" -C "$copy" Switchboard.app
+}
+
+dir=$(bundle_dir)
+repack_archive "$dir" 'chmod 644 Switchboard.app/Contents/MacOS/switchboard-app'
+expect "an update archive whose executable lacks execute permission fails only the executable check" "$dir" -- \
+  "${adhoc[@]}" "update archive: executable '"
+
+dir=$(bundle_dir)
+cp "$dir/macos/Switchboard.app/Contents/MacOS/switchboard-app" "$dir/elsewhere"
+repack_archive "$dir" "rm Switchboard.app/Contents/MacOS/switchboard-app && ln -s '$dir/elsewhere' Switchboard.app/Contents/MacOS/switchboard-app"
+expect "an update archive whose executable is a symbolic link fails" "$dir" -- \
+  "${adhoc[@]}" "update archive: fails codesign --verify --deep --strict" "update archive: executable '"
+
+# Every other check would pass on the bundle's own app, which the link points to.
+dir=$(bundle_dir)
+link=$(mktemp -d "$tmp/link.XXXXXX")
+ln -s "$dir/macos/Switchboard.app" "$link/Switchboard.app"
+tar -czf "$dir/macos/Switchboard.app.tar.gz" -C "$link" Switchboard.app
+expect "an update archive whose Switchboard.app is a symbolic link fails" "$dir" -- \
+  "${adhoc_app[@]}" "${adhoc_dmg[@]}" "update archive: its Switchboard.app is a symbolic link, not a directory"
 
 dir=$(bundle_dir)
 echo extra >"$dir/macos/extra.txt"
@@ -270,6 +307,14 @@ expect "--notarized fails on an app, an update archive, and a DMG without notari
   "app: stapler validate fails on $good/macos/Switchboard.app" \
   "update archive: stapler validate fails on" \
   "DMG: stapler validate fails on $good/dmg/$dmg_name"
+
+name="--notarized runs stapler on the app extracted from the update archive"
+if grep -q '^FAIL update archive: stapler validate fails on /.*/archive/Switchboard.app: ' "$out" &&
+  ! grep -qF "FAIL update archive: stapler validate fails on $good/" "$out"; then
+  pass "$name"
+else
+  fail_test "$name" "the update archive's stapler check did not name the extracted app"
+fi
 
 for args in "$tmp/missing" "" "--notarized"; do
   name="arguments '$args' are a usage error"

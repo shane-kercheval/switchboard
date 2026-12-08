@@ -72,7 +72,7 @@ dir=$(config_dir tauri.conf.json '{ "build": { "before-bundle-command": "sh hook
 expect_failure "a tauri.conf.json that sets before-bundle-command fails" \
   "$dir/tauri.conf.json sets a bundle hook (before-bundle-command)" "$dir"
 
-dir=$(config_dir tauri.conf.json '{ "build": { "beforeBundleCommand": "sh hook.sh" } }')
+dir=$(config_dir tauri.conf.json '{ "build": { "before\u0042undleCommand": "sh hook.sh" } }')
 expect_failure "a hook key written with a JSON escape fails" \
   "$dir/tauri.conf.json sets a bundle hook (beforeBundleCommand)" "$dir"
 
@@ -90,6 +90,11 @@ dir=$(mktemp -d "$tmp/config.XXXXXX")
 echo '{}' >"$dir/TAURI.CONF.JSON"
 expect_failure "the main config named in capitals fails" \
   "$dir/TAURI.CONF.JSON is not tauri.conf.json or tauri.release.conf.json" "$dir"
+
+dir=$(config_dir tauri.release.conf.json '{}')
+rm "$dir/tauri.conf.json"
+expect_failure "a directory without tauri.conf.json fails" \
+  "$dir/tauri.conf.json does not exist" "$dir"
 
 dir=$(config_dir tauri.conf.json '{ "build": {} } // a comment')
 expect_failure "a config that is not strict JSON fails" \

@@ -118,30 +118,77 @@ pin_dependency
 (cd "$ws" && cargo generate-lockfile -q)
 cp "$ws/Cargo.toml" "$tmp/Cargo.toml.before"
 cp "$ws/Cargo.lock" "$tmp/Cargo.lock.before"
-if set_version 2.0.0; then
+mkdir "$tmp/backups"
+if TMPDIR="$tmp/backups" set_version 2.0.0; then
   fail_test "$name" "make succeeded"
 elif ! grep -qF "Cargo.toml and Cargo.lock are as they were" "$out"; then
   fail_test "$name" "the failure is not named"
 elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || ! cmp -s "$ws/Cargo.lock" "$tmp/Cargo.lock.before"; then
   fail_test "$name" "a file changed"
-elif compgen -G "$ws/Cargo.*.bak" >/dev/null || [[ -e "$ws/Cargo.toml.tmp" ]]; then
+elif [[ -n $(ls -A "$tmp/backups") || -e "$ws/Cargo.toml.tmp" ]]; then
   fail_test "$name" "a backup or temporary file was left"
 else
   pass "$name"
 fi
 
-name="when Cargo fails without a lockfile, no lockfile is left"
+name="without Cargo.lock, set-version stops and changes nothing"
 fresh_workspace
-pin_dependency
 rm "$ws/Cargo.lock"
-cp "$ws/Cargo.toml" "$tmp/Cargo.toml.before"
 if set_version 2.0.0; then
   fail_test "$name" "make succeeded"
-elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || [[ -e "$ws/Cargo.lock" ]]; then
-  fail_test "$name" "the manifest changed or a lockfile was left"
+elif ! grep -qF "Cargo.lock is missing" "$out"; then
+  fail_test "$name" "the failure is not named"
+elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || [[ -e "$ws/Cargo.lock" || -e "$ws/Cargo.toml.tmp" ]]; then
+  fail_test "$name" "a file changed"
 else
   pass "$name"
 fi
+
+name="when the backup cannot be made, set-version stops and changes nothing"
+fresh_workspace
+if TMPDIR="$tmp/missing" set_version 2.0.0; then
+  fail_test "$name" "make succeeded"
+elif ! grep -qF "cannot back up Cargo.toml and Cargo.lock, so nothing changed" "$out"; then
+  fail_test "$name" "the failure is not named"
+elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || ! cmp -s "$ws/Cargo.lock" "$tmp/Cargo.lock.before" ||
+  [[ -e "$ws/Cargo.toml.tmp" ]]; then
+  fail_test "$name" "a file changed or a temporary file was left"
+else
+  pass "$name"
+fi
+
+name="when copying into the backup fails, set-version stops and removes the backup directory"
+fresh_workspace
+mkdir "$tmp/copy-backups"
+chmod 000 "$ws/Cargo.lock"
+if TMPDIR="$tmp/copy-backups" set_version 2.0.0; then
+  fail_test "$name" "make succeeded"
+elif ! grep -qF "cannot back up Cargo.toml and Cargo.lock, so nothing changed" "$out"; then
+  fail_test "$name" "the failure is not named"
+elif [[ -n $(ls -A "$tmp/copy-backups") ]]; then
+  fail_test "$name" "the backup directory was left in TMPDIR"
+elif chmod 644 "$ws/Cargo.lock" && { ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" ||
+  ! cmp -s "$ws/Cargo.lock" "$tmp/Cargo.lock.before" || [[ -e "$ws/Cargo.toml.tmp" ]]; }; then
+  fail_test "$name" "a file changed or a temporary file was left"
+else
+  pass "$name"
+fi
+chmod 644 "$ws/Cargo.lock"
+
+# A cargo that fails after making both files read-only, so the restore cannot write them.
+mkdir "$tmp/read-only-cargo"
+printf '#!/bin/sh\nchmod 444 Cargo.toml Cargo.lock\nexit 1\n' >"$tmp/read-only-cargo/cargo"
+chmod +x "$tmp/read-only-cargo/cargo"
+name="when the restore fails, set-version says so"
+fresh_workspace
+if TMPDIR="$tmp/backups" PATH="$tmp/read-only-cargo:$PATH" set_version 2.0.0; then
+  fail_test "$name" "make succeeded"
+elif ! grep -qF "restoring Cargo.toml and Cargo.lock from $tmp/backups/set-version." "$out" || grep -qF "are as they were" "$out"; then
+  fail_test "$name" "the failed restore is not reported"
+else
+  pass "$name"
+fi
+chmod 644 "$ws/Cargo.toml" "$ws/Cargo.lock"
 
 if ((failures > 0)); then
   echo "$failures test(s) failed"

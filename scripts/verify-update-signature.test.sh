@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tests for scripts/verify-update-signature.sh. A fake minisign on PATH tests the
 # script's own rules: the .sig encoding, the key it passes, and the signed
-# version, so these cases run on the CI runner, which has no minisign. Where the
-# real minisign is installed, more cases sign a file with throwaway keys and
-# check a valid signature, a wrong key, and a changed archive.
+# version, so these cases need no minisign installed. Where an installed
+# minisign can generate Ed25519 keys, more cases sign a file with throwaway keys
+# and check a valid signature, a wrong key, and a changed archive.
 #
 # Run: make test-scripts
 set -euo pipefail
@@ -11,6 +11,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 script="$repo/scripts/verify-update-signature.sh"
 version=$("$repo/scripts/workspace-version.sh")
+other_version=$(awk -F. '{ print $1 "." $2 "." $3 + 1 }' <<<"$version")
 real_minisign=$(command -v minisign || true)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -85,16 +86,16 @@ else
 fi
 
 name="the first version: field is the signed version, as the updater reads it"
-if run_fake 0 "version:$version${tab}file:a${tab}version:9.9.9" "$tmp/archive.tar.gz" "$tmp/good.sig"; then
+if run_fake 0 "version:$version${tab}file:a${tab}version:$other_version" "$tmp/archive.tar.gz" "$tmp/good.sig"; then
   pass "$name"
 else
   fail_test "$name" "script failed"
 fi
 
-expect_fail "a later version: field does not count" "records version '9.9.9', and the workspace version is $version" \
-  0 "version:9.9.9${tab}file:a${tab}version:$version" "$tmp/archive.tar.gz" "$tmp/good.sig"
-expect_fail "another version fails at the trusted comment" "records version '9.9.9'" \
-  0 "timestamp:1${tab}file:a${tab}version:9.9.9" "$tmp/archive.tar.gz" "$tmp/good.sig"
+expect_fail "a later version: field does not count" "records version '$other_version', and the workspace version is $version" \
+  0 "version:$other_version${tab}file:a${tab}version:$version" "$tmp/archive.tar.gz" "$tmp/good.sig"
+expect_fail "another version fails at the trusted comment" "records version '$other_version'" \
+  0 "timestamp:1${tab}file:a${tab}version:$other_version" "$tmp/archive.tar.gz" "$tmp/good.sig"
 expect_fail "a trusted comment without a version: field fails" "has no version: field" \
   0 "timestamp:1${tab}file:a" "$tmp/archive.tar.gz" "$tmp/good.sig"
 expect_fail "version: inside another field does not count" "has no version: field" \
@@ -145,14 +146,31 @@ else
   fail_test "$name" "exit status $status, or no install hint"
 fi
 
+# The real cases need Ed25519 keys, the kind Tauri uses, which minisign makes
+# with -E. A minisign that cannot is skipped, as is a missing one.
+real="$tmp/real"
+usable=
 if [[ -n $real_minisign ]]; then
-  real="$tmp/real"
   mkdir "$real"
-  # -E makes an Ed25519 key, the kind Tauri uses.
+  usable=1
   for pair in current other; do
-    "$real_minisign" -G -E -W -f -p "$real/$pair.pub" -s "$real/$pair.key" >/dev/null
+    if ! "$real_minisign" -G -E -W -f -p "$real/$pair.pub" -s "$real/$pair.key" >/dev/null 2>&1; then
+      usable=
+      break
+    fi
     base64 <"$real/$pair.pub" | tr -d '\n' >"$real/$pair.tauri.pub"
+    if ! "$repo/scripts/updater-pubkey.sh" --pub "$real/$pair.tauri.pub" >/dev/null 2>&1; then
+      usable=
+      break
+    fi
   done
+fi
+
+if [[ -z $real_minisign ]]; then
+  echo "note real minisign cases not run: minisign is not installed"
+elif [[ -z $usable ]]; then
+  echo "note real minisign cases not run: $real_minisign cannot generate an Ed25519 key with -G -E"
+else
   # sign <secret key> <archive> <.sig to write>: a signature in Tauri's format.
   sign() {
     "$real_minisign" -S -s "$1" -m "$2" -x "$real/signature.minisig" \
@@ -183,8 +201,6 @@ if [[ -n $real_minisign ]]; then
       fail_test "$name" "exit status $status, or another failure"
     fi
   done
-else
-  echo "note real minisign cases not run: minisign is not installed"
 fi
 
 if ((failures > 0)); then

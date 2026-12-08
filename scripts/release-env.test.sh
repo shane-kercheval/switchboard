@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests which variables reach each command that `make release-compile`,
 # `release-bundle`, `build`, and `debug-app` run. Fake pnpm, node, plutil,
-# codesign, and xcrun first on PATH record their arguments and environment and
-# build nothing, and every credential here is a made-up value. `debug-app` is
+# codesign, and xcrun first on PATH, and a fake Tauri CLI given as TAURI_CLI,
+# record their arguments, directory, and environment and build nothing, and
+# every credential here is a made-up value. `debug-app` is
 # only printed with `make -n`, and its build command is run alone, because the
 # target installs and opens the app.
 #
@@ -38,6 +39,7 @@ tool=$(basename "$0")
   printf 'args'
   printf ' %s' "$@"
   printf '\n'
+  echo "cwd $PWD"
   for v in $RECORD_PRESENCE; do
     if [[ -n ${!v+x} ]]; then echo "set $v"; else echo "unset $v"; fi
   done
@@ -49,7 +51,7 @@ tool=$(basename "$0")
 if [[ $tool == plutil ]]; then exec /usr/bin/plutil "$@"; fi
 EOF
 chmod +x "$tmp/recorder"
-for tool in pnpm plutil codesign xcrun; do cp "$tmp/recorder" "$tmp/bin/$tool"; done
+for tool in pnpm plutil codesign xcrun tauri; do cp "$tmp/recorder" "$tmp/bin/$tool"; done
 cp "$tmp/recorder" "$tmp/node-bin/node"
 export RECORD_DIR="$tmp/calls" RECORD_COUNT="$tmp/count" RECORD_MARKER=$marker
 export RECORD_PRESENCE="${secrets[*]} RUST_LOG"
@@ -136,11 +138,12 @@ unwanted=(APPLE_API_KEY=key APPLE_API_ISSUER=issuer APPLE_API_KEY_PATH=/tmp/key.
   TAURI_CLI_VERBOSITY=2 CI=false TAURI_APP_PATH=/elsewhere APPLE_SIGNING_IDENTITY="Apple Development: Other (ZZZZZ99999)")
 bundle_vars=(SIGNING_IDENTITY="$identity" TAURI_SIGNING_PRIVATE_KEY=private TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
   APPLE_CERTIFICATE=certificate APPLE_CERTIFICATE_PASSWORD=password "${unwanted[@]}")
-bundle_args="args --dir desktop exec tauri bundle --target aarch64-apple-darwin --bundles app,dmg --config $config"
+bundle_args="args bundle --target aarch64-apple-darwin --bundles app,dmg --config $config"
 
 expect_bundle_environment() {
   local v
   expect_line "$1" "$bundle_args"
+  expect_line "$1" "cwd $repo/desktop"
   expect_line "$1" "value TAURI_APP_PATH=$repo/desktop/src-tauri"
   expect_line "$1" "value TAURI_CLI_VERBOSITY=0"
   expect_line "$1" "value CI=true"
@@ -151,21 +154,29 @@ expect_bundle_environment() {
   done
 }
 
-run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID= APPLE_PASSWORD= APPLE_TEAM_ID= -- release-bundle
+run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID= APPLE_PASSWORD= APPLE_TEAM_ID= -- release-bundle TAURI_CLI="$tmp/bin/tauri"
 expect_status 0
-expect_calls plutil pnpm
+expect_calls plutil tauri
 expect_bundle_environment "$(call 2)"
 for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do expect_line "$(call 2)" "unset $v"; done
 finish "release-bundle without notarization signs with SIGNING_IDENTITY and passes no notarization variable"
 
-run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id APPLE_PASSWORD=app-password APPLE_TEAM_ID=ABCDE12345 -- release-bundle
+run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id APPLE_PASSWORD=app-password APPLE_TEAM_ID=ABCDE12345 -- release-bundle TAURI_CLI="$tmp/bin/tauri"
 expect_status 0
-expect_calls plutil pnpm xcrun xcrun
+expect_calls plutil tauri xcrun xcrun
 expect_bundle_environment "$(call 2)"
 for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do expect_line "$(call 2)" "set $v"; done
 expect_line "$(call 3)" "args notarytool submit $dmg --apple-id id --password app-password --team-id ABCDE12345 --wait"
 expect_line "$(call 4)" "args stapler staple $dmg"
 finish "release-bundle with the three notarization variables passes them to the bundler and notarizes the DMG"
+
+run_make "$tmp/bin" "${bundle_vars[@]}" -- -n release-bundle
+expect_status 0
+command=$(grep -F ' bundle --target ' "$tmp/out" || true)
+[[ $command =~ (^|[[:space:]])"node $repo/desktop/node_modules/@tauri-apps/cli/tauri.js bundle --target " ]] ||
+  problem "the bundle command does not run the Tauri CLI's entry script with node: $command"
+[[ $command != *pnpm* ]] || problem "the bundle command runs pnpm: $command"
+finish "release-bundle runs the Tauri CLI's entry script with node and not through pnpm"
 
 run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id -- release-bundle
 expect_status 2

@@ -157,6 +157,10 @@ RELEASE_ARCHIVE := $(RELEASE_BUNDLE_DIR)/macos/Switchboard.app.tar.gz
 # Only the release targets pass this overlay, so it is what makes a build a
 # release build. Absolute, because the CLI reads a relative path from desktop/.
 RELEASE_CONFIG := $(CURDIR)/desktop/src-tauri/tauri.release.conf.json
+# The Tauri CLI's own entry script, run with Node. release-bundle does not run
+# pnpm, because pnpm runs a repository's .pnpmfile.cjs on every command, exec
+# included, and the bundle step holds the keys.
+TAURI_CLI := node $(CURDIR)/desktop/node_modules/@tauri-apps/cli/tauri.js
 # Notarization uses the Apple ID route only.
 NOTARIZATION_VARS := APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
 NOTARIZATION_SET := [ -n "$${APPLE_ID:-}" ] && [ -n "$${APPLE_PASSWORD:-}" ] && [ -n "$${APPLE_TEAM_ID:-}" ]
@@ -183,24 +187,24 @@ release-compile: $(PNPM_STAMP)
 # workflow decides how dependencies are installed.
 #
 # A bundle hook would run on the machine that holds the keys, so the hook check
-# allows only the two config files, TAURI_APP_PATH stops Tauri from finding a
-# config directory other than desktop/src-tauri, and the CLI runs through
-# `pnpm exec` rather than the package's `tauri` script. TAURI_CLI_VERBOSITY=0
-# overrides -v, and RUST_LOG is removed, because the CLI's debug log prints the
-# certificate password. CI=true makes the bundler skip the AppleScript that
-# arranges the DMG window in Finder, as it does in GitHub Actions, so the build
-# needs no permission to control Finder. With the three notarization variables
-# set, Tauri notarizes and staples the app, and this target does the same for
-# the DMG; otherwise none of them reaches Tauri, and neither do the App Store
-# Connect API variables in any case.
+# requires tauri.conf.json and allows only the two config files, and
+# TAURI_APP_PATH stops Tauri from finding a config directory other than
+# desktop/src-tauri. The CLI runs from desktop/, as the package's scripts do.
+# TAURI_CLI_VERBOSITY=0 overrides -v, and RUST_LOG is removed, because the CLI's
+# debug log prints the certificate password. CI=true makes the bundler skip, by
+# default, the AppleScript that arranges the DMG window in Finder, as it does in
+# GitHub Actions, so the build needs no permission to control Finder. With the
+# three notarization variables set, Tauri notarizes and staples the app, and
+# this target does the same for the DMG; otherwise none of them reaches Tauri,
+# and neither do the App Store Connect API variables in any case.
 release-bundle:
 	$(require_bundle_inputs)
 	scripts/updater-pubkey.sh "$(RELEASE_CONFIG)" >/dev/null
 	scripts/check-bundle-hooks.sh desktop/src-tauri "$(RELEASE_CONFIG)"
 	if $(NOTARIZATION_SET); then sign_only=; else sign_only="$(foreach v,$(NOTARIZATION_VARS),-u $(v))"; fi; \
-	env $$sign_only -u APPLE_API_KEY -u APPLE_API_ISSUER -u APPLE_API_KEY_PATH -u RUST_LOG \
+	cd desktop && env $$sign_only -u APPLE_API_KEY -u APPLE_API_ISSUER -u APPLE_API_KEY_PATH -u RUST_LOG \
 		CI=true TAURI_CLI_VERBOSITY=0 TAURI_APP_PATH="$(CURDIR)/desktop/src-tauri" APPLE_SIGNING_IDENTITY="$$SIGNING_IDENTITY" \
-		pnpm --dir desktop exec tauri bundle --target $(RELEASE_TARGET) --bundles app,dmg --config "$(RELEASE_CONFIG)"
+		$(TAURI_CLI) bundle --target $(RELEASE_TARGET) --bundles app,dmg --config "$(RELEASE_CONFIG)"
 	if $(NOTARIZATION_SET); then \
 		dmg="$(RELEASE_BUNDLE_DIR)/dmg/Switchboard_$$(scripts/workspace-version.sh)_aarch64.dmg"; \
 		xcrun notarytool submit "$$dmg" --apple-id "$$APPLE_ID" --password "$$APPLE_PASSWORD" --team-id "$$APPLE_TEAM_ID" --wait && \
@@ -362,25 +366,25 @@ cli-surface:
 # CFBundleShortVersionString, which allows only three integers, so a suffix
 # such as -rc.1 is refused. awk reads VERSION through ENVIRON, because -v would
 # decode backslash escapes before the check. If Cargo fails, both files go back
-# to what they were, and a lockfile that did not exist is removed.
+# to what they were.
 set-version:
 	@awk 'BEGIN { exit !(ENVIRON["VERSION"] ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/) }' || { \
 		echo "usage: make set-version VERSION=x.y.z, three integers with no leading zeros and no suffix" >&2; exit 2; }
+	@test -f Cargo.lock || { echo "Cargo.lock is missing; set-version updates the committed lockfile" >&2; exit 1; }
 	awk ' \
 		/^\[/ { in_table = ($$0 == "[workspace.package]") } \
 		in_table && !done && /^version[ \t]*=/ { print "version = \"" ENVIRON["VERSION"] "\""; done = 1; next } \
 		{ print } \
 		END { exit !done }' Cargo.toml > Cargo.toml.tmp || { \
 		rm -f Cargo.toml.tmp; echo "no version line in [workspace.package] of Cargo.toml" >&2; exit 1; }
-	@had_lock=; cp Cargo.toml Cargo.toml.bak; \
-	if [ -f Cargo.lock ]; then had_lock=1; cp Cargo.lock Cargo.lock.bak; fi; \
-	mv Cargo.toml.tmp Cargo.toml; \
-	if cargo update --workspace; then \
-		rm -f Cargo.toml.bak Cargo.lock.bak; \
+	@backup=$$(mktemp -d "$${TMPDIR:-/tmp}/set-version.XXXXXX") && cp Cargo.toml Cargo.lock "$$backup/" || { \
+		rm -rf "$$backup" Cargo.toml.tmp; echo "cannot back up Cargo.toml and Cargo.lock, so nothing changed" >&2; exit 1; }; \
+	if mv Cargo.toml.tmp Cargo.toml && cargo update --workspace; then \
+		rm -rf "$$backup"; \
+	elif cp "$$backup/Cargo.toml" "$$backup/Cargo.lock" . && rm -rf "$$backup" Cargo.toml.tmp; then \
+		echo "set-version failed, so Cargo.toml and Cargo.lock are as they were" >&2; exit 1; \
 	else \
-		mv Cargo.toml.bak Cargo.toml; \
-		if [ -n "$$had_lock" ]; then mv Cargo.lock.bak Cargo.lock; else rm -f Cargo.lock; fi; \
-		echo "cargo update --workspace failed, so Cargo.toml and Cargo.lock are as they were" >&2; exit 1; \
+		echo "set-version failed, and restoring Cargo.toml and Cargo.lock from $$backup failed too" >&2; exit 1; \
 	fi
 
 # Tests for the repo's scripts and their Makefile targets on throwaway inputs:

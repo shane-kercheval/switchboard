@@ -157,10 +157,12 @@ RELEASE_ARCHIVE := $(RELEASE_BUNDLE_DIR)/macos/Switchboard.app.tar.gz
 # Only the release targets pass this overlay, so it is what makes a build a
 # release build. Absolute, because the CLI reads a relative path from desktop/.
 RELEASE_CONFIG := $(CURDIR)/desktop/src-tauri/tauri.release.conf.json
-# The Tauri CLI's own entry script, run with Node. release-bundle does not run
-# pnpm, because pnpm runs a repository's .pnpmfile.cjs on every command, exec
-# included, and the bundle step holds the keys.
-TAURI_CLI := node $(CURDIR)/desktop/node_modules/@tauri-apps/cli/tauri.js
+# The Tauri CLI's own entry script, run with Node from desktop/. release-bundle
+# does not run pnpm, because pnpm runs a repository's .pnpmfile.cjs on every
+# command, exec included, and the bundle step holds the keys. The recipe expands
+# TAURI_CLI unquoted, so the path is relative: the shell would split an absolute
+# path where the checkout's path holds a space.
+TAURI_CLI := node ./node_modules/@tauri-apps/cli/tauri.js
 # Notarization uses the Apple ID route only.
 NOTARIZATION_VARS := APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
 NOTARIZATION_SET := [ -n "$${APPLE_ID:-}" ] && [ -n "$${APPLE_PASSWORD:-}" ] && [ -n "$${APPLE_TEAM_ID:-}" ]

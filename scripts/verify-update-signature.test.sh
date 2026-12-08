@@ -149,18 +149,13 @@ fi
 # The real cases need Ed25519 keys, the kind Tauri uses, which minisign makes
 # with -E. A minisign that cannot is skipped, as is a missing one.
 real="$tmp/real"
-usable=
+generated=
 if [[ -n $real_minisign ]]; then
   mkdir "$real"
-  usable=1
+  generated=1
   for pair in current other; do
     if ! "$real_minisign" -G -E -W -f -p "$real/$pair.pub" -s "$real/$pair.key" >/dev/null 2>&1; then
-      usable=
-      break
-    fi
-    base64 <"$real/$pair.pub" | tr -d '\n' >"$real/$pair.tauri.pub"
-    if ! "$repo/scripts/updater-pubkey.sh" --pub "$real/$pair.tauri.pub" >/dev/null 2>&1; then
-      usable=
+      generated=
       break
     fi
   done
@@ -168,9 +163,24 @@ fi
 
 if [[ -z $real_minisign ]]; then
   echo "note real minisign cases not run: minisign is not installed"
-elif [[ -z $usable ]]; then
+elif [[ -z $generated ]]; then
   echo "note real minisign cases not run: $real_minisign cannot generate an Ed25519 key with -G -E"
 else
+  name="real minisign: updater-pubkey.sh accepts a generated public key"
+  rejected=
+  for pair in current other; do
+    base64 <"$real/$pair.pub" | tr -d '\n' >"$real/$pair.tauri.pub"
+    if ! "$repo/scripts/updater-pubkey.sh" --pub "$real/$pair.tauri.pub" >"$out" 2>&1; then
+      rejected=$pair
+      break
+    fi
+  done
+  if [[ -z $rejected ]]; then
+    pass "$name"
+  else
+    fail_test "$name" "updater-pubkey.sh rejected the $rejected key"
+  fi
+
   # sign <secret key> <archive> <.sig to write>: a signature in Tauri's format.
   sign() {
     "$real_minisign" -S -s "$1" -m "$2" -x "$real/signature.minisig" \

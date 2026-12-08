@@ -76,7 +76,7 @@ finish() {
 }
 
 # run_make <PATH prefix> [VAR=value...] -- <make arguments...>
-# Runs make in the repo with only the given variables added to the environment,
+# Runs make in the repo, or in run_dir when it is set, with only the given variables added to the environment,
 # a stamp file in place of node_modules/.install-stamp, and a fresh record. Sets status.
 run_make() {
   local path=$1 vars=()
@@ -90,7 +90,7 @@ run_make() {
   mkdir "$tmp/calls"
   status=0
   env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL PATH="$path:$PATH" ${vars[@]+"${vars[@]}"} \
-    make -C "$repo" --no-print-directory PNPM_STAMP="$tmp/stamp" "$@" >"$tmp/out" 2>&1 || status=$?
+    make -C "${run_dir:-$repo}" --no-print-directory PNPM_STAMP="$tmp/stamp" "$@" >"$tmp/out" 2>&1 || status=$?
 }
 
 calls() { ls "$tmp/calls" | sed 's/^[0-9]*-//' | paste -sd ' ' -; }
@@ -173,10 +173,36 @@ finish "release-bundle with the three notarization variables passes them to the 
 run_make "$tmp/bin" "${bundle_vars[@]}" -- -n release-bundle
 expect_status 0
 command=$(grep -F ' bundle --target ' "$tmp/out" || true)
-[[ $command =~ (^|[[:space:]])"node $repo/desktop/node_modules/@tauri-apps/cli/tauri.js bundle --target " ]] ||
+[[ $command =~ (^|[[:space:]])"node ./node_modules/@tauri-apps/cli/tauri.js bundle --target " ]] ||
   problem "the bundle command does not run the Tauri CLI's entry script with node: $command"
 [[ $command != *pnpm* ]] || problem "the bundle command runs pnpm: $command"
 finish "release-bundle runs the Tauri CLI's entry script with node and not through pnpm"
+
+# A copy of the repo whose path holds a space, with a fake entry script where
+# TAURI_CLI looks for the real one. The fake writes its arguments as JSON, so a
+# split argument shows, and then runs the recorder.
+spaced="$(cd "$tmp" && pwd -P)/with space/repo"
+cli_dir="$spaced/desktop/node_modules/@tauri-apps/cli"
+mkdir -p "$spaced/desktop/src-tauri" "$cli_dir"
+cp "$repo/Makefile" "$spaced/"
+cp -R "$repo/scripts" "$spaced/"
+cp "$repo/desktop/src-tauri/tauri.conf.json" "$repo/desktop/src-tauri/tauri.release.conf.json" "$spaced/desktop/src-tauri/"
+cat >"$cli_dir/tauri.js" <<EOF
+const args = process.argv.slice(2);
+require("fs").writeFileSync("$tmp/entry-args", JSON.stringify(args));
+require("child_process").execFileSync("$tmp/bin/tauri", args, { stdio: "inherit" });
+EOF
+spaced_config="$spaced/desktop/src-tauri/tauri.release.conf.json"
+rm -f "$tmp/entry-args"
+run_dir=$spaced run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID= APPLE_PASSWORD= APPLE_TEAM_ID= -- release-bundle
+expect_status 0
+expect_calls plutil tauri
+expected_args='["bundle","--target","aarch64-apple-darwin","--bundles","app,dmg","--config","'"$spaced_config"'"]'
+[[ $(cat "$tmp/entry-args" 2>/dev/null) == "$expected_args" ]] ||
+  problem "the entry script received $(cat "$tmp/entry-args" 2>/dev/null || echo nothing), expected $expected_args"
+expect_line "$(call 2)" "cwd $spaced/desktop"
+expect_line "$(call 2)" "value TAURI_APP_PATH=$spaced/desktop/src-tauri"
+finish "release-bundle runs the entry script with node in a checkout whose path holds a space"
 
 run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id -- release-bundle
 expect_status 2

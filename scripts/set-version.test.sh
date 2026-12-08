@@ -20,8 +20,8 @@ fail_test() {
   failures=$((failures + 1))
 }
 
-# A table before [workspace.package] with its own `version` line, which must
-# never change.
+# Tables before and after [workspace.package] with their own `version` lines,
+# which must never change.
 manifest() {
   cat <<EOF
 [workspace]
@@ -34,6 +34,9 @@ version = "7.7.7"
 [workspace.package]
 version = "$1"
 edition = "2021"
+
+[workspace.metadata.after]
+version = "8.8.8"
 EOF
 }
 
@@ -49,8 +52,9 @@ fresh_workspace() {
   cp "$ws/Cargo.lock" "$tmp/Cargo.lock.before"
 }
 
+# The nested make inherits no flags from a make that runs this test.
 set_version() {
-  make -s -f "$repo/Makefile" -C "$ws" set-version "VERSION=$1" >"$out" 2>&1
+  env -u MAKEFLAGS -u MFLAGS make -s -f "$repo/Makefile" -C "$ws" set-version "VERSION=$1" >"$out" 2>&1
 }
 
 lock_version() { awk '/^name = "member"$/ { getline; print $3 }' "$ws/Cargo.lock" | tr -d '"'; }
@@ -67,7 +71,8 @@ else
   pass "$name"
 fi
 
-for bad in 1.0.0-rc.1 1.0 01.0.0 1.2.03 "" "1.2.3 " v1.2.3 1.2.3.4 "1.2.3
+# '\061.2.3' is 1.2.3 with an octal escape for the 1, which awk -v would decode.
+for bad in 1.0.0-rc.1 1.0 01.0.0 1.2.03 "" "1.2.3 " v1.2.3 1.2.3.4 '\061.2.3' "1.2.3
 4.5.6"; do
   name="'$bad' is refused and changes nothing"
   fresh_workspace
@@ -93,6 +98,47 @@ elif ! grep -qF "no version line in [workspace.package]" "$out"; then
   fail_test "$name" "the failure is not named"
 elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || [[ -e "$ws/Cargo.toml.tmp" ]]; then
   fail_test "$name" "the manifest changed or a temporary file was left"
+else
+  pass "$name"
+fi
+
+# A second member that the first depends on with a version requirement, which
+# Cargo cannot resolve once the workspace version changes.
+pin_dependency() {
+  mkdir -p "$ws/dep/src"
+  printf '[package]\nname = "dep"\nversion.workspace = true\nedition.workspace = true\n' >"$ws/dep/Cargo.toml"
+  touch "$ws/dep/src/lib.rs"
+  sed -i '' 's/^members = \["member"\]$/members = ["member", "dep"]/' "$ws/Cargo.toml"
+  printf '\n[dependencies]\ndep = { version = "0.0.1", path = "../dep" }\n' >>"$ws/member/Cargo.toml"
+}
+
+name="when Cargo fails, Cargo.toml and Cargo.lock are put back byte for byte"
+fresh_workspace
+pin_dependency
+(cd "$ws" && cargo generate-lockfile -q)
+cp "$ws/Cargo.toml" "$tmp/Cargo.toml.before"
+cp "$ws/Cargo.lock" "$tmp/Cargo.lock.before"
+if set_version 2.0.0; then
+  fail_test "$name" "make succeeded"
+elif ! grep -qF "Cargo.toml and Cargo.lock are as they were" "$out"; then
+  fail_test "$name" "the failure is not named"
+elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || ! cmp -s "$ws/Cargo.lock" "$tmp/Cargo.lock.before"; then
+  fail_test "$name" "a file changed"
+elif compgen -G "$ws/Cargo.*.bak" >/dev/null || [[ -e "$ws/Cargo.toml.tmp" ]]; then
+  fail_test "$name" "a backup or temporary file was left"
+else
+  pass "$name"
+fi
+
+name="when Cargo fails without a lockfile, no lockfile is left"
+fresh_workspace
+pin_dependency
+rm "$ws/Cargo.lock"
+cp "$ws/Cargo.toml" "$tmp/Cargo.toml.before"
+if set_version 2.0.0; then
+  fail_test "$name" "make succeeded"
+elif ! cmp -s "$ws/Cargo.toml" "$tmp/Cargo.toml.before" || [[ -e "$ws/Cargo.lock" ]]; then
+  fail_test "$name" "the manifest changed or a lockfile was left"
 else
   pass "$name"
 fi

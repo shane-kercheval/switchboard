@@ -2,7 +2,7 @@
   "bundle": { "createUpdaterArtifacts": true },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_UPDATE_PUBLIC_KEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyNEE2Nzc1NzAzRjY2NDEKUldSQlpqOXdkV2RLRW9jNzJMNkxsd1Y2Q0FaOHIzOVV3TnZDa1BLbzRQQzZvMGFodGMzUllZNlUK",
       "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/shane-kercheval/switchboard/releases/latest/download/latest.json"

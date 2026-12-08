@@ -5,10 +5,11 @@ LIVE_PKGS := -p switchboard-harness -p switchboard-dispatcher -p switchboard-app
 
 # Fetch frontend (JS/TS) dependencies into node_modules. This installs the
 # project's *dependencies*, not the app — to install the built app into
-# /Applications, see `install-app` / `deploy`.
+# /Applications, see `install-app` / `deploy`. Neither command receives a
+# signing credential (WITHOUT_SIGNING_SECRETS, below).
 install:
-	@node -e 'const m=Number(process.versions.node.split(".")[0]); if(m<22){console.error("Switchboard needs Node >= 22 (you have "+process.versions.node+"). Switch Node versions and retry.");process.exit(1)}'
-	pnpm install --frozen-lockfile
+	@$(WITHOUT_SIGNING_SECRETS) node -e 'const m=Number(process.versions.node.split(".")[0]); if(m<22){console.error("Switchboard needs Node >= 22 (you have "+process.versions.node+"). Switch Node versions and retry.");process.exit(1)}'
+	$(WITHOUT_SIGNING_SECRETS) pnpm install --frozen-lockfile
 	@touch $(PNPM_STAMP)
 
 # Targets that run the frontend depend on this stamp rather than on `install`,
@@ -56,10 +57,20 @@ dev: $(PNPM_STAMP)
 # ones included.
 APPLE_CERT_AND_NOTARY_VARS := APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
 
-# A source build signs ad hoc, or with the certificate that SIGNING_IDENTITY
-# names, and is never notarized. The bundler prefers APPLE_SIGNING_IDENTITY to
-# the config's signingIdentity, so it is set from SIGNING_IDENTITY or removed.
-SOURCE_BUILD_ENV = env $(foreach v,$(APPLE_CERT_AND_NOTARY_VARS),-u $(v)) $(if $(SIGNING_IDENTITY),APPLE_SIGNING_IDENTITY="$$SIGNING_IDENTITY",-u APPLE_SIGNING_IDENTITY)
+# Every variable that holds or locates a signing or notarization credential,
+# including the names older Tauri versions read. Only the bundle step needs
+# them, so dependency installs, the key check, and the release compile run
+# without them, and without MAKEFLAGS and MFLAGS, which carry every variable
+# given on the make command line.
+SIGNING_SECRETS := $(APPLE_CERT_AND_NOTARY_VARS) TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_PRIVATE_KEY TAURI_PRIVATE_KEY_PASSWORD TAURI_PRIVATE_KEY_PATH
+WITHOUT_SIGNING_SECRETS := env $(foreach v,$(SIGNING_SECRETS) MAKEFLAGS MFLAGS,-u $(v))
+
+# A source build is never notarized. `build` signs with the certificate that a
+# non-blank SIGNING_IDENTITY names, and otherwise ad hoc like `debug-app`. The
+# bundler prefers APPLE_SIGNING_IDENTITY to the config's signingIdentity, so it
+# is set from SIGNING_IDENTITY or removed.
+AD_HOC_BUILD_ENV := env $(foreach v,$(APPLE_CERT_AND_NOTARY_VARS) APPLE_SIGNING_IDENTITY,-u $(v))
+BUILD_ENV = $(if $(strip $(SIGNING_IDENTITY)),env $(foreach v,$(APPLE_CERT_AND_NOTARY_VARS),-u $(v)) APPLE_SIGNING_IDENTITY="$$SIGNING_IDENTITY",$(AD_HOC_BUILD_ENV))
 
 # Release build of the macOS .app bundle (the only artifact that carries the
 # bundled icon). `--bundles app` skips the .dmg packaging step. Output:
@@ -72,7 +83,7 @@ SOURCE_BUILD_ENV = env $(foreach v,$(APPLE_CERT_AND_NOTARY_VARS),-u $(v)) $(if $
 #
 #   make deploy SIGNING_IDENTITY="Developer ID Application: <name> (<team id>)"
 build: $(PNPM_STAMP)
-	$(SOURCE_BUILD_ENV) $(DESKTOP) tauri build --bundles app
+	$(BUILD_ENV) $(DESKTOP) tauri build --bundles app
 	# Guards a *runtime* precondition, not a distribution one: UNUserNotificationCenter
 	# silently refuses to deliver from a bundle without a real signature, so losing
 	# the ad-hoc signingIdentity would ship an app whose notifications just stop with
@@ -121,7 +132,7 @@ DEBUG_APP := $(HOME)/Applications/$(DEBUG_APP_NAME).app
 DEBUG_APP_CONFIG := {"productName":"$(DEBUG_APP_NAME)","identifier":"$(DEBUG_APP_ID)"}
 
 debug-app: $(PNPM_STAMP)
-	$(SOURCE_BUILD_ENV) $(DESKTOP) tauri build --debug --bundles app --config '$(DEBUG_APP_CONFIG)'
+	$(AD_HOC_BUILD_ENV) $(DESKTOP) tauri build --debug --bundles app --config '$(DEBUG_APP_CONFIG)'
 	codesign --verify --deep --strict "target/debug/bundle/macos/$(DEBUG_APP_NAME).app"
 	rm -rf "$(DEBUG_APP)"
 	mkdir -p "$(HOME)/Applications"
@@ -146,37 +157,50 @@ RELEASE_ARCHIVE := $(RELEASE_BUNDLE_DIR)/macos/Switchboard.app.tar.gz
 # Only the release targets pass this overlay, so it is what makes a build a
 # release build. Absolute, because the CLI reads a relative path from desktop/.
 RELEASE_CONFIG := $(CURDIR)/desktop/src-tauri/tauri.release.conf.json
-# The secrets that no code run during compilation, such as a dependency's build
-# script, may read. MAKEFLAGS goes too, because it carries every variable given
-# on the make command line.
-RELEASE_SECRETS := APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# Notarization uses the Apple ID route only.
+NOTARIZATION_VARS := APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
 NOTARIZATION_SET := [ -n "$${APPLE_ID:-}" ] && [ -n "$${APPLE_PASSWORD:-}" ] && [ -n "$${APPLE_TEAM_ID:-}" ]
 
+# The three notarization variables must be all set or all empty: with only some
+# of them, the build would skip notarization and still pass its checks.
 define require_bundle_inputs
-@test -n "$${SIGNING_IDENTITY:-}" || { echo "Set SIGNING_IDENTITY to the certificate's name: 'Developer ID Application: <name> (<team id>)'" >&2; exit 1; }
+@case "$${SIGNING_IDENTITY:-}" in *[![:space:]]*) ;; *) echo "Set SIGNING_IDENTITY to the certificate's name: 'Developer ID Application: <name> (<team id>)'" >&2; exit 1 ;; esac
 @test -n "$${TAURI_SIGNING_PRIVATE_KEY:-}" || { echo "Set TAURI_SIGNING_PRIVATE_KEY to the content of the update key's private half" >&2; exit 1; }
+@set=; missing=; for v in $(NOTARIZATION_VARS); do eval "value=\$${$$v:-}"; if [ -n "$$value" ]; then set=1; else missing="$$missing $$v"; fi; done; \
+	if [ -n "$$set" ] && [ -n "$$missing" ]; then echo "Notarizing needs APPLE_ID, APPLE_PASSWORD, and APPLE_TEAM_ID together. Missing:$$missing" >&2; exit 1; fi
 endef
 
 # The overlay applies here too, because the updater configuration is compiled
 # into the binary. Signs nothing and never reads SIGNING_IDENTITY.
 release-compile: $(PNPM_STAMP)
-	scripts/updater-pubkey.sh >/dev/null
-	env $(foreach v,$(RELEASE_SECRETS) MAKEFLAGS MFLAGS,-u $(v)) $(NO_INCR) \
+	$(WITHOUT_SIGNING_SECRETS) scripts/updater-pubkey.sh "$(RELEASE_CONFIG)" >/dev/null
+	$(WITHOUT_SIGNING_SECRETS) $(NO_INCR) \
 		$(DESKTOP) tauri build --no-bundle --target $(RELEASE_TARGET) --config "$(RELEASE_CONFIG)" -- --locked
 
-# Bundles what release-compile built, and starts no pnpm install: the release
-# workflow decides how dependencies are installed. A bundle hook would run on
-# the machine that holds the keys, so none is allowed. CI=true makes the bundler
-# skip the AppleScript that arranges the DMG window in Finder, as it does in
-# GitHub Actions, so the build needs no permission to control Finder. With
-# the three notarization variables set, Tauri notarizes and staples the app, and
-# this target does the same for the DMG.
+# Expects the binary that release-compile built from the same commit, version,
+# and overlay, and does not check it: the bundler takes the version and the
+# update key from the checkout. Starts no pnpm install, because the release
+# workflow decides how dependencies are installed.
+#
+# A bundle hook would run on the machine that holds the keys, so the hook check
+# allows only the two config files, TAURI_APP_PATH stops Tauri from finding a
+# config directory other than desktop/src-tauri, and the CLI runs through
+# `pnpm exec` rather than the package's `tauri` script. TAURI_CLI_VERBOSITY=0
+# overrides -v, and RUST_LOG is removed, because the CLI's debug log prints the
+# certificate password. CI=true makes the bundler skip the AppleScript that
+# arranges the DMG window in Finder, as it does in GitHub Actions, so the build
+# needs no permission to control Finder. With the three notarization variables
+# set, Tauri notarizes and staples the app, and this target does the same for
+# the DMG; otherwise none of them reaches Tauri, and neither do the App Store
+# Connect API variables in any case.
 release-bundle:
 	$(require_bundle_inputs)
-	scripts/updater-pubkey.sh >/dev/null
-	scripts/check-bundle-hooks.sh desktop/src-tauri
-	CI=true APPLE_SIGNING_IDENTITY="$$SIGNING_IDENTITY" \
-		$(DESKTOP) tauri bundle --target $(RELEASE_TARGET) --bundles app,dmg --config "$(RELEASE_CONFIG)"
+	scripts/updater-pubkey.sh "$(RELEASE_CONFIG)" >/dev/null
+	scripts/check-bundle-hooks.sh desktop/src-tauri "$(RELEASE_CONFIG)"
+	if $(NOTARIZATION_SET); then sign_only=; else sign_only="$(foreach v,$(NOTARIZATION_VARS),-u $(v))"; fi; \
+	env $$sign_only -u APPLE_API_KEY -u APPLE_API_ISSUER -u APPLE_API_KEY_PATH -u RUST_LOG \
+		CI=true TAURI_CLI_VERBOSITY=0 TAURI_APP_PATH="$(CURDIR)/desktop/src-tauri" APPLE_SIGNING_IDENTITY="$$SIGNING_IDENTITY" \
+		pnpm --dir desktop exec tauri bundle --target $(RELEASE_TARGET) --bundles app,dmg --config "$(RELEASE_CONFIG)"
 	if $(NOTARIZATION_SET); then \
 		dmg="$(RELEASE_BUNDLE_DIR)/dmg/Switchboard_$$(scripts/workspace-version.sh)_aarch64.dmg"; \
 		xcrun notarytool submit "$$dmg" --apple-id "$$APPLE_ID" --password "$$APPLE_PASSWORD" --team-id "$$APPLE_TEAM_ID" --wait && \
@@ -336,18 +360,28 @@ cli-surface:
 # root Cargo.toml's [workspace.package] table, then brings Cargo.lock in line
 # because CI builds with --locked. The version becomes the bundle's
 # CFBundleShortVersionString, which allows only three integers, so a suffix
-# such as -rc.1 is refused.
+# such as -rc.1 is refused. awk reads VERSION through ENVIRON, because -v would
+# decode backslash escapes before the check. If Cargo fails, both files go back
+# to what they were, and a lockfile that did not exist is removed.
 set-version:
-	@awk -v v="$$VERSION" 'BEGIN { exit !(v ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/) }' || { \
+	@awk 'BEGIN { exit !(ENVIRON["VERSION"] ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/) }' || { \
 		echo "usage: make set-version VERSION=x.y.z, three integers with no leading zeros and no suffix" >&2; exit 2; }
-	awk -v v="$$VERSION" ' \
+	awk ' \
 		/^\[/ { in_table = ($$0 == "[workspace.package]") } \
-		in_table && !done && /^version[ \t]*=/ { print "version = \"" v "\""; done = 1; next } \
+		in_table && !done && /^version[ \t]*=/ { print "version = \"" ENVIRON["VERSION"] "\""; done = 1; next } \
 		{ print } \
 		END { exit !done }' Cargo.toml > Cargo.toml.tmp || { \
 		rm -f Cargo.toml.tmp; echo "no version line in [workspace.package] of Cargo.toml" >&2; exit 1; }
-	mv Cargo.toml.tmp Cargo.toml
-	cargo update --workspace
+	@had_lock=; cp Cargo.toml Cargo.toml.bak; \
+	if [ -f Cargo.lock ]; then had_lock=1; cp Cargo.lock Cargo.lock.bak; fi; \
+	mv Cargo.toml.tmp Cargo.toml; \
+	if cargo update --workspace; then \
+		rm -f Cargo.toml.bak Cargo.lock.bak; \
+	else \
+		mv Cargo.toml.bak Cargo.toml; \
+		if [ -n "$$had_lock" ]; then mv Cargo.lock.bak Cargo.lock; else rm -f Cargo.lock; fi; \
+		echo "cargo update --workspace failed, so Cargo.toml and Cargo.lock are as they were" >&2; exit 1; \
+	fi
 
 # Tests for the repo's scripts and their Makefile targets on throwaway inputs:
 # fake CLIs, a one-crate Cargo workspace, made-up keys, and small app bundles
@@ -358,7 +392,9 @@ test-scripts:
 	bash scripts/set-version.test.sh
 	bash scripts/check-bundle-hooks.test.sh
 	bash scripts/updater-pubkey.test.sh
+	bash scripts/verify-update-signature.test.sh
 	bash scripts/verify-release.test.sh
+	bash scripts/release-env.test.sh
 
 # Delete build artifacts nothing has touched in a week, WITHOUT throwing away
 # the warm cache (unlike `clean`, which forces a full rebuild).

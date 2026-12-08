@@ -1,26 +1,65 @@
 #!/usr/bin/env bash
-# Fails if a Tauri config file in the given directory sets a bundle hook
-# (`beforeBundleCommand`, or `before-bundle-command` in TOML). `tauri bundle`
-# runs that hook on the machine that holds the signing keys. A Tauri config file
-# is any file whose name starts with `tauri` or `Tauri` and ends in .json,
-# .json5, or .toml: the main config, the release overlay, and each
-# platform-specific file that Tauri merges without a --config flag. The check
-# matches the files' text and parses none of the three formats.
+# Fails if a Tauri config that `tauri bundle` reads could set a bundle hook,
+# which would run on the machine that holds the signing keys. In the Tauri
+# directory only tauri.conf.json and tauri.release.conf.json may exist: any
+# other file whose name starts with "tauri", in any letter case, fails, because
+# Tauri merges platform configs and JSON5 or TOML configs without a --config
+# flag, and macOS opens a file whose name differs only in case. Each allowed
+# file, and each config given after the directory, must be strict JSON whose
+# `build` object has neither `beforeBundleCommand` nor `before-bundle-command`.
+# Node parses it, so an escaped key is read as Tauri reads it.
 #
-# Usage: scripts/check-bundle-hooks.sh <directory>
+# Usage: scripts/check-bundle-hooks.sh <Tauri directory> [<config passed with --config>...]
 set -euo pipefail
 
-if [[ $# -ne 1 || ! -d $1 ]]; then
-  echo "usage: scripts/check-bundle-hooks.sh <directory>" >&2
+if [[ $# -lt 1 || ! -d $1 ]]; then
+  echo "usage: scripts/check-bundle-hooks.sh <Tauri directory> [<config passed with --config>...]" >&2
   exit 2
 fi
+dir=${1%/}
+shift
 
-shopt -s nullglob
-hooks=0
-for file in "$1"/[tT]auri*.json "$1"/[tT]auri*.json5 "$1"/[tT]auri*.toml; do
-  if grep -nE 'beforeBundleCommand|before-bundle-command' "$file" >&2; then
-    echo "$file sets a bundle hook, which would run where the signing keys are" >&2
-    hooks=1
-  fi
+failed=0
+configs=()
+shopt -s nullglob nocaseglob
+for file in "$dir"/tauri*; do
+  case $(basename "$file") in
+    tauri.conf.json | tauri.release.conf.json) configs+=("$file") ;;
+    *)
+      echo "$file is not tauri.conf.json or tauri.release.conf.json, and Tauri could read it while bundling" >&2
+      failed=1
+      ;;
+  esac
 done
-exit "$hooks"
+shopt -u nullglob nocaseglob
+configs+=("$@")
+
+for file in ${configs[@]+"${configs[@]}"}; do
+  node -e '
+    const fs = require("fs");
+    const file = process.argv[1];
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      console.error(`${file} cannot be read: ${error.message}`);
+      process.exit(1);
+    }
+    let config;
+    try {
+      config = JSON.parse(text);
+    } catch (error) {
+      console.error(`${file} is not strict JSON, so this check cannot read it: ${error.message}`);
+      process.exit(1);
+    }
+    const build = config !== null && typeof config === "object" ? config.build : undefined;
+    const hooks = ["beforeBundleCommand", "before-bundle-command"].filter(
+      (key) => build !== null && typeof build === "object" && Object.hasOwn(build, key),
+    );
+    if (hooks.length > 0) {
+      console.error(`${file} sets a bundle hook (${hooks.join(", ")}), which would run where the signing keys are`);
+      process.exit(1);
+    }
+  ' "$file" || failed=1
+done
+exit "$failed"

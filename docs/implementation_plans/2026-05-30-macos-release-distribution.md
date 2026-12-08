@@ -1,6 +1,8 @@
 # macOS Release and Distribution
 
-**Status:** proposed · **Created:** 2026-05-30
+**Status:** superseded · **Created:** 2026-05-30
+
+> [macOS release and in-app updates](2026-12-07-macos-release-and-in-app-updates.md) replaces milestones 2 to 5 of this plan, which were not built. Milestone 1 is implemented.
 
 Ship a distributable Switchboard build that macOS users — developers already using Claude Code, Codex, or Gemini — can install cleanly. The plan has five milestones: isolate dev and production config paths, consolidate version management (eliminating a three-file sync problem), automate builds via a GitHub Release CI workflow, add an in-app update notification, and create a Homebrew tap. The distributed build is **signed + notarized** with an Apple Developer ID so it launches without Gatekeeper friction.
 

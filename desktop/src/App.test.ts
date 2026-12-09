@@ -2957,6 +2957,25 @@ describe("App", () => {
     expect(visibleUpdateButtons()).toHaveLength(0);
   });
 
+  it("shows no Update button outside the row while Settings is open over the projects view", async () => {
+    backend.updateState = { type: "ready", version: "1.2.0", install_error: null };
+    seedProject({
+      projectId: "p-a",
+      directory: DIR_A,
+      name: "alpha",
+      agents: [agent({ id: "ag-1", project_id: "p-a", name: "assistant" })],
+    });
+    await mountApp();
+    await waitFor(() => expect(visibleUpdateButtons()).toHaveLength(1));
+
+    await fireEvent.click(
+      within(screen.getByTestId("projects-sidebar")).getByTestId("settings-button"),
+    );
+    await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+
+    expect(visibleUpdateButtons()).toHaveLength(0);
+  });
+
   it("opens Settings at the update row when the button reports a reinstall is needed", async () => {
     backend.updateState = { type: "reinstall_needed", message: "moved" };
     seedProject({

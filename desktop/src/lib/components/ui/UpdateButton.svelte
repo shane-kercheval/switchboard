@@ -8,39 +8,35 @@
   /// The Update button's look. `UpdateControl` decides what it shows.
   ///
   /// `disabled` is `aria-disabled`, not the `disabled` attribute, so hovering a
-  /// disabled button still opens the tooltip that says why.
+  /// disabled button still opens the tooltip that says why. The tooltip is
+  /// also the accessible name, because it carries the button's state.
   type Props = {
     look: "ready" | "busy" | "error";
     disabled?: boolean;
-    label: string;
+    /// Line breaks in it are kept.
     tooltip: string;
     testid?: string;
     onclick: () => void;
     class?: string;
   };
 
-  let {
-    look,
-    disabled = false,
-    label,
-    tooltip,
-    testid,
-    onclick,
-    class: className,
-  }: Props = $props();
+  let { look, disabled = false, tooltip, testid, onclick, class: className }: Props = $props();
 </script>
 
 <!-- Children mode, so that a long text such as an install error wraps. -->
 <Tooltip side="bottom">
-  <div class="max-w-72 text-[13px] font-medium">{tooltip}</div>
+  <div class="max-w-72 text-[13px] font-medium whitespace-pre-line">{tooltip}</div>
   {#snippet trigger(props)}
     <button
       {...props}
       type="button"
       onclick={() => {
+        // Replaces the trigger's own click handler, which would close the
+        // tooltip. Keep it, and don't add `reopen="fresh-hover"`, so a
+        // refusal's text replaces the old text in place.
         if (!disabled) onclick();
       }}
-      aria-label={label}
+      aria-label={tooltip}
       aria-disabled={disabled ? "true" : undefined}
       aria-busy={look === "busy" ? "true" : undefined}
       data-testid={testid}
@@ -50,7 +46,7 @@
         ICON_BUTTON_CLASS,
         className,
         look === "ready" && "text-accent hover:text-accent",
-        look === "error" && "text-destructive hover:text-destructive",
+        look === "error" && "text-status-failed hover:text-status-failed",
         disabled && "text-muted hover:text-muted cursor-not-allowed hover:bg-transparent",
       )}
     >

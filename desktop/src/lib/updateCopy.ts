@@ -3,6 +3,9 @@
 
 const RELEASES_URL = "https://github.com/shane-kercheval/switchboard/releases";
 
+const WAITING_FOR_WORK = "Switchboard can update once no agent or workflow is running.";
+const CHECKS_LATER = "It tries again later on its own.";
+
 export const UPDATE_LINKS = {
   /// The release's page, whose notes say what changed. Release tags are
   /// `v<version>`.
@@ -12,11 +15,10 @@ export const UPDATE_LINKS = {
 
 export const UPDATE_COPY = {
   button: {
-    label: "Update Switchboard",
     ready: (version: string): string => `Update to ${version} and restart`,
-    activeWork: (version: string): string =>
-      `Version ${version} is ready. Switchboard can update once no agent or workflow is running.`,
-    installFailed: (error: string): string => `${error} Click to try again.`,
+    activeWork: (version: string): string => `Version ${version} is ready. ${WAITING_FOR_WORK}`,
+    /// Two lines, because the plugin's error text may not end in a period.
+    installFailed: (error: string): string => `${error}\nClick to try again.`,
     installing: (version: string): string => `Installing ${version}…`,
     reinstallNeeded: "The update could not be installed. Click to see what to do.",
   },
@@ -30,9 +32,10 @@ export const UPDATE_COPY = {
     lastChecked: (when: string): string => `Last checked ${when}.`,
     checking: "Checking for updates…",
     downloading: (version: string): string => `Downloading version ${version}…`,
-    checkFailed: "Switchboard could not check for updates. It tries again every six hours.",
-    downloadFailed: "Switchboard could not download the update. It tries again every six hours.",
+    checkFailed: `Switchboard could not check for updates. ${CHECKS_LATER}`,
+    downloadFailed: `Switchboard could not download the update. ${CHECKS_LATER}`,
     ready: (version: string): string => `Version ${version} is ready to install.`,
+    waitingForWork: WAITING_FOR_WORK,
     installFailedCauses:
       "The update did not install. Usually Switchboard is not in the Applications folder, or the administrator password prompt was cancelled.",
     installing: (version: string): string => `Installing version ${version}…`,

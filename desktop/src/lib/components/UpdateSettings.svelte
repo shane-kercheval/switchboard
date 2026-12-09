@@ -2,9 +2,8 @@
   import Button from "$lib/components/ui/Button.svelte";
   import UpdateControl from "$lib/components/UpdateControl.svelte";
   import { checkForUpdate, openExternalUrl } from "$lib/api";
-  import { updates } from "$lib/state/updates.svelte";
+  import { updates, waitingForWork } from "$lib/state/updates.svelte";
   import { UPDATE_COPY, UPDATE_LINKS } from "$lib/updateCopy";
-  import { formatResetDateTime } from "$lib/utils";
 
   /// The Settings row for updates: the running version, the update state in
   /// words, and the actions that state allows.
@@ -23,12 +22,20 @@
       (state.type === "idle" ||
         state.type === "checking" ||
         state.type === "downloading" ||
-        state.type === "failed" ||
-        state.type === "ready"),
+        state.type === "failed"),
   );
   const checkRunning = $derived(
     state !== null && (state.type === "checking" || state.type === "downloading"),
   );
+
+  function formatLastChecked(iso: string): string {
+    return new Date(iso).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
 
   function open(url: string): void {
     void openExternalUrl(url).catch((err: unknown) => {
@@ -59,7 +66,7 @@
         {:else}
           <p>
             {copy.upToDate}
-            {copy.lastChecked(formatResetDateTime(Date.parse(state.last_checked)))}
+            {copy.lastChecked(formatLastChecked(state.last_checked))}
           </p>
         {/if}
       {:else if state.type === "checking"}
@@ -73,6 +80,9 @@
         <p class="text-xs" data-testid="update-failure-detail">{state.message}</p>
       {:else if state.type === "ready"}
         <p>{copy.ready(state.version)}</p>
+        {#if waitingForWork() !== null}
+          <p data-testid="update-waiting-for-work">{copy.waitingForWork}</p>
+        {/if}
         {#if state.install_error !== null}
           <p class="text-status-failed" data-testid="update-install-failure">
             {copy.installFailedCauses}

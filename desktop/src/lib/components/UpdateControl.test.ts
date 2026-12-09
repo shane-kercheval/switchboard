@@ -24,6 +24,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const READY: UpdateState = { type: "ready", version: "1.2.0", install_error: null };
+/// The plugin's text for a failed move, which has no closing period.
+const PLUGIN_ERROR = "Failed to move the new app into place";
 
 function snapshot(seq: number, state: UpdateState): UpdateSnapshot {
   return { seq, state, running_version: "1.0.0" };
@@ -215,13 +217,13 @@ describe("UpdateControl", () => {
     expect(installCalls()).toBe(1);
   });
 
-  it("shows a failed install's error and stays clickable", async () => {
-    await mount({ type: "ready", version: "1.2.0", install_error: "Permission denied." });
+  it("shows a failed install's error on its own line and stays clickable", async () => {
+    await mount({ type: "ready", version: "1.2.0", install_error: PLUGIN_ERROR });
 
     expect(button()).not.toHaveAttribute("aria-disabled");
-    expect(await hoverTooltip(button())).toBe(
-      UPDATE_COPY.button.installFailed("Permission denied."),
-    );
+    const tooltip = await hoverTooltip(button());
+    expect(tooltip).toBe(UPDATE_COPY.button.installFailed(PLUGIN_ERROR));
+    expect(tooltip.split("\n")).toEqual([PLUGIN_ERROR, expect.any(String)]);
     await fireEvent.click(button());
     expect(installCalls()).toBe(1);
   });
@@ -230,9 +232,9 @@ describe("UpdateControl", () => {
     await mount(READY, async () => {
       emitUpdate?.({
         seq: 2,
-        state: { type: "ready", version: "1.2.0", install_error: "Permission denied." },
+        state: { type: "ready", version: "1.2.0", install_error: PLUGIN_ERROR },
       });
-      throw { type: "install_failed", message: "Permission denied." };
+      throw { type: "install_failed", message: PLUGIN_ERROR };
     });
 
     await fireEvent.click(button());
@@ -240,8 +242,39 @@ describe("UpdateControl", () => {
     await tick();
 
     expect(button()).not.toHaveAttribute("aria-disabled");
-    expect(await hoverTooltip(button())).toBe(
-      UPDATE_COPY.button.installFailed("Permission denied."),
+    const tooltip = await hoverTooltip(button());
+    expect(tooltip).toBe(UPDATE_COPY.button.installFailed(PLUGIN_ERROR));
+    expect(tooltip.split("\n")).toEqual([PLUGIN_ERROR, expect.any(String)]);
+  });
+
+  it("names the button by what it would do or why it cannot", async () => {
+    await mount(READY);
+    expect(button()).toHaveAccessibleName(UPDATE_COPY.button.ready("1.2.0"));
+
+    anyProjectBusy.value = true;
+    await tick();
+    expect(button()).toHaveAccessibleName(UPDATE_COPY.button.activeWork("1.2.0"));
+
+    emitUpdate?.({ seq: 2, state: { type: "reinstall_needed", message: "moved" } });
+    await tick();
+    expect(button()).toHaveAccessibleName(UPDATE_COPY.button.reinstallNeeded);
+  });
+
+  it("shows a refusal from one copy of the button in every copy", async () => {
+    backend(READY, async () => {
+      throw { type: "active_work", message: "busy" };
+    });
+    await startUpdates();
+    render(UpdateControl, { props: { onOpenSettings: vi.fn(), testid: "first" } });
+    render(UpdateControl, { props: { onOpenSettings: vi.fn(), testid: "second" } });
+    await tick();
+
+    await fireEvent.click(screen.getByTestId("first"));
+    await waitFor(() => expect(installCalls()).toBe(1));
+    await tick();
+
+    expect(await hoverTooltip(screen.getByTestId("second"))).toBe(
+      UPDATE_COPY.button.activeWork("1.2.0"),
     );
   });
 

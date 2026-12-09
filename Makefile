@@ -198,7 +198,10 @@ release-compile: $(PNPM_STAMP)
 # GitHub Actions, so the build needs no permission to control Finder. With the
 # three notarization variables set, Tauri notarizes and staples the app, and
 # this target does the same for the DMG; otherwise none of them reaches Tauri,
-# and neither do the App Store Connect API variables in any case.
+# and neither do the App Store Connect API variables in any case. When Apple
+# does not accept the DMG, the target prints Apple's log, as Tauri does for the
+# app, so that the reason shows in the build's own output. It staples only when
+# notarytool also exits with status 0.
 release-bundle:
 	$(require_bundle_inputs)
 	scripts/updater-pubkey.sh "$(RELEASE_CONFIG)" >/dev/null
@@ -209,7 +212,24 @@ release-bundle:
 		$(TAURI_CLI) bundle --target $(RELEASE_TARGET) --bundles app,dmg --config "$(RELEASE_CONFIG)"
 	if $(NOTARIZATION_SET); then \
 		dmg="$(RELEASE_BUNDLE_DIR)/dmg/Switchboard_$$(scripts/workspace-version.sh)_aarch64.dmg"; \
-		xcrun notarytool submit "$$dmg" --apple-id "$$APPLE_ID" --password "$$APPLE_PASSWORD" --team-id "$$APPLE_TEAM_ID" --wait && \
+		submit_status=0; \
+		submission=$$(xcrun notarytool submit "$$dmg" --apple-id "$$APPLE_ID" --password "$$APPLE_PASSWORD" --team-id "$$APPLE_TEAM_ID" --wait --output-format json) || submit_status=$$?; \
+		id=$$(printf '%s' "$$submission" | /usr/bin/plutil -extract id raw -o - - 2>/dev/null) || id=; \
+		result=$$(printf '%s' "$$submission" | /usr/bin/plutil -extract status raw -o - - 2>/dev/null) || result=; \
+		if [ "$$submit_status" -ne 0 ] || [ "$$result" != Accepted ]; then \
+			if [ "$$submit_status" -ne 0 ]; then \
+				echo "FAIL xcrun notarytool submit exited with status $$submit_status$${id:+ for submission $$id}$${result:+, whose status is $$result}" >&2; \
+			else \
+				echo "FAIL Apple did not accept the DMG$${id:+ (submission $$id)}: $${result:-no status}" >&2; \
+			fi; \
+			printf '%s\n' "$$submission" >&2; \
+			if [ -n "$$id" ]; then \
+				echo "Apple's notarization log for the DMG:" >&2; \
+				xcrun notarytool log "$$id" --apple-id "$$APPLE_ID" --password "$$APPLE_PASSWORD" --team-id "$$APPLE_TEAM_ID" >&2 || true; \
+			fi; \
+			exit 1; \
+		fi; \
+		echo "ok   Apple accepted the DMG (submission $$id)"; \
 		xcrun stapler staple "$$dmg"; \
 	fi
 

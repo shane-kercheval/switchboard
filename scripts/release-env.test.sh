@@ -49,11 +49,20 @@ tool=$(basename "$0")
   case "${MAKEFLAGS:-} ${MFLAGS:-}" in *"$RECORD_MARKER"*) echo "makeflags carry the marker" ;; esac
 } >"$RECORD_DIR/$(printf %03d "$n")-$tool"
 if [[ $tool == plutil ]]; then exec /usr/bin/plutil "$@"; fi
+# notarytool answers with the JSON, the exit status, and the log that the test chose.
+if [[ $tool == xcrun && ${1:-} == notarytool && ${2:-} == submit ]]; then
+  printf '%s\n' "$FAKE_NOTARY_SUBMISSION"
+  exit "${FAKE_NOTARY_EXIT:-0}"
+fi
+if [[ $tool == xcrun && ${1:-} == notarytool && ${2:-} == log ]]; then printf '%s\n' "$FAKE_NOTARY_LOG"; fi
 EOF
 chmod +x "$tmp/recorder"
 for tool in pnpm plutil codesign xcrun tauri; do cp "$tmp/recorder" "$tmp/bin/$tool"; done
 cp "$tmp/recorder" "$tmp/node-bin/node"
 export RECORD_DIR="$tmp/calls" RECORD_COUNT="$tmp/count" RECORD_MARKER=$marker
+accepted='{"id":"2b7c1e40-0000-4000-8000-000000000001","status":"Accepted","message":"Processing complete"}'
+rejected='{"id":"2b7c1e40-0000-4000-8000-000000000002","status":"Invalid","message":"Processing complete"}'
+export FAKE_NOTARY_SUBMISSION=$accepted FAKE_NOTARY_LOG='{"issues":[{"message":"fake notarization issue"}]}'
 export RECORD_PRESENCE="${secrets[*]} RUST_LOG"
 export RECORD_VALUES="APPLE_SIGNING_IDENTITY TAURI_APP_PATH TAURI_CLI_VERBOSITY CI CARGO_INCREMENTAL"
 
@@ -166,9 +175,35 @@ expect_status 0
 expect_calls plutil tauri xcrun xcrun
 expect_bundle_environment "$(call 2)"
 for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do expect_line "$(call 2)" "set $v"; done
-expect_line "$(call 3)" "args notarytool submit $dmg --apple-id id --password app-password --team-id ABCDE12345 --wait"
+expect_line "$(call 3)" "args notarytool submit $dmg --apple-id id --password app-password --team-id ABCDE12345 --wait --output-format json"
 expect_line "$(call 4)" "args stapler staple $dmg"
+expect_output "ok   Apple accepted the DMG (submission 2b7c1e40-0000-4000-8000-000000000001)"
 finish "release-bundle with the three notarization variables passes them to the bundler and notarizes the DMG"
+
+run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id APPLE_PASSWORD=app-password APPLE_TEAM_ID=ABCDE12345 \
+  FAKE_NOTARY_SUBMISSION="$rejected" -- release-bundle TAURI_CLI="$tmp/bin/tauri"
+[[ $status -ne 0 ]] || problem "make exited 0, expected a failure"
+expect_calls plutil tauri xcrun xcrun
+expect_line "$(call 4)" "args notarytool log 2b7c1e40-0000-4000-8000-000000000002 --apple-id id --password app-password --team-id ABCDE12345"
+expect_output "FAIL Apple did not accept the DMG (submission 2b7c1e40-0000-4000-8000-000000000002): Invalid"
+expect_output "fake notarization issue"
+finish "release-bundle prints Apple's log and does not staple when Apple does not accept the DMG"
+
+run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id APPLE_PASSWORD=app-password APPLE_TEAM_ID=ABCDE12345 \
+  FAKE_NOTARY_SUBMISSION="Error: HTTP status code: 401. Unable to authenticate." FAKE_NOTARY_EXIT=1 -- release-bundle TAURI_CLI="$tmp/bin/tauri"
+[[ $status -ne 0 ]] || problem "make exited 0, expected a failure"
+expect_calls plutil tauri xcrun
+expect_output "FAIL xcrun notarytool submit exited with status 1"
+expect_output "Unable to authenticate"
+finish "release-bundle fails without asking for a log or stapling when notarytool fails before a submission exists"
+
+run_make "$tmp/bin" "${bundle_vars[@]}" APPLE_ID=id APPLE_PASSWORD=app-password APPLE_TEAM_ID=ABCDE12345 \
+  FAKE_NOTARY_EXIT=1 -- release-bundle TAURI_CLI="$tmp/bin/tauri"
+[[ $status -ne 0 ]] || problem "make exited 0, expected a failure"
+expect_calls plutil tauri xcrun xcrun
+expect_line "$(call 4)" "args notarytool log 2b7c1e40-0000-4000-8000-000000000001 --apple-id id --password app-password --team-id ABCDE12345"
+expect_output "FAIL xcrun notarytool submit exited with status 1 for submission 2b7c1e40-0000-4000-8000-000000000001, whose status is Accepted"
+finish "release-bundle does not staple when notarytool exits with an error, even with the status Accepted"
 
 run_make "$tmp/bin" "${bundle_vars[@]}" -- -n release-bundle
 expect_status 0

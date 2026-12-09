@@ -1,18 +1,21 @@
 name: hygiene
 
-# A change confined to docs/ touches nothing CI checks: prettier ignores docs/
-# and no test reads it. Root Markdown (README.md, AGENTS.md) still triggers CI
-# because `pnpm format:check` covers it.
+# A pull request confined to docs/ touches nothing CI checks: prettier ignores
+# docs/ and no test reads it. Root Markdown (README.md, AGENTS.md) still
+# triggers CI because `pnpm format:check` covers it. Every push to main runs,
+# docs-only ones included, because the release workflow releases the newest
+# commit on main only after a run for that commit passed. A push of several
+# commits gets one run, for its last commit.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
   pull_request:
     branches: [main]
     paths-ignore:
       - 'docs/**'
 
+# A newer push to main cancels the previous push's run, and the release
+# workflow reports that run as cancelled and says to start the release again.
 concurrency:
   group: hygiene-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -79,6 +82,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+
+      # The signature check runs scripts/minisign-verify.mjs, so its tests run
+      # on the Node version the release workflow uses.
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
 
       # Fake CLIs stand in for codex, claude and agy, so no harness is
       # installed and nothing needs credentials.

@@ -1,0 +1,186 @@
+name: release
+
+# Started by hand from the Actions tab: RELEASING.md is the maintainer's guide,
+# and docs/implementation_plans/2026-12-07-macos-release-and-in-app-updates.md
+# the design. The build job compiles with no secret; the release job holds the
+# keys and never runs a compiler, a dependency's install script, or the file the
+# build job produced. Inputs reach scripts only through env, because text
+# expanded into a run script would be executed. Never add pull_request_target.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as 0.2.0, without a leading v
+        required: true
+        type: string
+      keep_as_draft:
+        description: Keep as draft
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  build:
+    name: Compile and check the launch (no secrets)
+    runs-on: macos-15
+    # The request check can wait 40 minutes for the tests before compiling.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require the main branch
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "Run the release workflow from main: in the Run workflow form, keep the branch main. This run is on $GITHUB_REF, which the release environment refuses."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check the version, the tag, and the tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-release-request.sh "$VERSION" "$GITHUB_REPOSITORY"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          # Keep in sync with `packageManager` in package.json.
+          version: 11.1.1
+
+      # setup-node restores a package cache on its own for an npm project, so
+      # that is turned off in case the package manager changes.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # The rustup shim installs the toolchain that rust-toolchain.toml pins.
+      - name: Resolve pinned Rust toolchain
+        run: rustc --version --verbose
+
+      - name: Set the version
+        run: make set-version VERSION="$VERSION"
+
+      - name: Install packages and compile
+        run: |
+          make install
+          make release-compile
+
+      - name: Check that the executable starts
+        run: scripts/check-launch.sh target/aarch64-apple-darwin/release/switchboard-app
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: switchboard-app
+          path: target/aarch64-apple-darwin/release/switchboard-app
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Sign, notarize, check, and publish
+    needs: build
+    runs-on: macos-15
+    environment: release
+    # A notarization request that never returns would otherwise hold the runner
+    # for GitHub's six-hour default.
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          # Keep in sync with `packageManager` in package.json.
+          version: 11.1.1
+
+      # setup-node restores a package cache on its own for an npm project, so
+      # that is turned off in case the package manager changes.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Resolve pinned Rust toolchain
+        run: rustc --version --verbose
+
+      # cargo update reads the crates.io index and compiles nothing.
+      - name: Set the version
+        run: make set-version VERSION="$VERSION"
+
+      # In place of make install: no package's install script and no
+      # .pnpmfile.cjs runs in the job that holds the keys.
+      - name: Install the locked packages without running their scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: switchboard-app
+          path: ${{ runner.temp }}/build-artifact
+
+      - name: Check and stage the compiled executable
+        run: scripts/stage-release-binary.sh "$RUNNER_TEMP/build-artifact" target/aarch64-apple-darwin/release/switchboard-app
+
+      - name: Sign, notarize, and bundle
+        env:
+          SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: make release-bundle
+
+      - name: Check the signatures and notarization
+        env:
+          SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: scripts/verify-release.sh --notarized target/aarch64-apple-darwin/release/bundle
+
+      - name: Check the update signature
+        run: |
+          archive=target/aarch64-apple-darwin/release/bundle/macos/Switchboard.app.tar.gz
+          scripts/verify-update-signature.sh "$archive" "$archive.sig"
+
+      # The DMG keeps one name across releases, so the README's download link,
+      # releases/latest/download/Switchboard.dmg, does not change.
+      - name: Collect the release files
+        run: |
+          bundle=target/aarch64-apple-darwin/release/bundle
+          mkdir "$RUNNER_TEMP/release"
+          cp "$bundle/dmg/Switchboard_${VERSION}_aarch64.dmg" "$RUNNER_TEMP/release/Switchboard.dmg"
+          cp "$bundle/macos/Switchboard.app.tar.gz" "$bundle/macos/Switchboard.app.tar.gz.sig" "$RUNNER_TEMP/release/"
+
+      - name: Write the update manifest
+        run: |
+          scripts/release-manifest.sh "$VERSION" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/release/Switchboard.app.tar.gz.sig" >"$RUNNER_TEMP/release/latest.json"
+          cat "$RUNNER_TEMP/release/latest.json"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_AS_DRAFT: ${{ inputs.keep_as_draft }}
+        run: |
+          files="$RUNNER_TEMP/release"
+          scripts/publish-release.sh "$VERSION" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$KEEP_AS_DRAFT" \
+            "$files/Switchboard.dmg" "$files/Switchboard.app.tar.gz" "$files/Switchboard.app.tar.gz.sig" "$files/latest.json"
+
+      - name: Check that installed apps get the release
+        if: ${{ !inputs.keep_as_draft }}
+        run: scripts/check-latest-release.sh "$VERSION" "$GITHUB_REPOSITORY"

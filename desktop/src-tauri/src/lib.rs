@@ -248,10 +248,13 @@ fn show_main_window(app: &tauri::AppHandle) {
 fn abort_startup(app: &tauri::AppHandle, message: &str) -> ! {
     use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
 
-    eprintln!("{message}");
+    // `scripts/check-launch.sh` fails a release build whose output holds this
+    // title, because the dialog below keeps the process running.
+    const TITLE: &str = "Switchboard can't start";
+    eprintln!("{TITLE}: {message}");
     app.dialog()
         .message(message)
-        .title("Switchboard can't start")
+        .title(TITLE)
         .kind(MessageDialogKind::Error)
         .blocking_show();
     std::process::exit(1)

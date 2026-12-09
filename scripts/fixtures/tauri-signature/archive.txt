@@ -1,0 +1,1 @@
+Switchboard signature fixture: a small file that tauri signer sign signed with a throwaway key.

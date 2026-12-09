@@ -3,8 +3,9 @@
 # gh signed in to the account that administers the repository: the `release`
 # environment, limited to the branch main, with no required reviewer and with
 # administrator bypass off; its six secrets and two variables; release
-# immutability; and Dependabot alerts. Asks before it changes anything, and
-# checks every typed value first. Running it again updates the same settings.
+# immutability; and Dependabot alerts. Asks before it changes anything, checks
+# every typed value first, and asks again for a value that fails its check.
+# Running it again updates the same settings.
 #
 # Every value reaches gh on standard input, because other processes can read a
 # command's arguments: a typed value through printf, a shell builtin, and a file
@@ -65,66 +66,95 @@ if [[ $answer != yes ]]; then
   exit 1
 fi
 
-# ask <name> <description>: prints the name and what the value is, and reads
-# one line into $value.
-ask() {
-  printf '\n%s\n%s\n> ' "$1" "$2"
-  read -r value || value=
+# Each check reads $value and may rewrite it into the form that is stored. When
+# it refuses the answer, it sets $reason and returns 1.
+nonempty_check() {
+  [[ -n $value ]] || { reason="the answer is empty"; return 1; }
 }
-# ask_hidden <name> <description>: the same, without showing what is typed, and
-# keeping leading and trailing spaces, which a password can hold.
-ask_hidden() {
-  printf '\n%s\n%s It is not shown as you type.\n> ' "$1" "$2"
-  IFS= read -r -s value || value=
-  echo
+identity_form='^Developer ID Application: .+ \(([A-Z0-9]{10})\)$'
+# identity_check: also sets $team_id from the name.
+identity_check() {
+  nonempty_check || return 1
+  if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; fi
+  [[ $value =~ $identity_form ]] || {
+    reason="'$value' does not have the form 'Developer ID Application: <name> (<10-character team id>)'"
+    return 1
+  }
+  team_id=${BASH_REMATCH[1]}
 }
-# path_value <name>: $value with a leading ~/ expanded, which must be a
-# readable file that is not empty.
-path_value() {
-  [[ -n $value ]] || stop "$1 is empty"
+# file_check: expands a leading ~/, and accepts a readable file that is not empty.
+file_check() {
+  nonempty_check || return 1
   if [[ $value == "~/"* ]]; then value="$HOME/${value#"~/"}"; fi
-  [[ -f $value ]] || stop "$1: '$value' is not a file"
-  [[ -r $value ]] || stop "$1: '$value' is unreadable"
-  [[ -s $value ]] || stop "$1: '$value' is empty"
+  [[ -f $value ]] || { reason="'$value' is not a file"; return 1; }
+  [[ -r $value ]] || { reason="'$value' is unreadable"; return 1; }
+  [[ -s $value ]] || { reason="'$value' is empty"; return 1; }
+}
+certificate_check() {
+  file_check || return 1
+  [[ $value != *.[cC][eE][rR] ]] || {
+    reason="'$value' is a .cer file, which holds no private key; export the certificate from Keychain Access as a .p12 file"
+    return 1
+  }
+}
+key_check() {
+  file_check || return 1
+  [[ $value != *.[pP][uU][bB] ]] || {
+    reason="'$value' is the public key; give the private key's file, which has the same name without .pub"
+    return 1
+  }
 }
 
-ask APPLE_SIGNING_IDENTITY "The certificate's full name, which 'security find-identity -v -p codesigning' prints in quotes and which starts with 'Developer ID Application:'. Not a name that starts with 'Apple Development:' or 'Developer ID Installer:'."
+# ask <name> <check> <description> [first line]: prints the first line, which is
+# the name unless given, and the description, then reads one line into $value
+# until <check> accepts it. End of input stops the run, so that a refused answer
+# is not asked for again without end.
+ask() {
+  while :; do
+    printf '\n%s\n%s\n> ' "${4:-$1}" "$3"
+    read -r value || stop "the input ended before $1 was answered"
+    "$2" && return
+    echo "Refused: $reason. Answer again, or press Ctrl-D to stop."
+  done
+}
+# ask_hidden <name> <description>: the same for a password, which must not be
+# empty, without showing what is typed, and keeping leading and trailing spaces.
+# Its refusal never repeats the answer.
+ask_hidden() {
+  while :; do
+    printf '\n%s\n%s It is not shown as you type.\n> ' "$1" "$2"
+    IFS= read -r -s value || {
+      echo
+      stop "the input ended before $1 was answered"
+    }
+    echo
+    nonempty_check && return
+    echo "Refused: $reason. Answer again, or press Ctrl-D to stop."
+  done
+}
+
+ask APPLE_SIGNING_IDENTITY identity_check "The certificate's full name, which 'security find-identity -v -p codesigning' prints in quotes and which starts with 'Developer ID Application:'. Not a name that starts with 'Apple Development:' or 'Developer ID Installer:'."
 identity=$value
-if [[ $identity == \"*\" || $identity == \'*\' ]]; then
-  identity=${identity:1:${#identity}-2}
-fi
-identity_form='^Developer ID Application: .+ \(([A-Z0-9]{10})\)$'
-[[ $identity =~ $identity_form ]] ||
-  stop "APPLE_SIGNING_IDENTITY: '$identity' does not have the form 'Developer ID Application: <name> (<10-character team id>)'"
-team_id=${BASH_REMATCH[1]}
 echo "APPLE_TEAM_ID is $team_id, taken from the name."
 
-ask APPLE_CERTIFICATE "The path of the .p12 file you exported with the certificate and its private key. Not the .cer file downloaded from Apple, which holds no private key."
-path_value APPLE_CERTIFICATE
-[[ $value != *.[cC][eE][rR] ]] ||
-  stop "APPLE_CERTIFICATE: '$value' is a .cer file, which holds no private key; export the certificate from Keychain Access as a .p12 file"
+ask APPLE_CERTIFICATE certificate_check "The .p12 file you exported with the certificate and its private key, which the script reads. Not the .cer file downloaded from Apple, which holds no private key." \
+  "APPLE_CERTIFICATE: type the path of the .p12 file, not its contents or a password"
 certificate=$value
 
 ask_hidden APPLE_CERTIFICATE_PASSWORD "The password you set when you exported the .p12 file. Not your Mac's login password."
-[[ -n $value ]] || stop "APPLE_CERTIFICATE_PASSWORD is empty"
 certificate_password=$value
 
-ask APPLE_ID "The email address of the Apple ID that belongs to the developer team."
-[[ -n $value ]] || stop "APPLE_ID is empty"
+ask APPLE_ID nonempty_check "The email address of the Apple ID that belongs to the developer team."
 apple_id=$value
 
 ask_hidden APPLE_PASSWORD "The app-specific password labeled 'Switchboard notarization'. Not the Apple ID's own password."
-[[ -n $value ]] || stop "APPLE_PASSWORD is empty"
 apple_password=$value
 
-ask TAURI_SIGNING_PRIVATE_KEY "The path of the update key's private file, ~/.tauri/switchboard-updater.key unless you saved it elsewhere. Not the .pub file beside it."
-path_value TAURI_SIGNING_PRIVATE_KEY
-[[ $value != *.[pP][uU][bB] ]] ||
-  stop "TAURI_SIGNING_PRIVATE_KEY: '$value' is the public key; give the private key's file, which has the same name without .pub"
+ask TAURI_SIGNING_PRIVATE_KEY key_check "The update key's private file, which the script reads: ~/.tauri/switchboard-updater.key unless you saved it elsewhere. Not the .pub file beside it." \
+  "TAURI_SIGNING_PRIVATE_KEY: type the path of the key file, not its contents or a password"
 key=$value
 
 ask_hidden TAURI_SIGNING_PRIVATE_KEY_PASSWORD "The password you set when you generated the update key. Not the .p12 file's password."
-[[ -n $value ]] || stop "TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty"
 key_password=$value
 value=
 echo

@@ -111,17 +111,20 @@ hidden=(certpass-SECRET1 apppass-SECRET2 keypass-SECRET3 p12-content-0123456789 
 # answers <one line per answer>...
 # One answer per line, so that a password's leading and trailing spaces stay.
 answers() { printf '%s\n' "$@" >"$tmp/answers"; }
-default_answers() {
-  answers yes "\"$identity\"" "~/keys/developer id.p12" certpass-SECRET1 jane@example.com apppass-SECRET2 \
-    "$home/keys/updater.key" keypass-SECRET3
-}
+# The answers to the eight questions, from the yes at 0 to the update key's
+# password at 7.
+valid=(yes "\"$identity\"" "~/keys/developer id.p12" certpass-SECRET1 jane@example.com apppass-SECRET2
+  "$home/keys/updater.key" keypass-SECRET3)
+default_answers() { answers "${valid[@]}"; }
 setup() {
   rm -rf "$FAKE"
   mkdir -p "$FAKE/calls"
 }
+# The output passes through head, so that a script that asks again without end
+# dies of SIGPIPE instead of filling the disk.
 run_setup() {
   status=0
-  HOME="$home" PATH="$tmp/bin:$PATH" "$script" owner/repo <"$tmp/answers" >"$out" 2>&1 || status=$?
+  HOME="$home" PATH="$tmp/bin:$PATH" "$script" owner/repo <"$tmp/answers" 2>&1 | head -c 1000000 >"$out" || status=$?
 }
 # stdin_of <arguments>: the standard input of the call with exactly those arguments.
 stdin_of() {
@@ -144,12 +147,36 @@ stdin_of_last() {
 }
 called() { grep -qxF "$1" "$FAKE"/calls/*.args 2>/dev/null; }
 changes() { cat "$FAKE"/calls/*.args 2>/dev/null | grep -E '^api -X |^secret set |^variable set ' || true; }
+# printed <line>: the script printed the line. With answers read from a file,
+# nothing echoes a newline after a typed answer, so a line that follows a prompt
+# starts with "> ".
+printed() { sed 's/^> //' "$out" | grep -qxF -- "$1"; }
+# record: each gh call's arguments, followed by its standard input when it read one.
+record() {
+  local file
+  for file in "$FAKE"/calls/*.args; do
+    cat "$file"
+    if [[ -e ${file%.args}.stdin ]]; then
+      cat "${file%.args}.stdin"
+      echo
+    fi
+  done
+}
 
 setup
 default_answers
 run_setup
 name="the script sets every value through standard input and finishes"
 if [[ $status -eq 0 ]] && grep -qF "Done. Administrators cannot bypass" "$out"; then pass "$name"; else fail_test "$name" "exit status $status"; fi
+baseline=$(record)
+
+name="the two questions that take a file name the secret and ask for the file's path on their first line"
+if grep -qxF "APPLE_CERTIFICATE: type the path of the .p12 file, not its contents or a password" "$out" &&
+  grep -qxF "TAURI_SIGNING_PRIVATE_KEY: type the path of the key file, not its contents or a password" "$out"; then
+  pass "$name"
+else
+  fail_test "$name" "a first line differs"
+fi
 
 expected_values=(
   "secret set APPLE_CERTIFICATE|$certificate_b64"
@@ -321,23 +348,99 @@ no_change() {
 }
 key="$home/keys/updater.key"
 p12="$home/keys/developer id.p12"
+other_identity="Apple Development: Jane Doe (AB12CD34EF)"
+other_form="'$other_identity' does not have the form 'Developer ID Application: <name> (<10-character team id>)'"
+pasted=pasted-key-text-from-a-password-manager
 no_change "an answer other than yes" no
-no_change "an identity of another form" yes "Apple Development: Jane Doe (AB12CD34EF)"
-no_change "a missing certificate file" yes "$identity" "$home/keys/missing.p12"
-no_change "a certificate path that ends in .cer" yes "$identity" "$home/keys/apple.cer"
-no_change "a key path that ends in .pub" yes "$identity" "$p12" certpass-SECRET1 jane@example.com apppass-SECRET2 "$key.pub"
-no_change "an empty password" yes "$identity" "$p12" "" jane@example.com
-for file in empty unreadable; do
+
+# retried <name> <position> <reason> <refused answer>...: the valid answers with
+# the refused ones placed before the answer at <position>. The script prints
+# each refusal, asks the same question again, and makes the same gh calls as a
+# run with only valid answers.
+retried() {
+  local name=$1 position=$2 reason=$3
+  shift 3
   setup
-  answers yes "$identity" "$home/keys/$file.p12" certpass-SECRET1 jane@example.com apppass-SECRET2 "$key" keypass-SECRET3
+  answers "${valid[@]:0:position}" "$@" "${valid[@]:position}"
   run_setup
-  name="an $file certificate file makes no change"
-  if [[ $status -eq 1 && -z $(changes) ]] && grep -qF "APPLE_CERTIFICATE: '$home/keys/$file.p12' is $file" "$out"; then
-    pass "$name"
+  if [[ $status -eq 0 && $(record) == "$baseline" ]] && printed "Refused: $reason. Answer again, or press Ctrl-D to stop."; then
+    pass "$name is refused and asked for again"
   else
-    fail_test "$name" "exit status $status"
+    fail_test "$name is refused and asked for again" "exit status $status"
   fi
+}
+retried "an identity of another form" 1 "$other_form" "$other_identity"
+retried "an empty identity" 1 "the answer is empty" ""
+retried "a missing certificate file" 2 "'$home/keys/missing.p12' is not a file" "$home/keys/missing.p12"
+retried "an empty certificate file" 2 "'$home/keys/empty.p12' is empty" "$home/keys/empty.p12"
+retried "an unreadable certificate file" 2 "'$home/keys/unreadable.p12' is unreadable" "$home/keys/unreadable.p12"
+retried "a certificate path that ends in .cer" 2 \
+  "'$home/keys/apple.cer' is a .cer file, which holds no private key; export the certificate from Keychain Access as a .p12 file" "$home/keys/apple.cer"
+retried "an empty certificate path" 2 "the answer is empty" ""
+retried "an empty certificate password" 3 "the answer is empty" ""
+retried "an empty Apple ID" 4 "the answer is empty" ""
+retried "an empty app-specific password" 5 "the answer is empty" ""
+retried "a key's text typed in place of its path" 6 "'$pasted' is not a file" "$pasted"
+retried "a key path that ends in .pub" 6 "'$key.pub' is the public key; give the private key's file, which has the same name without .pub" "$key.pub"
+retried "an empty key password" 7 "the answer is empty" ""
+retried "each of three answers in a row" 6 "'$key.pub' is the public key; give the private key's file, which has the same name without .pub" \
+  "$pasted" "" "$key.pub"
+
+setup
+answers yes "$identity" "$p12" "" certpass-SECRET1 jane@example.com "" apppass-SECRET2 "$key" "" keypass-SECRET3
+run_setup
+name="each password question asks again after an empty answer, and no password is printed"
+leaked=
+for value in "${hidden[@]}"; do
+  if grep -qF -- "$value" "$out"; then leaked="$leaked $value"; fi
 done
+if [[ $status -eq 0 && $(record) == "$baseline" && -z $leaked ]] &&
+  [[ $(sed 's/^> //' "$out" | grep -cxF "Refused: the answer is empty. Answer again, or press Ctrl-D to stop.") -eq 3 ]]; then
+  pass "$name"
+else
+  fail_test "$name" "exit status $status, printed:$leaked"
+fi
+
+# ended <name> <question> <reason> <answers>...: the input ends after the
+# answers, while <question> waits for one. The script prints the refusal when a
+# reason is given, then stops with nothing changed.
+ended() {
+  local name=$1 question=$2 reason=$3
+  shift 3
+  setup
+  answers "$@"
+  run_setup
+  if [[ $status -eq 1 && -z $(changes) ]] && printed "FAIL the input ended before $question was answered" &&
+    grep -qF "Nothing was changed." "$out" && { [[ -z $reason ]] || printed "Refused: $reason. Answer again, or press Ctrl-D to stop."; }; then
+    pass "input that ends $name stops the script and makes no change"
+  else
+    fail_test "input that ends $name stops the script and makes no change" "exit status $status, changes: $(changes)"
+  fi
+}
+ended "after yes" APPLE_SIGNING_IDENTITY "" yes
+ended "after an identity of another form" APPLE_SIGNING_IDENTITY "$other_form" yes "$other_identity"
+ended "after a missing certificate file" APPLE_CERTIFICATE "'$home/keys/missing.p12' is not a file" yes "$identity" "$home/keys/missing.p12"
+for file in empty unreadable; do
+  ended "after an $file certificate file" APPLE_CERTIFICATE "'$home/keys/$file.p12' is $file" yes "$identity" "$home/keys/$file.p12"
+done
+ended "after a certificate path that ends in .cer" APPLE_CERTIFICATE \
+  "'$home/keys/apple.cer' is a .cer file, which holds no private key; export the certificate from Keychain Access as a .p12 file" yes "$identity" "$home/keys/apple.cer"
+ended "after an empty password" APPLE_CERTIFICATE_PASSWORD "the answer is empty" yes "$identity" "$p12" ""
+ended "after a key path that ends in .pub" TAURI_SIGNING_PRIVATE_KEY \
+  "'$key.pub' is the public key; give the private key's file, which has the same name without .pub" \
+  yes "$identity" "$p12" certpass-SECRET1 jane@example.com apppass-SECRET2 "$key.pub"
+
+setup
+printf '%s\n' yes "$identity" "$p12" certpass-SECRET1 jane@example.com >"$tmp/answers"
+printf '%s' apppass-CUT-OFF >>"$tmp/answers"
+run_setup
+name="input that ends in the middle of a password stops the script without printing what was typed"
+if [[ $status -eq 1 && -z $(changes) ]] && printed "FAIL the input ended before APPLE_PASSWORD was answered" &&
+  ! grep -qF apppass-CUT-OFF "$out"; then
+  pass "$name"
+else
+  fail_test "$name" "exit status $status"
+fi
 
 # before_questions <name> <file in $FAKE> <content>: the repository read fails
 # or shows no admin access, and the script stops before its first question.

@@ -110,6 +110,7 @@ const onLocateFolderMock = vi.fn<(project: ProjectListing) => void>();
 const noopProps = {
   onAddProject: () => {},
   onOpenSettings: () => {},
+  onOpenUpdateSettings: () => {},
   onProjectSelect: () => {},
   onToggleSidebar: () => {},
   onLocateFolder: (project: ProjectListing) => onLocateFolderMock(project),

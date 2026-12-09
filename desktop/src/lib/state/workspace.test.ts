@@ -2516,6 +2516,36 @@ describe("project idle predicate", () => {
     expect(ws.backgroundCompletedProjectIds[PROJECT_1]).toBe(true);
   });
 
+  it("reports any project busy while a send or a workflow runs, and not once both end", async () => {
+    const state = await loadAgentState();
+    const ws = await loadWorkspaceState();
+    const wf = await loadWorkflowState();
+    const p = project(PROJECT_1, "2026-05-16T00:00:00Z");
+    ws.projects.list = [p, project(PROJECT_2, "2026-05-16T00:00:00Z")];
+    const a = agent(AGENT_1, PROJECT_1);
+    ws.agentsByProject[PROJECT_1] = [a];
+    ws.agentsByProject[PROJECT_2] = [];
+    await state.registerAgent(a);
+    observerStops.push(ws.startProjectActivityObserver(() => "2026-05-25T12:00:00.000Z"));
+    await tick();
+    expect(ws.anyProjectBusy.value).toBe(false);
+
+    state.dispatchUserTurn(AGENT_1, "user-1", "go", [], "send-1", p.last_activity);
+    wf.workflowRuns[PROJECT_2] = [runningRun()];
+    await tick();
+    expect(ws.anyProjectBusy.value).toBe(true);
+
+    const rt = state.runtimes[AGENT_1];
+    if (rt === undefined) throw new Error("unreachable");
+    state.runtimes[AGENT_1] = { ...rt, run_status: "idle", pending_sends: undefined };
+    await tick();
+    expect(ws.anyProjectBusy.value).toBe(true);
+
+    wf.workflowRuns[PROJECT_2] = [];
+    await tick();
+    expect(ws.anyProjectBusy.value).toBe(false);
+  });
+
   it("marks a background project completed when its workflow terminalizes with no live sends", async () => {
     // The transition the old send-pair-only observer could not see at all.
     const ws = await loadWorkspaceState();

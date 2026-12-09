@@ -31,6 +31,8 @@
   } from "$lib/preferences.svelte";
   import McpServersSettings from "$lib/components/McpServersSettings.svelte";
   import AgentAccessSettings from "$lib/components/AgentAccessSettings.svelte";
+  import UpdateSettings from "$lib/components/UpdateSettings.svelte";
+  import { UPDATE_COPY } from "$lib/updateCopy";
   import {
     localPromptsDir,
     openLocalPromptsDir,
@@ -283,6 +285,13 @@
   >
     <div class="w-full max-w-2xl">
       <section class={sectionClass}>
+        <div>
+          <h2 class={sectionHeadingClass}>{UPDATE_COPY.settings.heading}</h2>
+        </div>
+        <UpdateSettings />
+      </section>
+
+      <section class={cn(sectionClass, "mt-7")}>
         <div>
           <h2 class={sectionHeadingClass}>Theme</h2>
         </div>

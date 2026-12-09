@@ -41,6 +41,7 @@ function renderSidebar(): void {
   render(ProjectsSidebar, {
     onAddProject: () => {},
     onOpenSettings: () => {},
+    onOpenUpdateSettings: () => {},
     onProjectSelect: () => {},
     onToggleSidebar: () => {},
     onLocateFolder: () => {},

@@ -27,6 +27,8 @@
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import ErrorDetailsDialog from "$lib/components/ui/ErrorDetailsDialog.svelte";
   import SettingsButton from "$lib/components/ui/SettingsButton.svelte";
+  import UpdateControl from "$lib/components/UpdateControl.svelte";
+  import { startUpdates } from "$lib/state/updates.svelte";
   import CommandPaletteButton from "$lib/components/ui/CommandPaletteButton.svelte";
   import NotificationsOffButton from "$lib/components/ui/NotificationsOffButton.svelte";
   import SidebarToggleButton from "$lib/components/ui/SidebarToggleButton.svelte";
@@ -489,6 +491,10 @@
       console.warn("[switchboard] could not listen for other clients' changes", err);
       return () => {};
     });
+    const stopUpdates = startUpdates().catch((err: unknown) => {
+      console.warn("[switchboard] could not listen for update changes", err);
+      return () => {};
+    });
     // The startup probe races the backend's PATH capture, so its answer can be
     // provisional; the store awaits its own completion-listener registration
     // before issuing any probe, and arms its own backstop for a lost event.
@@ -537,6 +543,7 @@
       uninstallStalenessRefresh();
       removeDevSeed();
       void desktopSync.then((uninstall) => uninstall());
+      void stopUpdates.then((stop) => stop());
     };
   });
 
@@ -1339,6 +1346,7 @@
           <ProjectsSidebar
             onAddProject={openProjectDialog}
             onOpenSettings={toggleSettings}
+            onOpenUpdateSettings={() => openSettingsAt("general")}
             onProjectSelect={() => (settingsOpen = false)}
             onToggleSidebar={() => (layout.projectsSidebarOpen = false)}
             onLocateFolder={(project) => void locateProjectFolder(project)}
@@ -1369,6 +1377,12 @@
              where there is no sidebar to host it. Renders nothing in
              production builds (self-gated on import.meta.env.DEV). -->
         <DevIndicator />
+        <!-- The sidebar header has its own Update button, so this one shows
+             only while that header is not showing: with the sidebar collapsed,
+             on the welcome screen, and in the Git view. -->
+        {#if !settingsOpen && !projectsSidebarVisible}
+          <UpdateControl onOpenSettings={() => openSettingsAt("general")} />
+        {/if}
         <!-- Title-bar Settings + re-open toggle appear only when the sidebar
              has content but is collapsed. In the no-project state there's no
              sidebar at all, so neither shows — the welcome screen stays clean. -->

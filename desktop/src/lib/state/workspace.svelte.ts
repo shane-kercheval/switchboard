@@ -357,6 +357,11 @@ type LiveProjectSendPair = {
   agentId: AgentId;
 };
 
+/// Whether any project this window has loaded is not idle, by
+/// [`projectIsIdle`]. Set by the activity observer on each of its passes, so
+/// reading it adds no scan of its own.
+export const anyProjectBusy = $state<{ value: boolean }>({ value: false });
+
 let previousLiveProjectSendPairs: LiveProjectSendPair[] = [];
 let previousNonIdleProjectIds: ProjectId[] = [];
 let activationSeq = 0;
@@ -470,6 +475,7 @@ export function startProjectActivityObserver(
       previousLiveProjectSendPairs = nowLivePairs;
       previousNonIdleProjectIds = nowNonIdle;
       untrack(() => {
+        anyProjectBusy.value = nowNonIdle.length > 0;
         if (completed.length > 0) recordProjectsActivityLocally(completed, getNow());
         for (const id of backgroundCompleted) backgroundCompletedProjectIds[id] = true;
         // The completion tracker's second trigger. Pushed rather than pulled: that
@@ -2306,6 +2312,7 @@ export const _testing = {
     selection.loadingProjectId = null;
     previousLiveProjectSendPairs = [];
     previousNonIdleProjectIds = [];
+    anyProjectBusy.value = false;
     activationSeq = 0;
     loadStarted.clear();
     hydrationStarted.clear();

@@ -45,6 +45,7 @@
   import SidebarSection from "$lib/components/ui/SidebarSection.svelte";
   import Badge from "$lib/components/ui/Badge.svelte";
   import SettingsButton from "$lib/components/ui/SettingsButton.svelte";
+  import UpdateControl from "$lib/components/UpdateControl.svelte";
   import SidebarToggleButton from "$lib/components/ui/SidebarToggleButton.svelte";
   import PlusIcon from "$lib/components/ui/PlusIcon.svelte";
   import StopIcon from "$lib/components/ui/StopIcon.svelte";
@@ -69,12 +70,15 @@
   let {
     onAddProject,
     onOpenSettings,
+    onOpenUpdateSettings,
     onProjectSelect,
     onToggleSidebar,
     onLocateFolder,
   }: {
     onAddProject: () => void;
     onOpenSettings: () => void;
+    /// Open Settings at the update row, for the Update button's error state.
+    onOpenUpdateSettings: () => void;
     onProjectSelect: () => void;
     onToggleSidebar: () => void;
     /// Start the working-directory repair for `project`. App owns the flow (the
@@ -452,6 +456,7 @@
     data-tauri-drag-region
     use:windowDragRegion
   >
+    <UpdateControl class="hover:bg-raised" onOpenSettings={onOpenUpdateSettings} />
     <SettingsButton testid="settings-button" class="hover:bg-raised" onclick={onOpenSettings} />
     <SidebarToggleButton
       side="left"

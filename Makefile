@@ -426,6 +426,7 @@ test-scripts:
 	bash scripts/publish-release.test.sh
 	bash scripts/check-latest-release.test.sh
 	bash scripts/check-launch.test.sh
+	bash scripts/setup-release-environment.test.sh
 
 # Delete build artifacts nothing has touched in a week, WITHOUT throwing away
 # the warm cache (unlike `clean`, which forces a full rebuild).

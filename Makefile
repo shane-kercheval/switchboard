@@ -409,9 +409,9 @@ set-version:
 	fi
 
 # Tests for the repo's scripts and their Makefile targets on throwaway inputs:
-# fake CLIs, a one-crate Cargo workspace, made-up keys, and small app bundles
-# signed ad hoc. Needs no harness, login, certificate, or network. Part of
-# `check` and CI.
+# fake CLIs, a one-crate Cargo workspace, made-up keys, small programs and app
+# bundles signed ad hoc, and local git repositories. Needs no harness, login,
+# certificate, or network. Part of `check` and CI.
 test-scripts:
 	bash scripts/cli-surface.test.sh
 	bash scripts/set-version.test.sh
@@ -420,6 +420,12 @@ test-scripts:
 	bash scripts/verify-update-signature.test.sh
 	bash scripts/verify-release.test.sh
 	bash scripts/release-env.test.sh
+	bash scripts/stage-release-binary.test.sh
+	bash scripts/release-manifest.test.sh
+	bash scripts/check-release-request.test.sh
+	bash scripts/publish-release.test.sh
+	bash scripts/check-latest-release.test.sh
+	bash scripts/check-launch.test.sh
 
 # Delete build artifacts nothing has touched in a week, WITHOUT throwing away
 # the warm cache (unlike `clean`, which forces a full rebuild).

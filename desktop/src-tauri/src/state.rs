@@ -599,6 +599,11 @@ pub struct AppState {
     /// updates a run's step snapshot, the task removes the entry on terminal.
     pub workflow_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
 
+    /// Whether the app accepts new turns, workflow runs, and forwards: closed
+    /// while an update installs and from the start of a shutdown. See
+    /// [`crate::lifecycle::WorkIntake`].
+    pub intake: crate::lifecycle::WorkIntake,
+
     /// Who started the workflow behind each workflow send: through the agent
     /// tools or from the window. Recorded when a send step starts, before its
     /// send's ledger entry, and
@@ -772,6 +777,7 @@ impl AppState {
             prompts: PromptService::disabled(),
             forwards: Mutex::new(HashMap::new()),
             workflow_runs: Arc::new(Mutex::new(HashMap::new())),
+            intake: crate::lifecycle::WorkIntake::new(),
             agent_removals: Mutex::new(AgentRemovals::default()),
             workflow_send_origins: Arc::new(Mutex::new(HashMap::new())),
             notifier: Arc::new(NullNotifier),

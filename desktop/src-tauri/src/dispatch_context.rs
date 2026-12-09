@@ -29,6 +29,7 @@ use switchboard_harness::{DispatchOptions, HarnessAdapter, OwnMcpServer};
 
 use crate::emitter::SessionMetaObservingEmitter;
 use crate::journal::ProjectJournal;
+use crate::lifecycle::WorkIntake;
 use crate::locator_sink::ProjectSessionLocatorSink;
 use crate::metadata::ProjectMetadataCache;
 use crate::preferences::Preferences;
@@ -85,6 +86,9 @@ pub struct ProjectDispatchContextFactory {
     /// This instance's MCP server port, read live at `build()` like
     /// `preferences`, so a port change applies to an agent's next turn.
     own_mcp_port: Arc<AtomicU16>,
+    /// Read first in `preflight`: no turn starts while an update installs or
+    /// the app shuts down.
+    intake: WorkIntake,
 }
 
 /// The app-wide handles every dispatch context needs, grouped so the factory's
@@ -118,6 +122,8 @@ pub struct DispatchDeps {
     pub preferences: Arc<Mutex<Preferences>>,
     /// Read live per dispatch: the MCP server port every agent run turns off.
     pub own_mcp_port: Arc<AtomicU16>,
+    /// `preflight` only: whether the app accepts new turns.
+    pub intake: WorkIntake,
 }
 
 /// The refusal a preflight error becomes on the wire: the error's own text, and
@@ -150,6 +156,7 @@ impl ProjectDispatchContextFactory {
             generation_at_capture,
             preferences,
             own_mcp_port,
+            intake,
         } = deps;
         Self {
             project,
@@ -167,6 +174,7 @@ impl ProjectDispatchContextFactory {
             generation_at_capture,
             preferences,
             own_mcp_port,
+            intake,
         }
     }
 
@@ -247,8 +255,10 @@ impl DispatchContextFactory for ProjectDispatchContextFactory {
     /// while it runs, in one call — see [`DispatchContextFactory::preflight`] for
     /// why the two are inseparable.
     ///
-    /// Three gates, cheapest and most-likely-to-refuse first, with the
-    /// acquisition last so a refused turn never creates or touches a lock file:
+    /// First, work intake: while an update installs or the app shuts down, no
+    /// turn starts, a queued one included. Then three gates, cheapest and
+    /// most-likely-to-refuse first, with the acquisition last so a refused turn
+    /// never creates or touches a lock file:
     ///
     /// 1. **Lifecycle staleness.** This factory's `project` is frozen; a
     ///    re-point or delete that completed while this item sat in the backlog
@@ -284,6 +294,9 @@ impl DispatchContextFactory for ProjectDispatchContextFactory {
         Box<dyn std::future::Future<Output = Result<TurnPermit, PreflightRefusal>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if let Some(closed) = self.intake.closed() {
+                return Err(PreflightRefusal::new(closed.turn_refusal()));
+            }
             let generation_now = lock(&self.project_generation)
                 .get(&self.project.id)
                 .copied()
@@ -301,7 +314,7 @@ impl DispatchContextFactory for ProjectDispatchContextFactory {
             // which allows: no parent means nothing of ours is writing that
             // session, which is a fact rather than an unknown.)
             let Some(dispatcher) = self.dispatcher.upgrade() else {
-                return Err(PreflightRefusal::new("Switchboard is shutting down"));
+                return Err(PreflightRefusal::new(crate::lifecycle::SHUTTING_DOWN));
             };
             if let Some(parent) = crate::commands::busy_fork_source(
                 &self.agents_by_id,

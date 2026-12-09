@@ -77,6 +77,9 @@ struct TestFactory {
     /// When set, `preflight` refuses with this reason — the start-moment policy
     /// hook. `None` (the default) leaves the trait's always-allow behavior.
     refuse_at_start: Option<String>,
+    /// When set, `preflight` signals `entered` and then waits for `release`,
+    /// so a test can act while the actor is starting a turn.
+    hold_preflight: Option<PreflightHold>,
     /// Pre-built adapters, one popped per turn; the final one sticks for any
     /// further turns. A `MockHarnessAdapter` dispatches via `&self` (fresh
     /// channel per call), so reusing the last Arc across extra turns is safe.
@@ -87,6 +90,11 @@ struct TestFactory {
     journal: Arc<dyn ConversationJournal>,
     metadata: Arc<dyn MetadataCache>,
     locator_sink: Arc<dyn SessionLocatorSink>,
+}
+
+struct PreflightHold {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl TestFactory {
@@ -152,6 +160,7 @@ impl TestFactory {
         let last = Arc::clone(queue.back().expect("at least one adapter"));
         Arc::new(Self {
             refuse_at_start: None,
+            hold_preflight: None,
             adapters: Mutex::new(queue),
             last,
             agent,
@@ -180,6 +189,7 @@ impl TestFactory {
         let last = Arc::clone(queue.back().expect("at least one scenario"));
         Arc::new(Self {
             refuse_at_start: None,
+            hold_preflight: None,
             adapters: Mutex::new(queue),
             last,
             agent,
@@ -206,6 +216,10 @@ impl DispatchContextFactory for TestFactory {
         Box<dyn std::future::Future<Output = Result<TurnPermit, PreflightRefusal>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if let Some(hold) = &self.hold_preflight {
+                hold.entered.notify_one();
+                hold.release.notified().await;
+            }
             match &self.refuse_at_start {
                 Some(reason) => Err(PreflightRefusal::new(reason.clone())),
                 None => Ok(TurnPermit::none()),
@@ -2849,6 +2863,7 @@ async fn a_cancelled_turns_outcome_is_journaled_before_its_turn_end_is_emitted()
     ));
     let factory = Arc::new(TestFactory {
         refuse_at_start: None,
+        hold_preflight: None,
         adapters: Mutex::new(std::collections::VecDeque::from([Arc::clone(&adapter)])),
         last: adapter,
         agent: agent.clone(),
@@ -3736,6 +3751,209 @@ async fn pending_work_covers_the_running_turn_and_its_queue() {
     )
     .await;
     assert!(!dispatcher.has_pending_work(agent.id).await);
+}
+
+#[tokio::test]
+async fn pending_work_is_true_from_the_moment_a_send_returns() {
+    // The actor takes commands in order, so a question asked right after the
+    // send is answered only once the send's turn is running, never in the
+    // instant before it starts.
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let factory = TestFactory::new(
+        MockScenario::AwaitCancellation,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+
+    accepted(
+        dispatcher
+            .send_message(
+                agent.id,
+                "running",
+                vec![],
+                Uuid::now_v7(),
+                factory,
+                OnBusy::Enqueue,
+            )
+            .await,
+    );
+    assert!(dispatcher.has_pending_work(agent.id).await);
+    assert!(dispatcher.has_any_pending_work().await);
+
+    dispatcher.cancel(agent.id, CancelSource::User);
+    within(
+        &emitter,
+        "agent_idle",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+    assert!(!dispatcher.has_pending_work(agent.id).await);
+    assert!(!dispatcher.has_any_pending_work().await);
+}
+
+#[tokio::test]
+async fn pending_work_asked_while_a_turn_starts_answers_once_it_runs() {
+    // An update closes work intake between two checks for active work. A turn
+    // whose preflight read intake as open before it closed can still start, so
+    // the second check must wait for that turn rather than answer "no work"
+    // while the actor is inside preflight.
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut factory = TestFactory::new(
+        MockScenario::AwaitCancellation,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+    Arc::get_mut(&mut factory).unwrap().hold_preflight = Some(PreflightHold {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+
+    accepted(
+        dispatcher
+            .send_message(
+                agent.id,
+                "starting",
+                vec![],
+                Uuid::now_v7(),
+                factory,
+                OnBusy::Enqueue,
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the actor reaches preflight");
+
+    let asked = {
+        let dispatcher = Arc::clone(&dispatcher);
+        tokio::spawn(async move {
+            (
+                dispatcher.has_pending_work(agent.id).await,
+                dispatcher.has_any_pending_work().await,
+            )
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !asked.is_finished(),
+        "the actor answers no question while it starts a turn"
+    );
+
+    release.notify_one();
+    let (one, any) = tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("answered once the turn runs")
+        .unwrap();
+    assert!(one, "has_pending_work counts the turn it waited for");
+    assert!(any, "has_any_pending_work counts the turn it waited for");
+
+    dispatcher.cancel(agent.id, CancelSource::User);
+    within(
+        &emitter,
+        "agent_idle",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn any_pending_work_counts_every_agent_and_a_closing_one() {
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let idle_agent = agent_record();
+    let busy_agent = agent_record();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    assert!(
+        !dispatcher.has_any_pending_work().await,
+        "no actor, no work"
+    );
+
+    accepted(
+        dispatcher
+            .send_message(
+                idle_agent.id,
+                "quick",
+                vec![],
+                Uuid::now_v7(),
+                TestFactory::new(
+                    MockScenario::Streaming,
+                    idle_agent.clone(),
+                    Arc::clone(&emitter),
+                    noop_journal(),
+                ),
+                OnBusy::Enqueue,
+            )
+            .await,
+    );
+    within(
+        &emitter,
+        "first agent idle",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+    assert!(
+        !dispatcher.has_any_pending_work().await,
+        "an idle actor is no work"
+    );
+
+    // A turn that has ended but whose stream stays open keeps the actor
+    // draining; shutting it down leaves its slot closing until the stream ends.
+    accepted(
+        dispatcher
+            .send_message(
+                busy_agent.id,
+                "held",
+                vec![],
+                Uuid::now_v7(),
+                TestFactory::new(
+                    MockScenario::CompletesThenHolds(Arc::clone(&hold)),
+                    busy_agent.clone(),
+                    Arc::clone(&emitter),
+                    noop_journal(),
+                ),
+                OnBusy::Enqueue,
+            )
+            .await,
+    );
+    within(&emitter, "turn_end", emitter.wait_for_type("turn_end", 2)).await;
+    assert!(dispatcher.has_any_pending_work().await);
+
+    let shutdown = {
+        let dispatcher = Arc::clone(&dispatcher);
+        tokio::spawn(async move {
+            dispatcher
+                .shutdown_agent(busy_agent.id, CancelSource::Shutdown)
+                .await;
+        })
+    };
+    let mut closing = false;
+    for _ in 0..200 {
+        if !dispatcher.accepts_now(busy_agent.id).await {
+            closing = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(closing, "the shutdown marks the slot closing");
+    assert!(
+        dispatcher.has_any_pending_work().await,
+        "a closing slot counts as work"
+    );
+
+    hold.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown finishes once the stream ends")
+        .unwrap();
+    assert!(!dispatcher.has_any_pending_work().await);
 }
 
 #[tokio::test]
@@ -7386,6 +7604,7 @@ mod accepts_now_and_caller_chosen_message_ids {
         );
         let factory = Arc::new(TestFactory {
             refuse_at_start: Some("held elsewhere".to_owned()),
+            hold_preflight: None,
             adapters: Mutex::new(std::collections::VecDeque::new()),
             last: Arc::clone(&factory.last),
             agent: agent.clone(),

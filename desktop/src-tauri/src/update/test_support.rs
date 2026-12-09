@@ -126,6 +126,12 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new() -> Self {
+        Self::observed(|_| {})
+    }
+
+    /// A rig that also passes each event to `observer` as it is emitted, so a
+    /// test can read other state at that moment.
+    pub(crate) fn observed(observer: impl Fn(&UpdateEvent) + Send + Sync + 'static) -> Self {
         let (checks, receive) = mpsc::unbounded_channel();
         let source = Arc::new(ScriptedSource {
             checks: tokio::sync::Mutex::new(receive),
@@ -136,7 +142,10 @@ impl Rig {
         let updates = Updates::new(
             Some(Arc::clone(&source) as Arc<dyn UpdateSource>),
             "1.0.0".to_owned(),
-            move |event: &UpdateEvent| lock(&recorded).push(event.clone()),
+            move |event: &UpdateEvent| {
+                lock(&recorded).push(event.clone());
+                observer(event);
+            },
         );
         Self {
             updates,

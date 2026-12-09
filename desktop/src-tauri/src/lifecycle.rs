@@ -34,6 +34,7 @@ impl IntakeClosed {
     }
 }
 
+// Ordered by strength: `WorkIntake::close` keeps the larger value.
 const OPEN: u8 = 0;
 const UPDATING: u8 = 1;
 const SHUTTING_DOWN_STATE: u8 = 2;
@@ -69,7 +70,9 @@ impl WorkIntake {
             IntakeClosed::Updating => UPDATING,
             IntakeClosed::ShuttingDown => SHUTTING_DOWN_STATE,
         };
-        self.0.store(value, Ordering::SeqCst);
+        // The larger value wins, so an update's close never replaces a
+        // shutdown's, which `reopen_after_update` would then reopen.
+        self.0.fetch_max(value, Ordering::SeqCst);
     }
 
     /// Accept work again after an update that did not install. Only
@@ -195,6 +198,11 @@ mod tests {
         assert_eq!(intake.closed(), None);
 
         intake.close(IntakeClosed::ShuttingDown);
+        intake.reopen_after_update();
+        assert_eq!(intake.closed(), Some(IntakeClosed::ShuttingDown));
+
+        intake.close(IntakeClosed::Updating);
+        assert_eq!(intake.closed(), Some(IntakeClosed::ShuttingDown));
         intake.reopen_after_update();
         assert_eq!(intake.closed(), Some(IntakeClosed::ShuttingDown));
     }

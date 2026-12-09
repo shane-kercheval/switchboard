@@ -5332,30 +5332,41 @@ pub(crate) async fn app_has_active_work(state: &AppState) -> bool {
 }
 
 /// Stop every piece of work for an exit, Quit's or an update's: close work
-/// intake, shut down agent access, cancel forwards and workflow runs, drain
-/// every agent, and release the projects' instance locks.
+/// intake, cancel forwards and workflow runs, stop agent access, drain every
+/// agent, and release the projects' instance locks.
 ///
-/// Intake closes first and the lists are read after it, so an agent created
-/// or loaded meanwhile is either on the drain's list or unable to start a
-/// turn. Closed later, a message sent during the drain could reach an agent
-/// whose slot the drain had already dropped and start a turn that nothing
-/// drains.
-pub(crate) async fn shut_down_all_work(state: &AppState, access: Option<&crate::mcp::AgentAccess>) {
+/// Runs are cancelled before agent access stops, because a step that ends
+/// while it stops would find intake closed and fail its run, which keeps the
+/// run's file, rather than end it cancelled.
+///
+/// The project and agent lists are read after intake closes and after agent
+/// access has stopped, so an agent or project that the window or an agent
+/// client creates or loads meanwhile is either on the drain's list or unable
+/// to start a turn. Closed later, a message sent during the drain could reach
+/// an agent whose slot the drain had already dropped and start a turn that
+/// nothing drains.
+pub(crate) async fn shut_down_all_work(
+    state: &AppState,
+    stop_agent_access: impl std::future::Future<Output = ()>,
+) {
     state
         .intake
         .close(crate::lifecycle::IntakeClosed::ShuttingDown);
-    // Agent access next: a client waiting on a reply gets an answer rather
-    // than a dropped connection.
-    if let Some(access) = access {
-        access.shut_down().await;
-    }
-    let project_ids: Vec<ProjectId> = lock(&state.projects).keys().copied().collect();
-    let agent_ids: Vec<AgentId> = lock(&state.agents_by_id).keys().copied().collect();
     let forward_tokens: Vec<CancellationToken> = lock(&state.forwards).values().cloned().collect();
     for token in forward_tokens {
         token.cancel();
     }
-    crate::workflow_commands::cancel_runs_for_projects(state, &project_ids).await;
+    // Every registered run: no run can register once intake is closed.
+    let run_projects: Vec<ProjectId> = lock(&state.workflow_runs)
+        .values()
+        .map(|run| run.project_id)
+        .collect();
+    crate::workflow_commands::cancel_runs_for_projects(state, &run_projects).await;
+    // A client waiting on a reply gets an answer rather than a dropped
+    // connection.
+    stop_agent_access.await;
+    let project_ids: Vec<ProjectId> = lock(&state.projects).keys().copied().collect();
+    let agent_ids: Vec<AgentId> = lock(&state.agents_by_id).keys().copied().collect();
     drain_agents_then_release_locks(state, &agent_ids, &project_ids, CancelSource::Shutdown).await;
 }
 
@@ -29649,7 +29660,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 .await;
                 teardown.release.notify_one();
             };
-            tokio::join!(shut_down_all_work(&state, None), during_drain);
+            tokio::join!(shut_down_all_work(&state, async {}), during_drain);
 
             let late_events: Vec<serde_json::Value> = emitter
                 .snapshot()
@@ -29673,6 +29684,141 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 .find(|p| p["type"] == "message_failed")
                 .unwrap();
             assert_eq!(failed["error"], "Switchboard is shutting down.");
+        }
+
+        #[tokio::test]
+        async fn a_run_whose_step_ends_while_agent_access_stops_ends_cancelled() {
+            // Every turn parks until signalled, so the test chooses when the
+            // run's first step ends.
+            let signal = Arc::new(tokio::sync::Notify::new());
+            let (tmp, state, emitter) =
+                fresh_state_with_scenario(MockScenario::CompletesOnSignal(Arc::clone(&signal)));
+            let prompts_dir = tmp.path().join("prompts");
+            std::fs::create_dir_all(&prompts_dir).unwrap();
+            let state = state
+                .with_prompts(switchboard_prompts::PromptService::new(
+                    tmp.path().join("config.yaml"),
+                    prompts_dir,
+                    None,
+                    Arc::new(switchboard_prompts::InMemorySecretStore::new()),
+                ))
+                .with_workflows_dir(tmp.path().join("workflows"));
+            register_test_directory(&state, tmp.path().to_str().unwrap());
+            let project = create_project_in_only_dir(&state, "proj");
+            set_active_project_impl(&state, project.id).unwrap();
+            create_agent_impl(
+                &state,
+                "alice",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            seed_workflow(
+                &state,
+                "two-step",
+                "name: two-step\ndescription: d\ninputs:\n  a: agent\nsteps:\n  - {label: First, send: {to: \"{{ a }}\", text: one}}\n  - {label: Wait, wait_for: {agent: \"{{ a }}\"}}\n  - {label: Second, send: {to: \"{{ a }}\", text: two}}\n",
+            );
+            state.prompts.sync().await;
+            let run_id = invoke_workflow_impl(
+                &state,
+                project.id,
+                "two-step",
+                false,
+                &inputs(vec![("a", text("alice"))]),
+                Path::new("/nonexistent-home"),
+            )
+            .unwrap();
+            within(
+                &emitter,
+                "the first step's turn",
+                emitter.wait_for_type("turn_start", 1),
+            )
+            .await;
+
+            // Stands in for agent access stopping: the first step ends
+            // meanwhile, and the stop returns once the run has ended.
+            let agent_access_stopping = async {
+                signal.notify_one();
+                let ended = tokio::time::timeout(WAIT, async {
+                    while lock(&state.workflow_runs).contains_key(&run_id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(ended.is_ok(), "the run did not end");
+            };
+            shut_down_all_work(&state, agent_access_stopping).await;
+
+            let workflow_channel = format!("workflow:{}", project.id);
+            let terminal = emitter
+                .snapshot()
+                .into_iter()
+                .filter(|(channel, _)| *channel == workflow_channel)
+                .map(|(_, payload)| payload)
+                .next_back()
+                .unwrap();
+            assert_eq!(terminal["status"], "cancelled", "{terminal}");
+            let loaded = lock(&state.projects).get(&project.id).cloned().unwrap();
+            assert!(
+                !loaded.run_path(run_id).exists(),
+                "a cancelled run's file is pruned"
+            );
+        }
+
+        /// Install a held update with `state` as the active-work source, and
+        /// assert the first check refused it before intake closed.
+        #[cfg(target_os = "macos")]
+        async fn assert_update_refused_with_intake_open(state: &AppState) {
+            let rig = crate::update::test_support::Rig::new();
+            let release = rig.hold("1.2.0").await;
+            let coordinator = crate::lifecycle::QuitCoordinator::new();
+            let mut intake_at_each_check = Vec::new();
+
+            let install = crate::update::install_update_impl(
+                &rig.updates,
+                &coordinator,
+                &state.intake,
+                || {
+                    intake_at_each_check.push(state.intake.closed());
+                    app_has_active_work(state)
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(install, Err(crate::update::InstallError::ActiveWork { .. })),
+                "{install:?}"
+            );
+            assert_eq!(
+                intake_at_each_check,
+                [None],
+                "one check, made while intake was open"
+            );
+            assert_eq!(state.intake.closed(), None);
+            assert!(release.installs().is_empty());
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn a_registered_run_with_no_turn_refuses_the_update() {
+            let (_tmp, _home, state, _gate, project_id) = state_with_parked_claude(&[]);
+            lock(&state.workflow_runs).insert(
+                Uuid::now_v7(),
+                crate::ops::test_support::idle_run(project_id),
+            );
+            assert!(!state.dispatcher.has_any_pending_work().await);
+
+            assert_update_refused_with_intake_open(&state).await;
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn a_registered_forward_with_no_turn_refuses_the_update() {
+            let (_tmp, _home, state, _gate, _project_id) = state_with_parked_claude(&[]);
+            let (_token, _forward) = register_forward(&state, Uuid::now_v7()).unwrap();
+            assert!(!state.dispatcher.has_any_pending_work().await);
+
+            assert_update_refused_with_intake_open(&state).await;
         }
 
         #[cfg(target_os = "macos")]

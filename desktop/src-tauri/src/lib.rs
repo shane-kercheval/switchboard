@@ -183,7 +183,12 @@ pub(crate) async fn finish_orderly_shutdown(app: tauri::AppHandle, after: AfterS
     };
     save_main_window_geometry(&app);
     let access = app.try_state::<crate::mcp::AgentAccess>();
-    crate::commands::shut_down_all_work(&state, access.as_deref()).await;
+    crate::commands::shut_down_all_work(&state, async {
+        if let Some(access) = access.as_deref() {
+            access.shut_down().await;
+        }
+    })
+    .await;
     if let Some(coordinator) = app.try_state::<crate::lifecycle::QuitCoordinator>() {
         coordinator.approve_exit();
         // Capture a move or resize made while shutdown work was draining.
@@ -2619,11 +2624,17 @@ pub fn run() {
             // directories (unmounted/moved) are skipped and stay unavailable.
             app.manage(crate::lifecycle::QuitCoordinator::new());
             app.manage(state);
-            // A failure here stops the start, so a release whose updater
+            // A failure here aborts the start, so a release whose updater
             // config is broken fails the release workflow's launch check.
             #[cfg(target_os = "macos")]
             {
-                let source = crate::update::source_for(app)?;
+                let source = match crate::update::source_for(app) {
+                    Ok(source) => source,
+                    Err(error) => abort_startup(
+                        app.handle(),
+                        &format!("Switchboard can't set up updates.\n\n{error}"),
+                    ),
+                };
                 let events = app.handle().clone();
                 let updates = crate::update::Updates::new(
                     source,

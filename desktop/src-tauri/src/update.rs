@@ -14,11 +14,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use tauri_plugin_updater::UpdaterExt as _;
 
 use crate::lifecycle::{IntakeClosed, QuitCoordinator, WorkIntake};
 
 pub const UPDATE_STATE_CHANGED_EVENT: &str = "update_state_changed";
 
+// Under the 30 seconds `scripts/check-launch.sh` runs a release build, so a
+// crash in the first check fails the release workflow's launch check.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_hours(6);
 // The plugin sets no timeout, so without these a request that never returns
@@ -233,6 +236,9 @@ impl Updates {
     /// Check for a newer release and download it. Does nothing in a source
     /// build, while another check or download runs, or while an install runs
     /// or needs a reinstall.
+    ///
+    /// Callers must let it run to the end: dropped partway, it leaves the
+    /// in-flight flag set, and every later check does nothing.
     pub async fn check(&self) {
         let Some(source) = self.0.source.clone() else {
             return;
@@ -562,8 +568,6 @@ struct PluginSource(tauri::AppHandle);
 #[async_trait]
 impl UpdateSource for PluginSource {
     async fn check(&self) -> Result<Option<Arc<dyn Release>>, String> {
-        use tauri_plugin_updater::UpdaterExt as _;
-
         let updater = self.0.updater().map_err(|error| error.to_string())?;
         let update = updater.check().await.map_err(|error| error.to_string())?;
         Ok(update.map(|update| Arc::new(PluginRelease(update)) as Arc<dyn Release>))

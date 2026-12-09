@@ -71,4 +71,4 @@ serial_test = "4.0.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString", "block2"] }
-tauri-plugin-updater = "2.14.1"
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls"] }

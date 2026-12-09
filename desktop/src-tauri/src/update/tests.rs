@@ -524,6 +524,45 @@ async fn an_install_that_does_not_finish_returns_to_ready_with_an_error() {
 }
 
 #[tokio::test]
+async fn an_install_that_does_not_finish_resets_its_state_before_it_releases_intake_and_quit() {
+    // Once the coordinator is released a second install can start, and a
+    // reset after that would overwrite the second install's state.
+    let coordinator = Arc::new(QuitCoordinator::new());
+    let intake = WorkIntake::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rig = {
+        let (coordinator, intake, seen) =
+            (Arc::clone(&coordinator), intake.clone(), Arc::clone(&seen));
+        Rig::observed(move |event| {
+            if matches!(
+                event.state,
+                UpdateState::Ready {
+                    install_error: Some(_),
+                    ..
+                }
+            ) {
+                lock(&seen).push((coordinator.phase(), intake.closed()));
+            }
+        })
+    };
+    let held = rig.hold("1.2.0").await;
+    held.set_install(Install::Panics);
+
+    let install =
+        install_update_impl(&rig.updates, &coordinator, &intake, answers([false, false])).await;
+
+    assert!(
+        matches!(install, Err(InstallError::InstallFailed { .. })),
+        "{install:?}"
+    );
+    assert_eq!(
+        *lock(&seen),
+        [(QuitPhase::Checking, Some(IntakeClosed::Updating))],
+        "the state was reset while intake was closed and Quit was held"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_install_returns_to_ready_with_the_error_and_can_be_tried_again() {
     let rig = Rig::new();
     let held = rig.hold("1.2.0").await;
@@ -627,6 +666,9 @@ async fn a_second_install_while_installing_does_nothing() {
         assert!(matches!(again, Err(InstallError::NotReady { .. })));
         assert_eq!(intake.closed(), Some(IntakeClosed::Updating));
         assert_eq!(coordinator.phase(), QuitPhase::Checking);
+        returns_at_once(rig.updates.check()).await;
+        assert_eq!(rig.checks_started(), 1, "no check starts while installing");
+        assert!(matches!(rig.state(), UpdateState::Installing { .. }));
         finish.send(()).unwrap();
     };
     let (first, ()) = tokio::join!(first, second);

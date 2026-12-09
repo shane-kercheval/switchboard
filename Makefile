@@ -215,7 +215,6 @@ release-bundle:
 
 release-build:
 	$(require_bundle_inputs)
-	@command -v minisign >/dev/null || { echo "release-build needs minisign for scripts/verify-update-signature.sh: brew install minisign" >&2; exit 1; }
 	$(MAKE) --no-print-directory release-compile
 	$(MAKE) --no-print-directory release-bundle
 	notarized=; if $(NOTARIZATION_SET); then notarized=--notarized; fi; \

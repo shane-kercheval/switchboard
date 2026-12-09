@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Verifies an update archive's signature with minisign, against the update
-# public key in desktop/src-tauri/tauri.release.conf.json or, with --pubkey, the
-# key in a .pub file, such as the previous key for the release that rotates
-# keys. Tauri stores the key and the signature as base64 of minisign's text
-# format, and the installed updater decodes both strictly, so the .sig file must
-# be canonical base64 on one line; it is compared as bytes, because shell
-# command substitution drops trailing newlines. The updater reads the signed
-# version from the first `version:` field of the trusted comment, and that
-# field must equal the workspace version.
+# Verifies an update archive's signature with scripts/minisign-verify.mjs,
+# which needs only Node, against the update public key in
+# desktop/src-tauri/tauri.release.conf.json or, with --pubkey, the key in a .pub
+# file, such as the previous key for the release that rotates keys. Tauri
+# stores the key and the signature as base64 of minisign's text format, and the
+# installed updater decodes both strictly, so the .sig file must be canonical
+# base64 on one line; it is compared as bytes, because shell command
+# substitution drops trailing newlines. The updater reads the signed version
+# from the first `version:` field of the trusted comment, and that field must
+# equal the workspace version.
 #
 # Usage: scripts/verify-update-signature.sh [--pubkey <.pub file>] <Switchboard.app.tar.gz> <Switchboard.app.tar.gz.sig>
 set -euo pipefail
@@ -25,8 +26,8 @@ fi
 [[ $# -eq 2 ]] || usage
 archive=$1
 signature=$2
-command -v minisign >/dev/null || {
-  echo "verify-update-signature.sh needs minisign: brew install minisign" >&2
+command -v node >/dev/null || {
+  echo "verify-update-signature.sh needs node on PATH" >&2
   exit 1
 }
 
@@ -46,7 +47,7 @@ if [[ ! -s $signature ]] ||
   exit 1
 fi
 
-if ! minisign -V -Q -p "$tmp/update.pub" -m "$archive" -x "$tmp/update.minisig" >"$tmp/comment" 2>"$tmp/err"; then
+if ! node "$scripts/minisign-verify.mjs" "$tmp/update.pub" "$archive" "$tmp/update.minisig" >"$tmp/comment" 2>"$tmp/err"; then
   echo "FAIL the signature does not verify against the update public key" >&2
   sed 's/^/     /' "$tmp/err" >&2
   exit 1

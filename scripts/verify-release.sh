@@ -176,7 +176,8 @@ if [[ ! -f $archive ]]; then
 elif ! mkdir "$tmp/archive" || ! tar -xzf "$archive" -C "$tmp/archive" 2>"$tmp/err"; then
   fail "update archive: tar cannot extract $archive: $(tr '\n' ' ' <"$tmp/err")"
 else
-  roots=$(tar -tzf "$archive" | sed 's|/.*||' | sort -u | tr '\n' ' ')
+  # Byte order, so that one archive gives the same message in every locale.
+  roots=$(tar -tzf "$archive" | sed 's|/.*||' | LC_ALL=C sort -u | tr '\n' ' ')
   if [[ $roots == "Switchboard.app " ]]; then
     ok "update archive: holds only Switchboard.app at its top level"
   else

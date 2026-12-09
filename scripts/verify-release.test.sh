@@ -268,11 +268,18 @@ tar -czf "$dir/macos/Switchboard.app.tar.gz" -C "$link" Switchboard.app
 expect "an update archive whose Switchboard.app is a symbolic link fails" "$dir" -- \
   "${adhoc_app[@]}" "${adhoc_dmg[@]}" "update archive: its Switchboard.app is a symbolic link, not a directory"
 
-dir=$(bundle_dir)
-echo extra >"$dir/macos/extra.txt"
-tar -czf "$dir/macos/Switchboard.app.tar.gz" -C "$dir/macos" Switchboard.app extra.txt
-expect "an update archive with another top-level entry fails" "$dir" -- \
-  "${adhoc[@]}" "update archive: its top level holds 'Switchboard.app extra.txt', expected only Switchboard.app"
+# tar lists the entries in the order they were added, and a locale such as
+# en_US.UTF-8 sorts extra.txt before Switchboard.app where C does not.
+for first in Switchboard.app extra.txt; do
+  if [[ $first == extra.txt ]]; then second=Switchboard.app; else second=extra.txt; fi
+  dir=$(bundle_dir)
+  echo extra >"$dir/macos/extra.txt"
+  tar -czf "$dir/macos/Switchboard.app.tar.gz" -C "$dir/macos" "$first" "$second"
+  for locale in C en_US.UTF-8; do
+    LC_ALL=$locale expect "an update archive with another top-level entry, $first written first, fails with LC_ALL=$locale" "$dir" -- \
+      "${adhoc[@]}" "update archive: its top level holds 'Switchboard.app extra.txt', expected only Switchboard.app"
+  done
+done
 
 dir=$(bundle_dir)
 mv "$dir/macos/Switchboard.app" "$dir/macos/Other.app"

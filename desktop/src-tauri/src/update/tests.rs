@@ -821,6 +821,26 @@ fn only_the_release_config_registers_the_plugin() {
     assert!(updater_configured(&release_build));
 }
 
+/// `tauri::Config` keeps plugin entries as untyped JSON, so this parses the
+/// entry as the plugin does at startup. The plugin refuses an endpoint that is
+/// not https only in a release build, so the scheme is checked here.
+#[test]
+fn the_release_config_parses_as_an_updater_config() {
+    let release = merge_patch(
+        read_config("tauri.conf.json"),
+        read_config("tauri.release.conf.json"),
+    );
+    let release_build: tauri::Config = serde_json::from_value(release).unwrap();
+    let entry = release_build.plugins.0["updater"].clone();
+
+    let updater: tauri_plugin_updater::Config = serde_json::from_value(entry).unwrap();
+
+    assert!(!updater.endpoints.is_empty());
+    for endpoint in &updater.endpoints {
+        assert_eq!(endpoint.scheme(), "https", "{endpoint}");
+    }
+}
+
 fn read_config(name: &str) -> serde_json::Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()

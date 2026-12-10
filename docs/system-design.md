@@ -79,6 +79,8 @@ The shape (illustrative):
 ├── workspace.yaml              # app-managed **view-state only**: which projects are archived.
 │                               #   Nothing here is load-bearing — losing it costs arrangement, never a project.
 ├── window.yaml                 # macOS window size and position; follows the dev-isolated config dir
+├── update-restart              # macOS: empty file an in-app update writes just before it restarts the app;
+│                               #   the next startup deletes it and brings the window to the front
 ├── locks/                      # cross-process harness session locks, one file per (harness, session, cwd).
 │                               #   Deliberately NOT dev-isolated: a dev build and the installed app must
 │                               #   contend on the same file or neither sees the other (see session_lock.rs)

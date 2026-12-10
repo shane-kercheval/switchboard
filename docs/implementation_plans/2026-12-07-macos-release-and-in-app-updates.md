@@ -23,7 +23,7 @@ Read the repository's [working rules](../../AGENTS.md) and [UI conventions](../u
 - **Update archive:** `Switchboard.app.tar.gz`, the compressed app bundle that an installed app downloads. Its signature file is `Switchboard.app.tar.gz.sig`.
 - **Update manifest:** `latest.json`, a small file on each release that gives the release's version, the URL of its update archive, and the archive's signature.
 - **Update key:** the key pair that signs update archives. It is separate from the Apple certificate. The app holds the public key and refuses an archive that the private key did not sign.
-- **Active work:** what `app_has_active_work` in `lib.rs` reports, which is the check Quit uses: a running workflow, a forward in flight, or an agent with a running or queued turn.
+- **Active work:** what `app_has_active_work` in `commands.rs` reports, which is the check Quit and an update share: a registered workflow run, a registered forward, or what `Dispatcher::has_any_pending_work` reports, which is any agent the dispatcher holds with a turn running, starting, or queued, and any agent whose actor is closing.
 - **Work intake:** a value this plan adds that says whether the app accepts new work. While it is not open, the app refuses to start a turn, a workflow run, or a forward.
 
 ## Decisions

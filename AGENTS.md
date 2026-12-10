@@ -34,8 +34,8 @@ For each crate's internal mechanics, read the source (the `*_impl` functions are
 - `crates/` — shared Rust workspace members (`core`, `harness`, `dispatcher`, `git`, `prompts`, `workflow`, `migrate`, `remote-crypto`).
 - `tools/uniffi-bindgen/` — generates the iOS Swift bindings; its own Cargo workspace.
 - `scripts/` — repo-level dev scripts called from the `Makefile`.
-- `docs/` — design docs, milestone plans, research notes. Read before changing scope. Completed implementation plans are historical records: paths in those written before the `desktop/` and `ios/` move still name the old locations. The active plan's paths are kept current.
-- `docs/implementation_plans/` — per-milestone plans. The current milestone's plan is the ground truth for what to build.
+- `docs/` — design docs, milestone plans, research notes. Read before changing scope.
+- `docs/implementation_plans/` — per-milestone plans. The current milestone's plan is the ground truth for what to build. Every other plan, the v1 roadmap included, is a historical record: don't edit it, even when later work changes what it describes, and record the change in a current doc such as `docs/system-design.md` or `README.md` instead. Paths in plans written before the `desktop/` and `ios/` move therefore still name the old locations.
 - `.github/workflows/` — CI definitions.
 - `Makefile` — single source of truth for dev commands. Run every command from the repo root.
 

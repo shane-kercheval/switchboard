@@ -2293,7 +2293,7 @@ fn with_persistence_paths(state: AppState) -> AppState {
 
 /// Whether a log event may be emitted, given its target and level — the
 /// deterministic guard that keeps `rmcp`'s auth module from writing credential
-/// material into logs. rmcp 2.2.0 debug-logs the **raw authorization code**
+/// material into logs. rmcp 3.13.0 debug-logs the **raw authorization code**
 /// during the token exchange (`transport/auth.rs`,
 /// `exchange_code_for_token_with_issuer`), which would violate this project's
 /// never-log-credentials invariant the moment a user runs with debug logging

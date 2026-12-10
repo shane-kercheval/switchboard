@@ -27513,12 +27513,12 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
     }
 
     impl rmcp::ServerHandler for WorkflowPromptServer {
-        fn get_info(&self) -> rmcp::model::ServerInfo {
-            let mut info = rmcp::model::ServerInfo::default();
-            info.capabilities = rmcp::model::ServerCapabilities::builder()
-                .enable_prompts()
-                .build();
-            info
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_prompts()
+                    .build(),
+            )
         }
 
         async fn list_prompts(
@@ -27532,29 +27532,25 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 let permit = release.acquire().await.expect("test release gate is open");
                 permit.forget();
             }
-            Ok(rmcp::model::ListPromptsResult {
-                meta: None,
-                next_cursor: None,
-                prompts: vec![
-                    rmcp::model::Prompt::new(
-                        "review",
-                        Some("Review code"),
-                        Some(vec![
-                            rmcp::model::PromptArgument::new("context")
-                                .with_description("context to review")
-                                .with_required(true),
-                        ]),
-                    ),
-                    rmcp::model::Prompt::new("summarize", Some("Summarize code"), None),
-                ],
-            })
+            Ok(rmcp::model::ListPromptsResult::with_all_items(vec![
+                rmcp::model::Prompt::new(
+                    "review",
+                    Some("Review code"),
+                    Some(vec![
+                        rmcp::model::PromptArgument::new("context")
+                            .with_description("context to review")
+                            .with_required(true),
+                    ]),
+                ),
+                rmcp::model::Prompt::new("summarize", Some("Summarize code"), None),
+            ]))
         }
 
         async fn get_prompt(
             &self,
             request: rmcp::model::GetPromptRequestParams,
             _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-        ) -> Result<rmcp::model::GetPromptResult, rmcp::model::ErrorData> {
+        ) -> Result<rmcp::model::GetPromptResponse, rmcp::model::ErrorData> {
             let context = request
                 .arguments
                 .as_ref()
@@ -27572,12 +27568,13 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                     None,
                 ));
             };
-            Ok(rmcp::model::GetPromptResult::new(vec![
-                rmcp::model::PromptMessage::new_text(
+            Ok(
+                rmcp::model::GetPromptResult::new(vec![rmcp::model::PromptMessage::new_text(
                     rmcp::model::Role::User,
                     format!("Review {context}"),
-                ),
-            ]))
+                )])
+                .into(),
+            )
         }
     }
 

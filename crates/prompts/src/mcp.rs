@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use rmcp::ServiceExt;
 use rmcp::model::{
-    ContentBlock, ErrorCode, GetPromptRequestParams, GetPromptResult, Prompt as McpPrompt,
+    ContentBlock, ErrorCode, GetPromptRequestParams, GetPromptResult, InitializeRequestParams,
+    Prompt as McpPrompt, ProtocolVersion,
 };
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -74,28 +75,60 @@ impl McpProvider {
     /// `Authorization` header; OAuth mode routes requests through the shared
     /// `AuthClient`, which attaches the current access token and refreshes it
     /// when near expiry. No credential appears in any error this returns.
-    async fn connect(&self) -> Result<RunningService<RoleClient, ()>, PromptError> {
+    async fn connect(
+        &self,
+    ) -> Result<RunningService<RoleClient, InitializeRequestParams>, PromptError> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(self.url.clone());
+        let client = client_info();
         let result = match &self.auth {
             McpAuthMode::Bearer(bearer) => {
                 if let Some(bearer) = bearer {
                     config = config.auth_header(bearer.clone());
                 }
-                ().serve(StreamableHttpClientTransport::from_config(config))
+                client
+                    .serve(StreamableHttpClientTransport::from_config(config))
                     .await
             }
             McpAuthMode::OAuth(auth_client) => {
-                ().serve(StreamableHttpClientTransport::with_client(
-                    auth_client.clone(),
-                    config,
-                ))
-                .await
+                client
+                    .serve(StreamableHttpClientTransport::with_client(
+                        auth_client.clone(),
+                        config,
+                    ))
+                    .await
             }
         };
-        result.map_err(|e| PromptError::McpConnect {
-            provider: self.name.clone(),
-            message: e.to_string(),
+        result.map_err(|e| {
+            if self.can_sign_in(e.is_authorization_required()) {
+                self.needs_sign_in()
+            } else {
+                PromptError::McpConnect {
+                    provider: self.name.clone(),
+                    message: e.to_string(),
+                }
+            }
         })
+    }
+
+    /// Whether an error rmcp classifies as needing authorization is one signing
+    /// in can fix. rmcp gives up with that error after its own refresh and
+    /// retry fail; a bearer provider has no sign-in, so its 401 stays an error.
+    fn can_sign_in(&self, authorization_required: bool) -> bool {
+        authorization_required && matches!(self.auth, McpAuthMode::OAuth(_))
+    }
+
+    fn needs_sign_in(&self) -> PromptError {
+        PromptError::McpNeedsAuth {
+            provider: self.name.clone(),
+        }
+    }
+
+    fn map_request_error(&self, name: Option<&str>, error: &ServiceError) -> PromptError {
+        if self.can_sign_in(error.is_authorization_required()) {
+            self.needs_sign_in()
+        } else {
+            map_service_error(&self.name, name, error)
+        }
     }
 
     /// Connect + `prompts/list` (paginated to completion), bounded by `timeout`,
@@ -115,7 +148,7 @@ impl McpProvider {
         let client = self.connect().await?;
         let result = client.list_all_prompts().await;
         let _ = client.cancel().await;
-        let prompts = result.map_err(|e| map_service_error(&self.name, None, &e))?;
+        let prompts = result.map_err(|e| self.map_request_error(None, &e))?;
         Ok(prompts
             .into_iter()
             .map(|p| map_prompt(&self.name, p))
@@ -152,7 +185,7 @@ impl McpProvider {
         }
         let result = client.get_prompt(request).await;
         let _ = client.cancel().await;
-        let result = result.map_err(|e| map_service_error(&self.name, Some(name), &e))?;
+        let result = result.map_err(|e| self.map_request_error(Some(name), &e))?;
         extract_text(&self.name, name, &result)
     }
 
@@ -271,6 +304,12 @@ fn map_service_error(provider: &str, name: Option<&str>, error: &ServiceError) -
             message: data.message.to_string(),
         };
     }
+    if let ServiceError::ListPaginationExceeded { max_pages } = error {
+        return PromptError::McpTooManyPages {
+            provider: provider.to_owned(),
+            max_pages: *max_pages,
+        };
+    }
     match name {
         Some(name) => PromptError::McpRequest {
             provider: provider.to_owned(),
@@ -282,6 +321,14 @@ fn map_service_error(provider: &str, name: Option<&str>, error: &ServiceError) -
             message: error.to_string(),
         },
     }
+}
+
+/// What `initialize` sends. rmcp's default asks for 2026-07-28, a protocol
+/// version without an `initialize` handshake, so a server that does not
+/// negotiate down could refuse the session.
+fn client_info() -> InitializeRequestParams {
+    InitializeRequestParams::default()
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
 }
 
 /// Build the `prompts/get` arguments object from the supplied map. Returns `None`
@@ -432,7 +479,7 @@ mod tests {
         use rmcp::ServerHandler;
         use rmcp::model::{
             ListPromptsResult, PaginatedRequestParams, Prompt as McpPrompt, ServerCapabilities,
-            ServerInfo,
+            ServerConfig,
         };
         use rmcp::service::{RequestContext, RoleServer};
         use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -446,10 +493,8 @@ mod tests {
         struct StallingServer;
 
         impl ServerHandler for StallingServer {
-            fn get_info(&self) -> ServerInfo {
-                let mut info = ServerInfo::default();
-                info.capabilities = ServerCapabilities::builder().enable_prompts().build();
-                info
+            fn get_info(&self) -> ServerConfig {
+                ServerConfig::new(ServerCapabilities::builder().enable_prompts().build())
             }
 
             async fn list_prompts(
@@ -458,11 +503,11 @@ mod tests {
                 _context: RequestContext<RoleServer>,
             ) -> Result<ListPromptsResult, rmcp::model::ErrorData> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                Ok(ListPromptsResult {
-                    meta: None,
-                    next_cursor: None,
-                    prompts: vec![McpPrompt::new("slow", None::<String>, None)],
-                })
+                Ok(ListPromptsResult::with_all_items(vec![McpPrompt::new(
+                    "slow",
+                    None::<String>,
+                    None,
+                )]))
             }
         }
 

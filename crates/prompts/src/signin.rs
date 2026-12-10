@@ -178,15 +178,14 @@ async fn drive_sign_in(
     // `PreflightOutcome::scopes`); an empty Vec produces exactly that at both
     // registration and authorization. Normalized (sorted, deduplicated) once,
     // so the set sent to the server and the set recorded in the registration
-    // fingerprint are the same value. These scopes govern the authorization
-    // request; a later refresh asks for the scopes the server granted, as
-    // stored with the tokens. rmcp appends `offline_access` to neither: this
-    // flow bypasses `start_authorization`, and the preflight clears the
-    // metadata's `scopes_supported`, the list rmcp's
-    // `add_offline_access_if_supported` reads. So the authorization request
-    // includes `offline_access` only when it is among the scopes resolved
-    // here: the provider's configured scopes, the resource's 401 scope
-    // challenge, or the protected-resource metadata.
+    // fingerprint are the same value. These scopes govern registration and the
+    // authorization request; a later refresh sends no `scope`, which asks for
+    // the original grant. rmcp sends these scopes as given: registration and
+    // `get_authorization_url` add none, and this flow bypasses
+    // `start_authorization`, which appends `offline_access`. So the
+    // authorization request includes `offline_access` only when it is among
+    // the scopes resolved here: the provider's configured scopes, the
+    // resource's 401 scope challenge, or the protected-resource metadata.
     let mut scopes = outcome.scopes.unwrap_or_default();
     scopes.sort();
     scopes.dedup();
@@ -456,7 +455,7 @@ fn registration_is_compatible(
 /// The credential store installed on the flow's manager. rmcp's exchange
 /// persists through `save`; capturing that in memory is what makes the
 /// bounded exchange free of durable writes. `load` is never called on the
-/// exchange path (verified against rmcp 2.2.0) and defensively reports no
+/// exchange path (verified against rmcp 3.13.0) and defensively reports no
 /// credentials.
 #[derive(Clone, Default)]
 struct StagingCredentialStore {

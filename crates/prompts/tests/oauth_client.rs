@@ -11,13 +11,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rmcp::ServerHandler;
 use rmcp::model::{
-    ErrorData, GetPromptRequestParams, GetPromptResult, ListPromptsResult, PaginatedRequestParams,
-    Prompt, PromptMessage, Role, ServerCapabilities, ServerInfo,
+    ErrorData, GetPromptRequestParams, GetPromptResponse, GetPromptResult, ListPromptsResult,
+    PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -32,10 +32,8 @@ use tempfile::TempDir;
 struct TestPromptServer;
 
 impl ServerHandler for TestPromptServer {
-    fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::default();
-        info.capabilities = ServerCapabilities::builder().enable_prompts().build();
-        info
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_prompts().build())
     }
 
     async fn list_prompts(
@@ -43,22 +41,23 @@ impl ServerHandler for TestPromptServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        Ok(ListPromptsResult {
-            meta: None,
-            next_cursor: None,
-            prompts: vec![Prompt::new("greet", Some("Greet someone"), None)],
-        })
+        Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
+            "greet",
+            Some("Greet someone"),
+            None,
+        )]))
     }
 
     async fn get_prompt(
         &self,
         _request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, ErrorData> {
+    ) -> Result<GetPromptResponse, ErrorData> {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
             Role::User,
             "Hello from OAuth!",
-        )]))
+        )])
+        .into())
     }
 }
 
@@ -78,6 +77,24 @@ struct ServerState {
     as_scopes: Option<Vec<&'static str>>,
     /// Raw `application/x-www-form-urlencoded` bodies of every token request.
     token_bodies: std::sync::Mutex<Vec<String>>,
+    /// When set, the token endpoint answers with this failure.
+    token_failure: Option<TokenFailure>,
+    /// When set, the metadata names this token endpoint instead of `/token`.
+    token_endpoint: Option<String>,
+    /// When set, `/mcp` answers 401 to this access token, as a server does to
+    /// a revoked token the client still holds as unexpired.
+    rejected_token: Option<&'static str>,
+    /// When set, `/mcp` answers 401 to every `prompts/*` request whatever its
+    /// token, while `initialize` still succeeds.
+    rejects_prompt_requests: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum TokenFailure {
+    /// `503`, a failure the next attempt may not repeat.
+    Unavailable,
+    /// `400 invalid_grant`: the server rejected the refresh token.
+    InvalidGrant,
 }
 
 impl ServerState {
@@ -86,9 +103,18 @@ impl ServerState {
     }
 }
 
+fn unauthorized() -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+    )
+        .into_response()
+}
+
 async fn capture_auth(
     axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     if let Some(value) = request
@@ -97,6 +123,23 @@ async fn capture_auth(
         .and_then(|v| v.to_str().ok())
     {
         state.auth_headers.lock().unwrap().push(value.to_owned());
+        if let Some(rejected) = state.rejected_token
+            && value == format!("Bearer {rejected}")
+        {
+            return unauthorized();
+        }
+    }
+    if state.rejects_prompt_requests.load(Ordering::SeqCst) {
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let is_prompt_request = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| Some(v.get("method")?.as_str()?.starts_with("prompts/")))
+            .unwrap_or(false);
+        if is_prompt_request {
+            return unauthorized();
+        }
+        request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
     }
     next.run(request).await
 }
@@ -124,7 +167,10 @@ async fn as_metadata(
     let mut body = serde_json::json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
-        "token_endpoint": format!("{base}/token"),
+        "token_endpoint": state
+            .token_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("{base}/token")),
         "registration_endpoint": format!("{base}/register"),
         "code_challenge_methods_supported": ["S256"],
     });
@@ -137,15 +183,27 @@ async fn as_metadata(
 async fn token(
     axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
     body: String,
-) -> axum::Json<serde_json::Value> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
     state.token_bodies.lock().unwrap().push(body);
     let hit = state.token_hits.fetch_add(1, Ordering::SeqCst) + 1;
-    axum::Json(serde_json::json!({
-        "access_token": format!("refreshed-tok-{hit}"),
-        "token_type": "bearer",
-        "expires_in": 3600,
-        "refresh_token": format!("rotated-refresh-{hit}"),
-    }))
+    match state.token_failure {
+        Some(TokenFailure::Unavailable) => {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Some(TokenFailure::InvalidGrant) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "invalid_grant" })),
+        )
+            .into_response(),
+        None => axum::Json(serde_json::json!({
+            "access_token": format!("refreshed-tok-{hit}"),
+            "token_type": "bearer",
+            "expires_in": 3600,
+            "refresh_token": format!("rotated-refresh-{hit}"),
+        }))
+        .into_response(),
+    }
 }
 
 /// Spawn the combined MCP + authorization server; returns `(base, state)`.
@@ -468,9 +526,10 @@ async fn near_expiry_token_refreshes_exactly_once_under_concurrency() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refresh_requests_only_the_granted_scopes() {
-    // RFC 6749 §6: a refresh may not ask for a scope the grant lacks. The
-    // server lists `offline_access`; the grant does not include it.
+async fn refresh_sends_no_scope_and_never_asks_for_offline_access() {
+    // RFC 6749 §6: a refresh without `scope` asks for the original grant, and
+    // one with `scope` may not exceed it. The server lists `offline_access`;
+    // the grant does not include it.
     let (base, state) = spawn_oauth_server(ServerState {
         as_scopes: Some(vec!["prompts.read", "offline_access"]),
         ..ServerState::default()
@@ -498,7 +557,105 @@ async fn refresh_requests_only_the_granted_scopes() {
             .into_owned()
             .collect();
     assert_eq!(params["grant_type"], "refresh_token");
-    assert_eq!(params["scope"], "prompts.read");
+    assert_eq!(params.get("scope"), None, "{params:?}");
+    assert!(
+        !bodies[0].contains("offline_access"),
+        "the refresh asked for offline_access: {}",
+        bodies[0]
+    );
+}
+
+/// Sync a provider whose stored access token has expired, so the sync must
+/// refresh it, against `state`'s token endpoint.
+async fn sync_with_an_expired_token(state: ServerState) -> (ProviderStatus, Arc<ServerState>) {
+    let (base, state) = spawn_oauth_server(state).await;
+    let mcp_url = format!("{base}/mcp");
+    let harness = service_with_config(&oauth_provider_yaml("tiddly", &mcp_url));
+    harness
+        .secrets
+        .set(
+            "oauth:tiddly",
+            &envelope_json(&mcp_url, Some(("stale-tok", Some((1, 1))))),
+        )
+        .unwrap();
+    harness.service.sync().await;
+    (provider_status(&harness.service, "tiddly"), state)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_the_server_fails_with_a_5xx_is_an_error_not_a_sign_in() {
+    let (status, state) = sync_with_an_expired_token(ServerState {
+        token_failure: Some(TokenFailure::Unavailable),
+        ..ServerState::default()
+    })
+    .await;
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1, "no refresh ran");
+    match status {
+        ProviderStatus::Errored { message } => assert!(
+            message.contains("OAuth token refresh failed"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected Errored, got {other:?}"),
+    }
+}
+
+/// A token endpoint that reads each request and closes the connection without
+/// answering, the way a dropped connection looks to the client. Returns its URL
+/// and how many requests it read.
+async fn token_endpoint_that_hangs_up() -> (String, Arc<AtomicUsize>) {
+    use tokio::io::AsyncReadExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&requests);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut read = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !read.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read.extend_from_slice(&buffer[..n]),
+                }
+            }
+            if read.starts_with(b"POST ") {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    (url, requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_whose_connection_drops_is_an_error_not_a_sign_in() {
+    let (token_url, requests) = token_endpoint_that_hangs_up().await;
+    let (status, _state) = sync_with_an_expired_token(ServerState {
+        token_endpoint: Some(token_url),
+        ..ServerState::default()
+    })
+    .await;
+    assert!(
+        requests.load(Ordering::SeqCst) >= 1,
+        "the refresh never reached the token endpoint"
+    );
+    match status {
+        ProviderStatus::Errored { message } => assert!(
+            message.contains("OAuth token refresh failed"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected Errored, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_refresh_token_needs_sign_in() {
+    let (status, state) = sync_with_an_expired_token(ServerState {
+        token_failure: Some(TokenFailure::InvalidGrant),
+        ..ServerState::default()
+    })
+    .await;
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1, "no refresh ran");
+    assert_eq!(status, ProviderStatus::NeedsAuth);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -962,5 +1119,167 @@ async fn saved_provider_probe_reports_status_by_name() {
             .test_saved_mcp_provider("nope")
             .await
             .is_err()
+    );
+}
+
+/// A provider holding `revoked-tok` with no expiry, so Switchboard sends it
+/// without refreshing first, against a server that answers 401 to it.
+async fn service_with_a_revoked_token(state: ServerState) -> (Harness, Arc<ServerState>) {
+    let (base, state) = spawn_oauth_server(ServerState {
+        rejected_token: Some("revoked-tok"),
+        ..state
+    })
+    .await;
+    let mcp_url = format!("{base}/mcp");
+    let harness = service_with_config(&oauth_provider_yaml("tiddly", &mcp_url));
+    harness
+        .secrets
+        .set(
+            "oauth:tiddly",
+            &envelope_json(&mcp_url, Some(("revoked-tok", None))),
+        )
+        .unwrap();
+    (harness, state)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_the_server_rejects_is_refreshed_and_the_request_retried() {
+    let (harness, state) = service_with_a_revoked_token(ServerState::default()).await;
+
+    harness.service.sync().await;
+
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1, "no refresh ran");
+    assert_eq!(
+        provider_status(&harness.service, "tiddly"),
+        ProviderStatus::Ok { prompt_count: 1 }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_the_server_rejects_needs_sign_in_when_its_refresh_is_rejected() {
+    let (harness, state) = service_with_a_revoked_token(ServerState {
+        token_failure: Some(TokenFailure::InvalidGrant),
+        ..ServerState::default()
+    })
+    .await;
+
+    harness.service.sync().await;
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1, "no refresh ran");
+    assert_eq!(
+        provider_status(&harness.service, "tiddly"),
+        ProviderStatus::NeedsAuth
+    );
+
+    let rendered = harness
+        .service
+        .render("tiddly", "greet", &BTreeMap::new())
+        .await;
+    assert!(
+        matches!(rendered, Err(PromptError::McpNeedsAuth { .. })),
+        "render returned {rendered:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_rejected_after_initialize_needs_sign_in_when_its_refresh_is_rejected() {
+    let (base, state) = spawn_oauth_server(ServerState {
+        token_failure: Some(TokenFailure::InvalidGrant),
+        ..ServerState::default()
+    })
+    .await;
+    let mcp_url = format!("{base}/mcp");
+    let harness = service_with_config(&oauth_provider_yaml("tiddly", &mcp_url));
+    harness
+        .secrets
+        .set(
+            "oauth:tiddly",
+            &envelope_json(&mcp_url, Some(("good-tok", None))),
+        )
+        .unwrap();
+    harness.service.sync().await;
+    assert_eq!(
+        provider_status(&harness.service, "tiddly"),
+        ProviderStatus::Ok { prompt_count: 1 }
+    );
+    assert!(harness.service.get("tiddly", "greet").is_some());
+
+    state.rejects_prompt_requests.store(true, Ordering::SeqCst);
+
+    let rendered = harness
+        .service
+        .render("tiddly", "greet", &BTreeMap::new())
+        .await;
+    assert!(
+        matches!(rendered, Err(PromptError::McpNeedsAuth { .. })),
+        "render returned {rendered:?}"
+    );
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1, "no refresh ran");
+    assert_eq!(
+        provider_status(&harness.service, "tiddly"),
+        ProviderStatus::NeedsAuth
+    );
+    assert!(
+        harness.service.get("tiddly", "greet").is_none(),
+        "the render left the stale prompt listed"
+    );
+
+    harness.service.sync().await;
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 2, "no refresh ran");
+    assert_eq!(
+        provider_status(&harness.service, "tiddly"),
+        ProviderStatus::NeedsAuth
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_the_server_rejects_is_an_error_when_its_refresh_fails_with_a_5xx() {
+    let (harness, state) = service_with_a_revoked_token(ServerState {
+        token_failure: Some(TokenFailure::Unavailable),
+        ..ServerState::default()
+    })
+    .await;
+
+    harness.service.sync().await;
+
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1, "no refresh ran");
+    match provider_status(&harness.service, "tiddly") {
+        ProviderStatus::Errored { message } => assert!(
+            message.contains("OAuth token refresh failed"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected Errored, got {other:?}"),
+    }
+}
+
+/// A bearer provider has no sign-in, so a 401 that asks for one is an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bearer_token_the_server_rejects_is_an_error_not_a_sign_in() {
+    let (base, _state) = spawn_oauth_server(ServerState {
+        rejected_token: Some("revoked-tok"),
+        ..ServerState::default()
+    })
+    .await;
+    let mcp_url = format!("{base}/mcp");
+    let harness = service_with_config(&format!(
+        "mcp_providers:\n  - name: team\n    transport:\n      type: http\n      url: {mcp_url}\n"
+    ));
+    harness.secrets.set("team", "revoked-tok").unwrap();
+
+    harness.service.sync().await;
+    match provider_status(&harness.service, "team") {
+        ProviderStatus::Errored { message } => assert!(
+            message.contains("Auth required") && !message.contains("sign-in"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected Errored, got {other:?}"),
+    }
+
+    let rendered = harness
+        .service
+        .render("team", "greet", &BTreeMap::new())
+        .await;
+    assert!(
+        matches!(rendered, Err(PromptError::McpConnect { .. })),
+        "render returned {rendered:?}"
     );
 }

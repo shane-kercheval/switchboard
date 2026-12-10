@@ -739,6 +739,92 @@ async fn stopping_ends_open_streams_and_waits_the_turn_keeps_running_and_the_por
     again.unwrap().stop().await;
 }
 
+/// A request from a client on protocol 2026-07-28, which sends no session id
+/// and carries its version, identity, and capabilities in every request. The
+/// headers and `_meta` follow what Claude Code 2.1.337 sends.
+async fn post_2026_07_28(
+    router: &axum::Router,
+    method: &str,
+    tool: Option<&str>,
+    mut params: Value,
+) -> (u16, Option<String>, Value) {
+    use tower::ServiceExt as _;
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "modern", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let mut request = axum::http::Request::post("/mcp")
+        .header(axum::http::header::HOST, "127.0.0.1:1")
+        .header(axum::http::header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(
+            axum::http::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", method);
+    if let Some(tool) = tool {
+        request = request.header("mcp-name", tool);
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let session = response
+        .headers()
+        .get("mcp-session-id")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    // A refusal is plain JSON; an answer would come as an event stream.
+    let message = serde_json::from_str(text)
+        .or_else(|_| {
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data:"))
+                .unwrap_or("null");
+            serde_json::from_str(data.trim())
+        })
+        .unwrap_or(Value::Null);
+    (status, session, message)
+}
+
+#[tokio::test]
+async fn a_client_on_2026_07_28_is_refused_and_must_open_a_session() {
+    let env = TestEnv::new();
+    let (router, _shutdown) = in_process(&env);
+
+    let (status, session, message) =
+        post_2026_07_28(&router, "server/discover", None, json!({})).await;
+    assert_eq!(status, 400, "server/discover answered: {message}");
+    assert_eq!(session, None);
+    assert!(message.get("result").is_none(), "{message}");
+
+    let (status, session, message) = post_2026_07_28(
+        &router,
+        "tools/call",
+        Some("list_projects"),
+        json!({ "name": "list_projects", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(status, 400, "tools/call answered: {message}");
+    assert_eq!(session, None);
+    assert!(message.get("result").is_none(), "{message}");
+
+    // The fallback every client takes still opens a session.
+    open_session(&router).await;
+}
+
 // --- timing, in process ------------------------------------------------------------
 //
 // The timing tests run the clock paused and drive the router in process: a
@@ -749,8 +835,8 @@ async fn stopping_ends_open_streams_and_waits_the_turn_keeps_running_and_the_por
 // They also turn off the pings on open event streams. `rmcp` schedules each
 // ping from the system clock rather than the runtime's, so under a paused
 // clock every ping is already due and the stream pings in a tight loop, which
-// keeps the clock from ever jumping. The pings never reach a session, so the
-// session keep-alive these tests check is the production one.
+// keeps the clock from ever jumping. The pings do not decide when a session
+// ends, so the session lifetime these tests see is the production one.
 
 /// The server's router for a made-up port, and its shutdown.
 fn in_process(env: &TestEnv) -> (axum::Router, server::Shutdown) {
@@ -894,8 +980,56 @@ async fn a_wait_without_a_progress_token_returns_by_fifty_seconds_whatever_it_as
     gate.notify_one();
 }
 
+/// Wait until the server is running exactly `count` tool calls. Fails after a
+/// minute of paused time, well short of the 900-second wait the tests ask for.
+async fn until_calls_in_flight(shutdown: &server::Shutdown, count: usize) {
+    tokio::time::timeout(Duration::from_mins(1), async {
+        while shutdown.calls_in_flight() != count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("calls in flight stayed at {}", shutdown.calls_in_flight()));
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_kept_alive_wait_outlives_the_session_keep_alive_with_progress_every_minute() {
+async fn a_client_cancel_ends_a_running_wait() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("never reached", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+
+    let _stream = post_in_process(
+        &router,
+        Some(&session),
+        &wait_send_call(
+            project_id,
+            send_id,
+            Some(json!({ "progressToken": "wait-1" })),
+        ),
+    )
+    .await;
+    until_calls_in_flight(&shutdown, 1).await;
+
+    let cancel = post_in_process(
+        &router,
+        Some(&session),
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 2, "reason": "the user pressed escape" }
+        }),
+    )
+    .await;
+    assert_eq!(cancel.status().as_u16(), 202);
+    until_calls_in_flight(&shutdown, 0).await;
+    gate.notify_one();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_alive_wait_runs_past_five_minutes_with_progress_every_minute() {
     let (env, project_id, agent_id) = unopened_project(TestEnv::new());
     let gate = Arc::new(Notify::new());
     env.adapter.push(Script::parked("done at last", &gate));
@@ -932,7 +1066,7 @@ async fn a_kept_alive_wait_outlives_the_session_keep_alive_with_progress_every_m
     assert_eq!(reply["result"]["recipients"][0]["text"], "done at last");
     assert!(
         elapsed > Duration::from_mins(5),
-        "outlived the session keep-alive: {elapsed:?}"
+        "ran past Claude Code's 300-second silence limit: {elapsed:?}"
     );
     assert_eq!(
         progress,
@@ -2877,9 +3011,9 @@ const OUTPUT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 /// (its id cannot be looked up once it has exited), because a client's
 /// launcher can start workers that outlive it and hold its output open:
 /// Codex's does. A timed-out group is asked to stop, given `grace`, then
-/// killed; the group is killed after any exit, which is a no-op when nothing
-/// of it remains. Reading its output is time-limited too, and whatever was
-/// read is kept for the report.
+/// killed; the group is killed however the run ends, a panic included, which
+/// is a no-op when nothing of it remains. Reading its output is time-limited
+/// too, and whatever was read is kept for the report.
 async fn run_client_within(
     command: &mut tokio::process::Command,
     limit: Duration,
@@ -2896,6 +3030,7 @@ async fn run_client_within(
         .spawn()
         .expect("the client could be started");
     let group = child.id();
+    let killer = GroupKiller(group);
     let (stdout, mut stdout_task) = collect_output(child.stdout.take().unwrap());
     let (stderr, mut stderr_task) = collect_output(child.stderr.take().unwrap());
 
@@ -2907,7 +3042,7 @@ async fn run_client_within(
             None
         }
     };
-    signal_group(group, "KILL");
+    drop(killer);
     let _ = child.kill().await;
 
     let drained = tokio::time::timeout(OUTPUT_DRAIN_LIMIT, async {
@@ -3100,7 +3235,9 @@ async fn live_codex_mcp_send_and_wait() {
             // Trust is set as the whole `projects` table, which is how it
             // took effect when the clients were measured; a dotted key
             // naming one folder's trust did not load the folder's config.
-            .args(["exec", "--json", "-c"])
+            // Without the user's `config.toml`, so the user's own MCP
+            // servers stay off.
+            .args(["exec", "--ignore-user-config", "--json", "-c"])
             .arg(format!(
                 "projects={{\"{}\"={{trust_level=\"trusted\"}}}}",
                 root.display()
@@ -3958,4 +4095,468 @@ fn no_error_message_names_a_retired_tool() {
             );
         }
     }
+}
+
+/// One HTTP exchange between a live MCP client and the server: what the
+/// client sent and every byte the server answered with.
+#[derive(Debug, Default, Clone)]
+struct Exchange {
+    http_method: String,
+    protocol_version_header: Option<String>,
+    session_sent: bool,
+    body: Value,
+    status: u16,
+    session_returned: bool,
+    response: String,
+}
+
+impl Exchange {
+    fn rpc_method(&self) -> &str {
+        self.body["method"].as_str().unwrap_or_default()
+    }
+
+    fn tool(&self) -> &str {
+        self.body["params"]["name"].as_str().unwrap_or_default()
+    }
+
+    /// The JSON-RPC messages in the response, whether it was one JSON body or
+    /// a server-sent-event stream.
+    fn replies(&self) -> Vec<Value> {
+        if let Ok(single) = serde_json::from_str::<Value>(&self.response) {
+            return vec![single];
+        }
+        self.response
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str(data.trim()).ok())
+            .collect()
+    }
+
+    fn summary(&self) -> String {
+        let params = &self.body["params"];
+        let sent = match self.rpc_method() {
+            "initialize" => format!(
+                "initialize protocolVersion={} client={} {} capabilities={:?}",
+                params["protocolVersion"],
+                params["clientInfo"]["name"],
+                params["clientInfo"]["version"],
+                params["capabilities"]
+                    .as_object()
+                    .map(|c| c.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ),
+            "tools/call" => format!(
+                "tools/call {} arguments={} progressToken={}",
+                self.tool(),
+                params["arguments"],
+                params["_meta"]["progressToken"],
+            ),
+            "" if self.body.is_null() => "(no body)".to_owned(),
+            "" => format!("(not a request) {}", self.body),
+            method => format!("{method} params={params}"),
+        };
+        let replies: Vec<String> = self
+            .replies()
+            .iter()
+            .map(|reply| {
+                if let Some(method) = reply["method"].as_str() {
+                    format!("{method} {}", reply["params"])
+                } else if let Some(error) = reply.get("error") {
+                    format!("error {error}")
+                } else if let Some(version) = reply["result"]["protocolVersion"].as_str() {
+                    format!("result protocolVersion={version}")
+                } else if let Some(tools) = reply["result"]["tools"].as_array() {
+                    format!("result {} tools", tools.len())
+                } else if let Some(text) = reply["result"]["content"][0]["text"].as_str() {
+                    let text: String = text.chars().take(160).collect();
+                    format!("result isError={} {text}", reply["result"]["isError"])
+                } else {
+                    format!("result {}", reply["result"])
+                }
+            })
+            .collect();
+        format!(
+            "{} id={} {sent} [MCP-Protocol-Version {:?}, session id sent {}] -> {} [session id returned {}] {replies:?}",
+            self.http_method,
+            self.body["id"],
+            self.protocol_version_header,
+            self.session_sent,
+            self.status,
+            self.session_returned,
+        )
+    }
+}
+
+/// The real server on a free port with the test token, recording every
+/// exchange.
+struct LiveServer {
+    url: String,
+    exchanges: Arc<Mutex<Vec<Exchange>>>,
+    shutdown: server::Shutdown,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveServer {
+    async fn start(env: &TestEnv) -> Self {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shutdown = server::Shutdown::new();
+        let exchanges = Arc::new(Mutex::new(Vec::<Exchange>::new()));
+        let log = Arc::clone(&exchanges);
+        let router = server::router(
+            port,
+            TOKEN.to_owned(),
+            env.handle(),
+            env.home(),
+            &shutdown,
+            server::SSE_PING,
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let log = Arc::clone(&log);
+                async move { record(&log, request, next).await }
+            },
+        ));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            exchanges,
+            shutdown,
+            task,
+        }
+    }
+
+    fn exchanges(&self) -> Vec<Exchange> {
+        self.exchanges.lock().unwrap().clone()
+    }
+
+    fn print(&self, label: &str) {
+        eprintln!("--- {label}: what the client sent and what came back");
+        for exchange in self.exchanges() {
+            eprintln!("{}", exchange.summary());
+        }
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn record(
+    log: &Arc<Mutex<Vec<Exchange>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let index = {
+        let mut log = log.lock().unwrap();
+        log.push(Exchange {
+            http_method: parts.method.to_string(),
+            protocol_version_header: parts
+                .headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            session_sent: parts.headers.contains_key("mcp-session-id"),
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            ..Exchange::default()
+        });
+        log.len() - 1
+    };
+    let response = next
+        .run(axum::extract::Request::from_parts(
+            parts,
+            axum::body::Body::from(bytes),
+        ))
+        .await;
+    {
+        let mut log = log.lock().unwrap();
+        log[index].status = response.status().as_u16();
+        log[index].session_returned = response.headers().contains_key("mcp-session-id");
+    }
+    let (parts, body) = response.into_parts();
+    let tee = Arc::clone(log);
+    let stream = futures::StreamExt::inspect(body.into_data_stream(), move |chunk| {
+        if let Ok(bytes) = chunk {
+            tee.lock().unwrap()[index]
+                .response
+                .push_str(&String::from_utf8_lossy(bytes));
+        }
+    });
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+}
+
+const LIVE_SERVER_NAME: &str = "sbtest";
+const LIVE_TOKEN_VARIABLE: &str = "SWITCHBOARD_LIVE_TEST_TOKEN";
+
+/// The installed CLI as an MCP client of `url`, with only this server's
+/// tools approved, running `prompt` in `folder`. Codex runs without the
+/// user's `config.toml`, so the user's own MCP servers stay off.
+fn live_client(
+    harness: HarnessKind,
+    url: &str,
+    folder: &std::path::Path,
+    prompt: &str,
+) -> tokio::process::Command {
+    let mut command = match harness {
+        HarnessKind::ClaudeCode => {
+            let config = folder.join("mcp.json");
+            std::fs::write(
+                &config,
+                json!({ "mcpServers": { LIVE_SERVER_NAME: {
+                    "type": "http",
+                    "url": url,
+                    "headers": { "Authorization": format!("Bearer {TOKEN}") },
+                } } })
+                .to_string(),
+            )
+            .unwrap();
+            let mut command = tokio::process::Command::new("claude");
+            command
+                .args(["-p", "--model", "haiku", "--mcp-config"])
+                .arg(&config)
+                .args([
+                    "--strict-mcp-config",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--allowedTools",
+                    &format!("mcp__{LIVE_SERVER_NAME}__list_projects"),
+                    &format!("mcp__{LIVE_SERVER_NAME}__wait_send"),
+                    "--",
+                    prompt,
+                ]);
+            command
+        }
+        HarnessKind::Codex => {
+            let mut command = tokio::process::Command::new("codex");
+            command
+                .args([
+                    "exec",
+                    "--ignore-user-config",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-C",
+                ])
+                .arg(folder)
+                .args([
+                    "-c",
+                    &format!("mcp_servers.{LIVE_SERVER_NAME}.url=\"{url}\""),
+                    "-c",
+                    &format!(
+                        "mcp_servers.{LIVE_SERVER_NAME}.bearer_token_env_var=\"{LIVE_TOKEN_VARIABLE}\""
+                    ),
+                    "-c",
+                    &format!(
+                        "mcp_servers.{LIVE_SERVER_NAME}.default_tools_approval_mode=\"approve\""
+                    ),
+                    "-c",
+                    "model_reasoning_effort=\"low\"",
+                    prompt,
+                ])
+                .env(LIVE_TOKEN_VARIABLE, TOKEN);
+            command
+        }
+        other => panic!("no live MCP client for {other:?}"),
+    };
+    command.current_dir(folder);
+    command
+}
+
+/// Kills a client's process group when dropped, so a client is stopped
+/// however the test ends, a panic included. A group because `codex` is a
+/// Node launcher that cannot forward SIGKILL to the binary it starts.
+struct GroupKiller(Option<u32>);
+
+impl Drop for GroupKiller {
+    fn drop(&mut self) {
+        signal_group(self.0, "KILL");
+    }
+}
+
+/// The model's last reply in a client's JSON output: Claude Code's `result`
+/// event or Codex's last `agent_message` item.
+fn final_answer(stdout: &str) -> Option<String> {
+    stdout.lines().rev().find_map(|line| {
+        let event: Value = serde_json::from_str(line).ok()?;
+        event["result"]
+            .as_str()
+            .or_else(|| {
+                (event["item"]["type"] == "agent_message")
+                    .then(|| event["item"]["text"].as_str())
+                    .flatten()
+            })
+            .map(str::to_owned)
+    })
+}
+
+/// A send that stays running until the returned gate is notified.
+async fn live_parked_send() -> (TestEnv, ProjectId, SendId, Arc<Notify>) {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("never reached", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    (env, project_id, send_id, gate)
+}
+
+/// The installed client connects, lists the tools, makes a call that returns
+/// at once, and makes a call long enough to get a progress notification.
+async fn live_client_connects_and_calls_tools(harness: HarnessKind) {
+    let (env, project_id, send_id, gate) = live_parked_send().await;
+    let server = LiveServer::start(&env).await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let prompt = format!(
+        "Call the list_projects tool of the {LIVE_SERVER_NAME} MCP server. Then call its wait_send tool with project_id \"{project_id}\", send_id \"{send_id}\", and timeout_seconds 65. Then reply with only the word done."
+    );
+    let run = run_client_within(
+        &mut live_client(harness, &server.url, folder.path(), &prompt),
+        Duration::from_mins(5),
+        Duration::from_secs(2),
+    )
+    .await;
+    server.print(&format!("{harness:?}"));
+    gate.notify_one();
+    let ClientRun::Succeeded(stdout) = run else {
+        panic!("the client did not finish: {run:?}");
+    };
+    eprintln!(
+        "--- {harness:?}: session {}, final answer {:?}",
+        stdout
+            .lines()
+            .next()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .and_then(|event| {
+                let id = event.get("thread_id").or_else(|| event.get("session_id"))?;
+                Some(id.to_string())
+            })
+            .unwrap_or_default(),
+        final_answer(&stdout)
+    );
+    let exchanges = server.exchanges();
+    let initialize = exchanges
+        .iter()
+        .find(|e| e.rpc_method() == "initialize")
+        .expect("no initialize");
+    assert_eq!(initialize.status, 200);
+    assert!(initialize.session_returned, "no session opened");
+    assert!(
+        exchanges
+            .iter()
+            .any(|e| e.rpc_method() == "tools/list" && e.status == 200 && e.session_sent),
+        "no tools/list in the session"
+    );
+    let quick = exchanges
+        .iter()
+        .find(|e| e.tool() == "list_projects")
+        .expect("list_projects not called");
+    let reply = quick.replies().pop().expect("list_projects got no reply");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&project_id.to_string()),
+        "{reply}"
+    );
+    let wait = exchanges
+        .iter()
+        .find(|e| e.tool() == "wait_send")
+        .expect("wait_send not called");
+    let replies = wait.replies();
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["method"] == "notifications/progress"),
+        "no progress notification: {replies:?}"
+    );
+    let last = replies.last().unwrap();
+    assert_eq!(last["result"]["isError"], false, "{last}");
+    assert_eq!(tool_reply(last)["result"]["done"], false, "{last}");
+}
+
+/// Interrupting the installed client while a wait runs ends the call on the
+/// server.
+async fn live_client_interrupt_ends_a_running_wait(harness: HarnessKind) {
+    let (env, project_id, send_id, gate) = live_parked_send().await;
+    let server = LiveServer::start(&env).await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let prompt = format!(
+        "Call the wait_send tool of the {LIVE_SERVER_NAME} MCP server with project_id \"{project_id}\", send_id \"{send_id}\", and timeout_seconds 600. Then reply with only the word done."
+    );
+    let mut child = live_client(harness, &server.url, folder.path(), &prompt)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = GroupKiller(child.id());
+    let (_stdout, _stdout_task) = collect_output(child.stdout.take().unwrap());
+    let (stderr, _stderr_task) = collect_output(child.stderr.take().unwrap());
+    let started = tokio::time::Instant::now();
+    while server.shutdown.calls_in_flight() != 1 {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the client exited before calling wait_send: {}",
+            String::from_utf8_lossy(&stderr.lock().unwrap())
+        );
+        assert!(
+            started.elapsed() < Duration::from_mins(3),
+            "wait_send never started"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    signal_group(group.0, "INT");
+    let interrupted_at = tokio::time::Instant::now();
+    while server.shutdown.calls_in_flight() != 0
+        && interrupted_at.elapsed() < Duration::from_secs(30)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ended_after = interrupted_at.elapsed();
+    let still_running = server.shutdown.calls_in_flight();
+    let exit = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+    server.print(&format!("{harness:?} interrupted"));
+    eprintln!(
+        "--- {harness:?}: calls in flight {still_running} after {ended_after:?}; client exit {exit:?}"
+    );
+    drop(group);
+    gate.notify_one();
+
+    assert_eq!(still_running, 0, "the wait ran on after the interrupt");
+}
+
+#[tokio::test]
+#[ignore = "requires claude installed — run with: make test-live"]
+async fn live_claude_client_connects_lists_and_calls_tools_with_progress() {
+    live_client_connects_and_calls_tools(HarnessKind::ClaudeCode).await;
+}
+
+#[tokio::test]
+#[ignore = "requires codex installed — run with: make test-live"]
+async fn live_codex_client_connects_lists_and_calls_tools_with_progress() {
+    live_client_connects_and_calls_tools(HarnessKind::Codex).await;
+}
+
+#[tokio::test]
+#[ignore = "requires claude installed — run with: make test-live"]
+async fn live_claude_client_interrupt_ends_a_running_wait() {
+    live_client_interrupt_ends_a_running_wait(HarnessKind::ClaudeCode).await;
+}
+
+#[tokio::test]
+#[ignore = "requires codex installed — run with: make test-live"]
+async fn live_codex_client_interrupt_ends_a_running_wait() {
+    live_client_interrupt_ends_a_running_wait(HarnessKind::Codex).await;
 }

@@ -1157,8 +1157,8 @@ steps:
 struct ReviewPromptServer;
 
 impl rmcp::ServerHandler for ReviewPromptServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_prompts()
                 .build(),
@@ -1170,10 +1170,8 @@ impl rmcp::ServerHandler for ReviewPromptServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<rmcp::model::ListPromptsResult, rmcp::model::ErrorData> {
-        Ok(rmcp::model::ListPromptsResult {
-            meta: None,
-            next_cursor: None,
-            prompts: vec![rmcp::model::Prompt::new(
+        Ok(rmcp::model::ListPromptsResult::with_all_items(vec![
+            rmcp::model::Prompt::new(
                 "review",
                 Some("Review code"),
                 Some(vec![
@@ -1181,15 +1179,15 @@ impl rmcp::ServerHandler for ReviewPromptServer {
                         .with_description("what to review")
                         .with_required(true),
                 ]),
-            )],
-        })
+            ),
+        ]))
     }
 
     async fn get_prompt(
         &self,
         request: rmcp::model::GetPromptRequestParams,
         _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> Result<rmcp::model::GetPromptResult, rmcp::model::ErrorData> {
+    ) -> Result<rmcp::model::GetPromptResponse, rmcp::model::ErrorData> {
         let Some(context) = request
             .arguments
             .as_ref()
@@ -1202,12 +1200,13 @@ impl rmcp::ServerHandler for ReviewPromptServer {
                 None,
             ));
         };
-        Ok(rmcp::model::GetPromptResult::new(vec![
-            rmcp::model::PromptMessage::new_text(
+        Ok(
+            rmcp::model::GetPromptResult::new(vec![rmcp::model::PromptMessage::new_text(
                 rmcp::model::Role::User,
                 format!("Review {context}"),
-            ),
-        ]))
+            )])
+            .into(),
+        )
     }
 }
 

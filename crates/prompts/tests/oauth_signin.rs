@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use rmcp::ServerHandler;
 use rmcp::model::{
-    ErrorData, GetPromptRequestParams, GetPromptResult, ListPromptsResult, PaginatedRequestParams,
-    Prompt, PromptMessage, Role, ServerCapabilities, ServerInfo,
+    ErrorData, GetPromptRequestParams, GetPromptResponse, GetPromptResult, ListPromptsResult,
+    PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -32,10 +32,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct TestPromptServer;
 
 impl ServerHandler for TestPromptServer {
-    fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::default();
-        info.capabilities = ServerCapabilities::builder().enable_prompts().build();
-        info
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_prompts().build())
     }
 
     async fn list_prompts(
@@ -43,22 +41,23 @@ impl ServerHandler for TestPromptServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        Ok(ListPromptsResult {
-            meta: None,
-            next_cursor: None,
-            prompts: vec![Prompt::new("greet", Some("Greet someone"), None)],
-        })
+        Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
+            "greet",
+            Some("Greet someone"),
+            None,
+        )]))
     }
 
     async fn get_prompt(
         &self,
         _request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<GetPromptResult, ErrorData> {
+    ) -> Result<GetPromptResponse, ErrorData> {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
             Role::User,
             "Hello from OAuth!",
-        )]))
+        )])
+        .into())
     }
 }
 

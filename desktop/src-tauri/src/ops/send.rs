@@ -868,7 +868,7 @@ async fn compose_forward(
             }
         }
     };
-    let outcome = match budget.run(Box::pin(compose)).await {
+    let outcome = match budget.run(compose).await {
         Outcome::Done(outcome) => outcome?,
         Outcome::Timeout => return Err(compose_timeout(state, budget, &waited_on).await),
         Outcome::Cancelled => return Err(AppError::Interrupted),

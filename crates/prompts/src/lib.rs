@@ -95,6 +95,13 @@ mod error {
         #[error("could not reach MCP provider {provider:?}: {message}")]
         McpConnect { provider: String, message: String },
 
+        /// A provider's prompt list kept returning a next page past `max_pages`,
+        /// `rmcp`'s limit for following one list.
+        #[error(
+            "MCP provider {provider:?} returned more than {max_pages} pages of prompts, the most Switchboard reads"
+        )]
+        McpTooManyPages { provider: String, max_pages: usize },
+
         /// An MCP `prompts/get` failed for a reason other than bad arguments.
         #[error("MCP provider {provider:?} failed to render prompt {name:?}: {message}")]
         McpRequest {
@@ -150,9 +157,10 @@ mod error {
         #[error("OAuth validation failed for provider {provider:?}: {message}")]
         OAuthValidation { provider: String, message: String },
 
-        /// An OAuth provider has no usable credentials — determined locally
-        /// from the typed `AuthorizationRequired` probe, before any request
-        /// reaches the MCP server. The app's render command maps this variant
+        /// An OAuth provider has no usable credentials: the typed
+        /// `AuthorizationRequired` probe found none before any request, or the
+        /// server answered 401 and rmcp's refresh and retry could not recover
+        /// (see [`crate::ProviderStatus`]). The app's render command maps this variant
         /// (alone — every other error crosses IPC as a flat string) into a
         /// typed needs-sign-in outcome, which is what lets the composer launch
         /// the provider's browser sign-in at the point of use; the service

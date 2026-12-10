@@ -25,11 +25,18 @@
 //! ending a session does not end the calls running in it.
 //!
 //! **Session keep-alive.** `rmcp` ends a session after 300 seconds without a
-//! message in either direction. Clients whose idle session expired reconnect
-//! on their own, and a long wait sends progress every 60 seconds, which
-//! counts. `rmcp` 2.2 answers Claude Code's `server/discover` with 422 and
-//! Claude Code falls back to `initialize`; recheck when `rmcp` is upgraded.
+//! message in either direction, but only while the client holds no GET stream
+//! and no request waits on a connected stream, so a long call keeps its session
+//! open. Clients whose idle session expired reconnect on their own. A long wait
+//! still sends progress every 60 seconds, because Claude Code aborts a call
+//! that is silent for 300 seconds.
+//!
+//! **Protocol versions.** The server accepts versions up to 2025-11-25, so
+//! clients that negotiate a version get a session. Claude Code first sends
+//! `server/discover` for 2026-07-28; `rmcp` refuses it with 400 and Claude
+//! Code falls back to `initialize`.
 
+use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,8 +48,9 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -70,8 +78,8 @@ const REPLY_FLUSH: Duration = Duration::from_millis(200);
 /// How long a stop waits for open connections after ending every session.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How often an open event stream is pinged so the connection stays up:
-/// `rmcp`'s default. The pings never reach a session, so they do not count
-/// toward its 300-second keep-alive.
+/// `rmcp`'s default. An open stream keeps its session open, so without pings a
+/// connection that dropped silently would hold its session open forever.
 pub(super) const SSE_PING: Option<Duration> = Some(Duration::from_secs(15));
 
 /// The MCP handler, one per session; every session shares the app state.
@@ -121,8 +129,8 @@ impl Drop for CallGuard {
 }
 
 impl ServerHandler for SwitchboardServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "switchboard",
                 env!("CARGO_PKG_VERSION"),
@@ -130,23 +138,28 @@ impl ServerHandler for SwitchboardServer {
             .with_instructions(tools::instructions())
     }
 
+    // Capped below 2026-07-28 so clients that negotiate a version (Claude Code,
+    // Codex) open a session, which cancel, shutdown, and keep-alive here depend
+    // on. It does not stop a request whose `_meta` carries 2026-07-28's
+    // per-request fields: `rmcp` serves that without a session even when it
+    // names a version the server supports, and has no setting to refuse it.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult {
-            tools: tools::catalog(),
-            meta: None,
-            next_cursor: None,
-        })
+        Ok(ListToolsResult::with_all_items(tools::catalog()))
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let Some(tool) = ToolName::parse(&request.name) else {
             return Err(ErrorData::invalid_params(
                 format!("no tool named {}", request.name),
@@ -163,7 +176,8 @@ impl ServerHandler for SwitchboardServer {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 serde_json::json!({ "code": INTERNAL, "message": "agent access is turning off" })
                     .to_string(),
-            )]));
+            )])
+            .into());
         }
         let progress_token = context.meta.get_progress_token();
         let cx = CallContext {
@@ -191,7 +205,8 @@ impl ServerHandler for SwitchboardServer {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 serde_json::json!({ "code": INTERNAL, "message": "the call was cancelled before it finished" })
                     .to_string(),
-            )]));
+            )])
+            .into());
         };
         let result = match outcome {
             Ok(text) => {
@@ -204,7 +219,7 @@ impl ServerHandler for SwitchboardServer {
                 CallToolResult::error(vec![ContentBlock::text(error_body(code, &error))])
             }
         };
-        Ok(result)
+        Ok(result.into())
     }
 }
 
@@ -281,6 +296,11 @@ impl Shutdown {
             in_flight: Arc::new(InFlight::default()),
             sessions: CancellationToken::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn calls_in_flight(&self) -> usize {
+        self.in_flight.count.load(Ordering::SeqCst)
     }
 
     /// The stop's first step: every in-flight call is told to finish, and

@@ -132,10 +132,13 @@ fn take(marker: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::fs;
     use std::io::Write;
-    use std::sync::{Arc, Mutex, PoisonError};
-
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::{
         AfterShutdown, bring_forward_after_update, bundle_of, end_process, path, spawn_open, take,
@@ -373,5 +376,36 @@ mod tests {
             logs.contains("could not open the app after the update"),
             "{logs}"
         );
+    }
+
+    #[test]
+    fn open_is_given_only_the_bundle_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("fake-open");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+root=$(/usr/bin/dirname "$0")
+printf '%s\n' "$#" "$@" > "$root/args.partial"
+/bin/mv "$root/args.partial" "$root/args"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let bundle = dir.path().join("Switchboard (debug).app");
+
+        let logs = logs_of(|| spawn_open(&program, &bundle));
+        assert_eq!(logs, "", "the program did not start");
+
+        let args = dir.path().join("args");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let written = loop {
+            if let Ok(written) = fs::read_to_string(&args) {
+                break written;
+            }
+            assert!(Instant::now() < deadline, "the program wrote no arguments");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(written, format!("1\n{}\n", bundle.display()));
     }
 }

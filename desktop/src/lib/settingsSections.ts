@@ -4,7 +4,7 @@ export const SETTINGS_SECTIONS = [
   { id: "notifications", label: "Notifications" },
   { id: "prompts", label: "Prompts" },
   { id: "workflows", label: "Workflows" },
-  { id: "agent-access", label: "Agent MCP Server" },
+  { id: "agent-access", label: "MCP Server" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
 ] as const;
 

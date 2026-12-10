@@ -35,7 +35,7 @@ The **Git view** shows branch changes against a comparison base, uncommitted cha
 - **Work across projects.** The project list shows which projects are still running and marks background work when it finishes.
 - **macOS notifications** when a project's agents finish and when a workflow run ends.
 - **Independent model and reasoning-effort choices** per agent, switchable from the sidebar.
-- **Let another agent drive Switchboard.** With agent access on, Claude Code, Codex, or Claude Desktop can create agents, send and forward messages, wait for replies, and run workflows over MCP, with every message showing in the window like yours.
+- **Let another agent drive Switchboard.** With the MCP server on, Claude Code, Codex, or Claude Desktop can create agents, send and forward messages, wait for replies, and run workflows over MCP, with every message showing in the window like yours.
 
 ## Install
 
@@ -44,6 +44,8 @@ The **Git view** shows branch changes against a comparison base, uncommitted cha
 The download runs on Macs with Apple silicon and has been tested on macOS 27.0.1. There is no download for Intel Macs, and building from source on an Intel Mac is untested.
 
 Switchboard updates itself. Shortly after it starts and then every hour, it requests a small update file from GitHub, and it sends nothing about your projects. When that file names a new version, Switchboard downloads it in the background and shows an Update button next to the settings icon. Clicking the button installs the update and restarts Switchboard. Switchboard installs an update only when no agent or workflow is running.
+
+To let Claude Code, Codex, or Claude Desktop use Switchboard, turn on the MCP server in Settings → MCP Server, which shows the setup for each with the token filled in. Read [MCP server](#mcp-server) first: a connected agent can run commands on your Mac without approval prompts.
 
 ### Build from source (contributors)
 
@@ -195,13 +197,13 @@ The first time it needs to notify you, macOS asks for permission. **The Allow bu
 
 If you miss it, Settings → Notifications tells you macOS is blocking notifications and where to turn them back on (System Settings → Notifications → Applications → Switchboard).
 
-## Agent access
+## MCP server
 
-**An agent connected over MCP has the same reach as the keyboard. Agents run without approval prompts, so any program holding the token can run commands on your Mac. It is off by default; regenerate the token in Settings → Agent MCP Server to revoke every client.**
+**An agent connected over MCP has the same reach as the keyboard. Agents run without approval prompts, so any program holding the token can run commands on your Mac. It is off by default; regenerate the token in Settings → MCP Server to revoke every client.**
 
-Agent access is an MCP server inside Switchboard, so an agent you run elsewhere (Claude Code, Codex, or Claude Desktop) can work your projects as you do: create projects and agents, archive and unarchive projects, send messages (files attached, such as a screenshot or a log) and wait for replies, forward answers, run workflows, read conversations, compact and fork agents, and read the usage and context figures the window shows. Every message it sends appears in the window like your own, queued or running, and you can cancel it there.
+Switchboard's MCP server lets an agent you run elsewhere (Claude Code, Codex, or Claude Desktop) work your projects as you do: create projects and agents, archive and unarchive projects, send messages (files attached, such as a screenshot or a log) and wait for replies, forward answers, run workflows, read conversations, compact and fork agents, and read the usage and context figures the window shows. Every message it sends appears in the window like your own, queued or running, and you can cancel it there.
 
-Turn it on in **Settings → Agent MCP Server**. Switchboard then listens on `127.0.0.1` only (port 47821 by default) and creates a token. Settings shows ready-to-paste setup for each client, with the token filled in:
+Turn it on in **Settings → MCP Server**. Switchboard then listens on `127.0.0.1` only (port 47821 by default) and creates a token. Settings shows ready-to-paste setup for each client, with the token filled in:
 
 - **Claude Code**: a `claude mcp add --scope user` command. Run it once, in any folder. It registers Switchboard for every folder, in a terminal and in the Claude desktop app's Code tab, and saves the token in your private `~/.claude.json`. Don't use `--scope project`, which writes the token into a committed file.
 - **Codex**: a `[mcp_servers.switchboard]` block for `~/.codex/config.toml`, plus an `export SWITCHBOARD_TOKEN=…` line. Keep that line in a file only you can read (for example `~/.switchboard-token` with `chmod 600`) and source it from your shell profile, since `~/.zshrc` itself can be read by other accounts. Add `tool_timeout_sec = 900` to the block, because Codex otherwise ends tool calls after 300 seconds.
@@ -215,13 +217,13 @@ What else to know:
 - **An orchestrator's messages notify like yours**, so an orchestrator that sends and waits step by step notifies after each step while you're in another app. A workflow run notifies once, at its end.
 - **An orchestrator can remove agents, which deletes them and their conversations from Switchboard.** It can't remove one that's working or while a workflow runs in the project. Each fork it creates that finds no empty pane adds a pane.
 - **An orchestrator can archive a project, which moves it to the project list's Archived tab without stopping or deleting anything.** It can't archive a project while an agent or a workflow is working in it. Unarchiving puts it back in the Active tab.
-- **Turning agent access off disconnects every client but doesn't stop their work.** Use Stop for that.
+- **Turning the MCP server off disconnects every client but doesn't stop their work.** Use Stop for that.
 - **Regenerating the token or changing the port disconnects every client**, and each needs the new setup from Settings: for Claude Code, `claude mcp remove switchboard --scope user`, then the new command (if you added Switchboard in one folder before, also run `claude mcp remove switchboard --scope local` in that folder, because that entry takes precedence there); for Codex, update the token file and open a new shell; for Claude Desktop, update the config entry and restart it.
-- **Settings → Agent MCP Server also holds two orchestrator prompts**: a role for the connected agent (decide and direct, never code), questioning either as an engineering manager would (engineering, product, UX, security, data) or as a data scientist would (the data, the method, the evidence, the decision a result supports). Give one to your orchestration agent.
+- **Settings → MCP Server also holds two orchestrator prompts**: a role for the connected agent (decide and direct, never code), questioning either as an engineering manager would (engineering, product, UX, security, data) or as a data scientist would (the data, the method, the evidence, the decision a result supports). Give one to your orchestration agent.
 - **Several orchestrators can work at once**, and no project has to be open in the window. An agent takes one message at a time (a second gets "agent busy" unless it asks to queue), and a project runs one workflow at a time.
 - **Long waits.** A wait runs up to an hour per call from Claude Code, up to Codex's `tool_timeout_sec` (300 seconds unless you raise it), and up to 50 seconds from Claude Desktop's Chat tab. In a terminal, Claude Code moves a long wait to the background. In the Claude desktop app's Code tab the session waits, and a message you type reaches the orchestrator when the wait returns. The agents' work never depends on anyone waiting.
-- **On a Mac shared with other user accounts**, the token protects you only while Switchboard is running with agent access on; otherwise another account could listen on the port and collect the token from the next client that starts.
-- While agent access is on, Switchboard asks macOS not to put it into App Nap, so orchestrators get prompt answers with the window closed. The Mac can still sleep.
+- **On a Mac shared with other user accounts**, the token protects you only while Switchboard is running with the MCP server on; otherwise another account could listen on the port and collect the token from the next client that starts.
+- While the MCP server is on, Switchboard asks macOS not to put it into App Nap, so orchestrators get prompt answers with the window closed. The Mac can still sleep.
 
 ## Design and discussion
 

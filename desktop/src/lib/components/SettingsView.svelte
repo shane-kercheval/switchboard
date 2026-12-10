@@ -986,7 +986,7 @@
     <div class="w-full max-w-2xl">
       <section class={sectionClass} data-testid="agent-access-settings">
         <div>
-          <h2 class={sectionHeadingClass}>Agent MCP Server</h2>
+          <h2 class={sectionHeadingClass}>Switchboard's MCP server</h2>
           <p class="text-muted mt-1 text-sm leading-relaxed">
             Let an AI agent you run elsewhere (Claude Code, Codex, or Claude Desktop) work
             Switchboard over MCP the way you do from the keyboard: create projects and agents, send

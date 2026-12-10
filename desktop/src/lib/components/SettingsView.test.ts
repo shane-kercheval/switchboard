@@ -934,7 +934,7 @@ describe("SettingsView", () => {
     expect(invokeMock).toHaveBeenCalledWith("open_workflows_dir", undefined);
   });
 
-  it("previews and copies the engineering orchestrator prompt from the Agent MCP Server panel", async (): Promise<void> => {
+  it("previews and copies the engineering orchestrator prompt from the MCP Server panel", async (): Promise<void> => {
     render(SettingsView, { props: { onClose: vi.fn(), section: "agent-access" } });
 
     const help = screen.getByRole("button", {

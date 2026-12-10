@@ -18,7 +18,7 @@ serde_norway = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 minijinja = "2.20.0"
-rmcp = { version = "1.7.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "macros", "reqwest-native-tls", "auth"] }
+rmcp = { version = "2.2.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "macros", "reqwest-native-tls", "auth"] }
 async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
@@ -29,6 +29,6 @@ url = "2.5.8"
 [dev-dependencies]
 async-trait.workspace = true
 axum = "0.8.9"
-rmcp = { version = "1.7.0", features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "2.2.0", features = ["server", "transport-streamable-http-server"] }
 tempfile = { workspace = true }
 url = "2.5.8"

@@ -27,7 +27,7 @@
 //! **Session keep-alive.** `rmcp` ends a session after 300 seconds without a
 //! message in either direction. Clients whose idle session expired reconnect
 //! on their own, and a long wait sends progress every 60 seconds, which
-//! counts. `rmcp` 1.7 answers Claude Code's `server/discover` with 422 and
+//! counts. `rmcp` 2.2 answers Claude Code's `server/discover` with 422 and
 //! Claude Code falls back to `initialize`; recheck when `rmcp` is upgraded.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -41,7 +41,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, Implementation, ListToolsResult,
+    CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
     PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
@@ -160,7 +160,7 @@ impl ServerHandler for SwitchboardServer {
         // can answer, and a call arriving then would otherwise run.
         if self.calls.is_cancelled() && !tool.allowed_while_stopping() {
             tracing::info!(tool = tool.as_str(), project_id = ?ids.project_id, agent_ids = ?ids.agent_ids, outcome = "refused", "agent access tool call");
-            return Ok(CallToolResult::error(vec![Content::text(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
                 serde_json::json!({ "code": INTERNAL, "message": "agent access is turning off" })
                     .to_string(),
             )]));
@@ -188,7 +188,7 @@ impl ServerHandler for SwitchboardServer {
             tracing::info!(tool = tool.as_str(), project_id = ?ids.project_id, agent_ids = ?ids.agent_ids, elapsed_ms, outcome = "cancelled", "agent access tool call");
             // Nobody reads the reply to a cancelled request; this one says
             // what happened for anyone who does.
-            return Ok(CallToolResult::error(vec![Content::text(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
                 serde_json::json!({ "code": INTERNAL, "message": "the call was cancelled before it finished" })
                     .to_string(),
             )]));
@@ -196,12 +196,12 @@ impl ServerHandler for SwitchboardServer {
         let result = match outcome {
             Ok(text) => {
                 tracing::info!(tool = tool.as_str(), project_id = ?ids.project_id, agent_ids = ?ids.agent_ids, elapsed_ms, outcome = "ok", "agent access tool call");
-                CallToolResult::success(vec![Content::text(text)])
+                CallToolResult::success(vec![ContentBlock::text(text)])
             }
             Err(error) => {
                 let code = error_code(&error);
                 tracing::info!(tool = tool.as_str(), project_id = ?ids.project_id, agent_ids = ?ids.agent_ids, elapsed_ms, outcome = code, "agent access tool call");
-                CallToolResult::error(vec![Content::text(error_body(code, &error))])
+                CallToolResult::error(vec![ContentBlock::text(error_body(code, &error))])
             }
         };
         Ok(result)

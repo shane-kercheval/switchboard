@@ -16,7 +16,7 @@ use std::time::Duration;
 use rmcp::ServerHandler;
 use rmcp::model::{
     ErrorData, GetPromptRequestParams, GetPromptResult, ListPromptsResult, PaginatedRequestParams,
-    Prompt, PromptMessage, PromptMessageRole, ServerCapabilities, ServerInfo,
+    Prompt, PromptMessage, Role, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -56,7 +56,7 @@ impl ServerHandler for TestPromptServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResult, ErrorData> {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
+            Role::User,
             "Hello from OAuth!",
         )]))
     }
@@ -96,6 +96,9 @@ struct ServerState {
     /// `WWW-Authenticate` carries this `scope` challenge.
     challenge_scope: Option<&'static str>,
     token_gate: Option<TokenGate>,
+    /// When set, the authorization-server metadata advertises RFC 9207
+    /// `authorization_response_iss_parameter_supported`, as Tiddly's does.
+    iss_supported: bool,
 }
 
 impl ServerState {
@@ -148,13 +151,17 @@ async fn as_metadata(
     axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
 ) -> axum::Json<serde_json::Value> {
     let base = state.base();
-    axum::Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
         "registration_endpoint": format!("{base}/register"),
         "code_challenge_methods_supported": ["S256"],
-    }))
+    });
+    if state.iss_supported {
+        body["authorization_response_iss_parameter_supported"] = true.into();
+    }
+    axum::Json(body)
 }
 
 async fn register(
@@ -237,8 +244,13 @@ async fn spawn_server(state: ServerState) -> (String, Arc<ServerState>) {
 /// How the fake browser answers the authorization request.
 #[derive(Clone, Copy)]
 enum DriveMode {
-    /// Redirect back with a code and the correct state.
+    /// Redirect back with a code, the correct state, and the authorization
+    /// server's issuer as RFC 9207 `iss`.
     Approve,
+    /// `Approve` without the `iss` parameter.
+    ApproveWithoutIss,
+    /// `Approve` with an `iss` naming a different authorization server.
+    ApproveWithWrongIss,
     /// Redirect back with `error=access_denied` and the correct state (RFC
     /// 6749 requires the server to echo `state` on error responses too).
     Deny,
@@ -294,8 +306,17 @@ impl BrowserOpener for DrivingOpener {
         let params = query_params(url);
         let redirect_uri = params["redirect_uri"].clone();
         let state = params["state"].clone();
+        // The fake server's issuer is its base URL, the origin of `/authorize`.
+        let issuer = url::Url::parse(url).unwrap().origin().ascii_serialization();
+        let iss: String = url::form_urlencoded::byte_serialize(issuer.as_bytes()).collect();
         let target = match self.mode {
-            DriveMode::Approve => format!("{redirect_uri}?code=test-code&state={state}"),
+            DriveMode::Approve => {
+                format!("{redirect_uri}?code=test-code&state={state}&iss={iss}")
+            }
+            DriveMode::ApproveWithoutIss => format!("{redirect_uri}?code=test-code&state={state}"),
+            DriveMode::ApproveWithWrongIss => format!(
+                "{redirect_uri}?code=test-code&state={state}&iss=https%3A%2F%2Fother.example.com"
+            ),
             DriveMode::Deny => format!(
                 "{redirect_uri}?error=access_denied&error_description=the%20user%20declined&state={state}"
             ),
@@ -464,6 +485,7 @@ async fn callback_port_is_closed(authorize_url: &str) {
 async fn sign_in_completes_and_prompts_become_usable() {
     let (base, state) = spawn_server(ServerState {
         prm_scopes: std::sync::Mutex::new(Some(vec!["prompts.read", "offline_access"])),
+        iss_supported: true,
         ..ServerState::default()
     })
     .await;
@@ -678,6 +700,69 @@ async fn no_advertised_scopes_omits_the_scope_parameter_entirely() {
     assert!(!params.contains_key("scope"), "{params:?}");
     let registration = state.register_bodies.lock().unwrap()[0].clone();
     assert!(registration.get("scope").is_none(), "{registration}");
+}
+
+/// Runs a sign-in against a fake server that does or doesn't advertise RFC
+/// 9207 `iss` support, with the callback shaped by `mode`.
+async fn sign_in_with_iss(
+    iss_supported: bool,
+    mode: DriveMode,
+) -> (Result<(), PromptError>, Harness, Arc<ServerState>) {
+    let (base, state) = spawn_server(ServerState {
+        iss_supported,
+        ..ServerState::default()
+    })
+    .await;
+    let harness = harness(&oauth_yaml("tiddly", &format!("{base}/mcp")), mode);
+    let result = harness.service.sign_in_mcp_provider("tiddly").await;
+    (result, harness, state)
+}
+
+/// A refused callback must fail before the token request, and store no tokens.
+fn assert_refused_before_exchange(
+    result: Result<(), PromptError>,
+    harness: &Harness,
+    state: &ServerState,
+    expected: &str,
+) {
+    match result {
+        Err(PromptError::OAuthFlow { message, .. }) => {
+            assert!(message.contains("token exchange failed"), "{message}");
+            assert!(message.contains(expected), "{message}");
+        }
+        other => panic!("expected OAuthFlow, got {other:?}"),
+    }
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 0);
+    let envelope = stored_envelope(&harness.secrets, "tiddly").unwrap();
+    assert!(envelope["tokens"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callback_with_the_matching_iss_signs_in_when_the_server_advertises_it() {
+    let (result, harness, state) = sign_in_with_iss(true, DriveMode::Approve).await;
+    result.unwrap();
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1);
+    let envelope = stored_envelope(&harness.secrets, "tiddly").unwrap();
+    assert!(!envelope["tokens"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callback_without_iss_is_refused_when_the_server_advertises_it() {
+    let (result, harness, state) = sign_in_with_iss(true, DriveMode::ApproveWithoutIss).await;
+    assert_refused_before_exchange(result, &harness, &state, "missing required issuer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callback_with_a_different_iss_is_refused() {
+    let (result, harness, state) = sign_in_with_iss(true, DriveMode::ApproveWithWrongIss).await;
+    assert_refused_before_exchange(result, &harness, &state, "issuer mismatch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callback_without_iss_signs_in_when_the_server_does_not_advertise_it() {
+    let (result, _harness, state) = sign_in_with_iss(false, DriveMode::ApproveWithoutIss).await;
+    result.unwrap();
+    assert_eq!(state.token_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

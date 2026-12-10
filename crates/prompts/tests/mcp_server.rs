@@ -12,8 +12,8 @@ use std::sync::Arc;
 use rmcp::ServerHandler;
 use rmcp::model::{
     ErrorCode, ErrorData, GetPromptRequestParams, GetPromptResult, ListPromptsResult,
-    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, PromptMessageRole,
-    ServerCapabilities, ServerInfo,
+    PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, Role, ServerCapabilities,
+    ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -77,7 +77,7 @@ impl ServerHandler for TestPromptServer {
                     .and_then(|v| v.as_str());
                 match who {
                     Some(who) => Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-                        PromptMessageRole::User,
+                        Role::User,
                         format!("Hello, {who}!"),
                     )])),
                     None => Err(ErrorData::new(

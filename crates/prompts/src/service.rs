@@ -48,6 +48,12 @@ use crate::signin::{BrowserOpener, NoBrowserOpener, SignInRequest, run_sign_in};
 /// connect + request sequence — so one slow/cold MCP server can't stall startup.
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How far the shared HTTP client's per-request timeout sits past the provider
+/// budget. A budget that wraps a single request, such as the token exchange,
+/// must fire first so the user gets that budget's "timed out" error; at equal
+/// lengths the client's own timeout can win and surface as a generic failure.
+const HTTP_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
 /// How long a sign-in waits for the user to complete the browser flow before
 /// tearing down the callback listener. Generous — the user may be signing in
 /// to the identity provider and completing MFA.
@@ -259,9 +265,10 @@ pub struct PromptService {
     /// See [`CredentialLockMap`].
     credential_locks: Arc<CredentialLockMap>,
     /// Shared bounded HTTP client for preflight fetches and (injected via
-    /// `with_client`) rmcp's discovery/token requests — replacing rmcp's own
-    /// 30s-per-request default so those round trips respect the provider
-    /// budget. Built lazily: constructing it can fail (TLS backend), and the
+    /// `with_client`) every rmcp OAuth request, including registration, the
+    /// token exchange, and refresh. Its per-request timeout replaces rmcp's
+    /// 30s default and sits `HTTP_TIMEOUT_MARGIN` past the provider budget.
+    /// Built lazily: constructing it can fail (TLS backend), and the
     /// bearer-only path should never pay for it.
     http: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     /// The per-provider budget. `PROVIDER_TIMEOUT` in production; tests shrink
@@ -965,7 +972,7 @@ impl PromptService {
 
     /// The shared bounded HTTP client (see the field docs).
     async fn http_client(&self, provider: &str) -> Result<&reqwest::Client, PromptError> {
-        let timeout = self.provider_timeout;
+        let timeout = self.provider_timeout + HTTP_TIMEOUT_MARGIN;
         self.http
             .get_or_try_init(|| async move {
                 reqwest::Client::builder()

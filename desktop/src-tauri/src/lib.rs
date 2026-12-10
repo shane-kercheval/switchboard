@@ -2293,14 +2293,15 @@ fn with_persistence_paths(state: AppState) -> AppState {
 
 /// Whether a log event may be emitted, given its target and level — the
 /// deterministic guard that keeps `rmcp`'s auth module from writing credential
-/// material into logs. rmcp 1.7.0 debug-logs the **raw authorization code**
-/// during the token exchange (`transport/auth.rs`, `exchange_code_for_token`),
-/// which would violate this project's never-log-credentials invariant the
-/// moment a user runs with debug logging to file a bug report. Applied as a
-/// layer filter AND-composed with the `EnvFilter`, so it holds regardless of
-/// `RUST_LOG` (an `EnvFilter` directive could be out-precedenced by a user's
-/// own `rmcp=debug`). Scoped to the auth module only: rmcp's transport and
-/// protocol debug output stays available for diagnosing MCP connections.
+/// material into logs. rmcp 2.2.0 debug-logs the **raw authorization code**
+/// during the token exchange (`transport/auth.rs`,
+/// `exchange_code_for_token_with_issuer`), which would violate this project's
+/// never-log-credentials invariant the moment a user runs with debug logging
+/// to file a bug report. Applied as a layer filter AND-composed with the
+/// `EnvFilter`, so it holds regardless of `RUST_LOG` (an `EnvFilter` directive
+/// could be out-precedenced by a user's own `rmcp=debug`). Scoped to the auth
+/// module only: rmcp's transport and protocol debug output stays available for
+/// diagnosing MCP connections.
 /// Re-check the upstream module on any rmcp version bump.
 fn rmcp_auth_log_allowed(target: &str, level: tracing::Level) -> bool {
     !(target.starts_with("rmcp::transport::auth") && level > tracing::Level::INFO)

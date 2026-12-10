@@ -35,6 +35,7 @@ test("a project's directory tooltip sits clear of the row's menu button", async 
   render(ProjectsSidebar, {
     onAddProject: () => {},
     onOpenSettings: () => {},
+    onOpenUpdateSettings: () => {},
     onProjectSelect: () => {},
     onToggleSidebar: () => {},
     onLocateFolder: () => {},

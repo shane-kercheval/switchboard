@@ -1444,3 +1444,25 @@ export type WorkflowProgressPayload = {
 // bare string; a list (`[agent]`/`[text]`) is a string array — matching the
 // untagged Rust `InputValue`.
 export type WorkflowInputValue = string | string[];
+
+// Mirror of Rust `UpdateState` (`desktop/src-tauri/src/update.rs`). The Rust
+// enum is `#[non_exhaustive]`, so a reader treats an unknown `type` as a state
+// that shows no Update button.
+export type UpdateState =
+  | { type: "unavailable" }
+  | { type: "idle"; last_checked: string | null }
+  | { type: "checking" }
+  | { type: "downloading"; version: string }
+  | { type: "failed"; stage: "check" | "download"; message: string }
+  | { type: "ready"; version: string; install_error: string | null }
+  | { type: "installing"; version: string }
+  | { type: "reinstall_needed"; message: string };
+
+/// The `update_state_changed` event. A higher `seq` is a later state.
+export type UpdateEvent = { seq: number; state: UpdateState };
+
+/// The `get_update_state` reply.
+export type UpdateSnapshot = UpdateEvent & { running_version: string };
+
+/// Why `install_update` did not install, from Rust `InstallError`.
+export type UpdateInstallErrorKind = "active_work" | "not_ready" | "install_failed";

@@ -588,6 +588,11 @@ pub enum AppError {
     #[error("a workflow is already running in this project")]
     WorkflowAlreadyRunning { project_id: ProjectId },
 
+    /// A workflow run or forward started while the app refuses new work,
+    /// because an update is installing or the app is shutting down.
+    #[error("{}", .0.start_refusal())]
+    WorkIntakeClosed(crate::lifecycle::IntakeClosed),
+
     /// A failed or interrupted workflow run is held in this project, waiting to be
     /// dismissed. A held run occupies the project the same way a live one does (it
     /// replaces the compose box until dismissed), so a new run can't start until it

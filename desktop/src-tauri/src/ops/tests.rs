@@ -1284,6 +1284,47 @@ async fn forward_from_a_source_in_a_second_unopened_project() {
     );
 }
 
+#[tokio::test]
+async fn a_forward_while_work_intake_is_closed_is_refused_and_unregistered() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("one");
+    let recipient = env.agent(project_id, "r");
+    let source = env.agent(project_id, "src");
+    env.seed_claude_turn(project_id, source, "SOURCE OUTPUT", "m1");
+    env.state
+        .intake
+        .close(crate::lifecycle::IntakeClosed::Updating);
+    let request = ForwardRequest {
+        project_id,
+        sources: vec![latest_answer(project_id, source)],
+        recipients: vec![recipient],
+        text: Some("Please review:".to_owned()),
+        prompt: None,
+        on_busy: OnBusyPolicy::Refuse,
+        idempotency_key: None,
+        attachments: Vec::new(),
+    };
+    let refused = forward(
+        env.handle(),
+        env.home(),
+        request,
+        WaitBudget::default_wait(),
+    )
+    .await;
+    match refused {
+        Err(error) => assert!(
+            matches!(
+                error.root(),
+                AppError::WorkIntakeClosed(crate::lifecycle::IntakeClosed::Updating)
+            ),
+            "{error:?}"
+        ),
+        Ok(_) => panic!("a forward was accepted while an update was installing"),
+    }
+    assert!(lock(&env.state.forwards).is_empty());
+    assert!(lock(&env.adapter.prompts).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn forward_with_a_mid_turn_source_past_the_budget_is_source_busy() {
     let (env, project_id, agents) = project_with_agents(&["src", "r"]);

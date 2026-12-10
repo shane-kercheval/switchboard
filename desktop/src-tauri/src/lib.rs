@@ -22,6 +22,8 @@ mod preferences;
 mod secret_store;
 mod session_lock;
 mod state;
+#[cfg(target_os = "macos")]
+mod update;
 mod wake_lock;
 #[cfg(target_os = "macos")]
 mod window_geometry;
@@ -155,67 +157,85 @@ fn macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
 #[cfg(target_os = "macos")]
 async fn app_has_active_work(app: &tauri::AppHandle) -> bool {
-    let Some(state) = app.try_state::<AppState>() else {
-        return false;
-    };
-    if !crate::state::lock(&state.workflow_runs).is_empty()
-        || !crate::state::lock(&state.forwards).is_empty()
-    {
-        return true;
+    match app.try_state::<AppState>() {
+        Some(state) => crate::commands::app_has_active_work(&state).await,
+        None => false,
     }
-    let agent_ids: Vec<_> = crate::state::lock(&state.agents_by_id)
-        .keys()
-        .copied()
-        .collect();
-    for agent_id in agent_ids {
-        if state.dispatcher.has_pending_work(agent_id).await {
-            return true;
-        }
-    }
-    false
 }
 
+/// What the app does once an orderly shutdown has stopped all work.
 #[cfg(target_os = "macos")]
-async fn finish_orderly_quit(app: tauri::AppHandle) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterShutdown {
+    Exit,
+    /// Start the app again, after an update replaced its bundle.
+    Restart,
+}
+
+/// Stop all work, approve the exit, and then exit or restart. Quit and an
+/// update share everything up to the approval, which comes before the
+/// restart because the `ExitRequested` handler would otherwise start a quit
+/// confirmation for an exit it cannot prevent.
+#[cfg(target_os = "macos")]
+pub(crate) async fn finish_orderly_shutdown(app: tauri::AppHandle, after: AfterShutdown) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    // Agent access first: no client can start work the drain below would
-    // cancel, and a client waiting on a reply gets an answer rather than a
-    // dropped connection.
-    if let Some(access) = app.try_state::<crate::mcp::AgentAccess>() {
-        access.shut_down().await;
-    }
     save_main_window_geometry(&app);
-    let project_ids: Vec<_> = crate::state::lock(&state.projects)
-        .keys()
-        .copied()
-        .collect();
-    let agent_ids: Vec<_> = crate::state::lock(&state.agents_by_id)
-        .keys()
-        .copied()
-        .collect();
-    let forward_tokens: Vec<_> = crate::state::lock(&state.forwards)
-        .values()
-        .cloned()
-        .collect();
-    for token in forward_tokens {
-        token.cancel();
-    }
-    crate::workflow_commands::cancel_runs_for_projects(&state, &project_ids).await;
-    crate::commands::drain_agents_then_release_locks(
-        &state,
-        &agent_ids,
-        &project_ids,
-        switchboard_harness::CancelSource::Shutdown,
-    )
+    let access = app.try_state::<crate::mcp::AgentAccess>();
+    crate::commands::shut_down_all_work(&state, async {
+        if let Some(access) = access.as_deref() {
+            access.shut_down().await;
+        }
+    })
     .await;
     if let Some(coordinator) = app.try_state::<crate::lifecycle::QuitCoordinator>() {
         coordinator.approve_exit();
         // Capture a move or resize made while shutdown work was draining.
         save_main_window_geometry(&app);
-        app.exit(0);
+        crate::update::restart_marker::end_process(
+            after,
+            update_restart_marker_path().as_deref(),
+            || app.exit(0),
+            || app.request_restart(),
+        );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn get_update_state(
+    updates: State<'_, crate::update::Updates>,
+) -> Result<crate::update::UpdateSnapshot, String> {
+    Ok(updates.snapshot())
+}
+
+/// Start a check and return without waiting for it; the state's events report
+/// its progress.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn check_for_update(updates: State<'_, crate::update::Updates>) -> Result<(), String> {
+    let updates = updates.inner().clone();
+    tauri::async_runtime::spawn(async move { updates.check().await });
+    Ok(())
+}
+
+/// Install the downloaded update, then shut down as Quit does and restart.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    updates: State<'_, crate::update::Updates>,
+    coordinator: State<'_, crate::lifecycle::QuitCoordinator>,
+    state: State<'_, AppState>,
+) -> Result<(), crate::update::InstallError> {
+    let state = state.inner();
+    crate::update::install_update_impl(&updates, &coordinator, &state.intake, || {
+        crate::commands::app_has_active_work(state)
+    })
+    .await?;
+    finish_orderly_shutdown(app, AfterShutdown::Restart).await;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -270,7 +290,7 @@ fn start_quit_confirmation(app: tauri::AppHandle) {
                 .try_state::<crate::lifecycle::QuitCoordinator>()
                 .is_some_and(|coordinator| coordinator.begin_shutdown());
             if should_shutdown {
-                finish_orderly_quit(app).await;
+                finish_orderly_shutdown(app, AfterShutdown::Exit).await;
             }
             return;
         }
@@ -301,7 +321,10 @@ fn start_quit_confirmation(app: tauri::AppHandle) {
                     .try_state::<crate::lifecycle::QuitCoordinator>()
                     .is_some_and(|coordinator| coordinator.begin_shutdown());
                 if should_shutdown {
-                    tauri::async_runtime::spawn(finish_orderly_quit(app_for_dialog.clone()));
+                    tauri::async_runtime::spawn(finish_orderly_shutdown(
+                        app_for_dialog.clone(),
+                        AfterShutdown::Exit,
+                    ));
                 }
             } else if let Some(coordinator) =
                 app_for_dialog.try_state::<crate::lifecycle::QuitCoordinator>()
@@ -2091,6 +2114,11 @@ fn window_geometry_path() -> Option<std::path::PathBuf> {
     config_dir().map(|dir| dir.join("window.yaml"))
 }
 
+#[cfg(target_os = "macos")]
+fn update_restart_marker_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|dir| crate::update::restart_marker::path(&dir))
+}
+
 /// Root of the user-global project store (`<config-dir>/store/`).
 ///
 /// A **subdirectory** rather than the config dir itself: the store owns its
@@ -2447,6 +2475,12 @@ pub fn run() {
             }
             let window = window_builder.build()?;
             window.show()?;
+            #[cfg(target_os = "macos")]
+            crate::update::restart_marker::bring_forward_after_update(
+                update_restart_marker_path().as_deref(),
+                std::env::current_exe().ok().as_deref(),
+                crate::update::restart_marker::open_bundle,
+            );
             // Resolve the login-shell PATH in the background, and tell the
             // frontend to re-probe once it lands. Both halves matter: a GUI
             // launch inherits a PATH too minimal to find any harness CLI, and
@@ -2603,6 +2637,32 @@ pub fn run() {
             // directories (unmounted/moved) are skipped and stay unavailable.
             app.manage(crate::lifecycle::QuitCoordinator::new());
             app.manage(state);
+            // A failure here aborts the start, so a release whose updater
+            // config is broken fails the release workflow's launch check.
+            #[cfg(target_os = "macos")]
+            {
+                let source = match crate::update::source_for(app) {
+                    Ok(source) => source,
+                    Err(error) => abort_startup(
+                        app.handle(),
+                        &format!("Switchboard can't set up updates.\n\n{error}"),
+                    ),
+                };
+                let events = app.handle().clone();
+                let updates = crate::update::Updates::new(
+                    source,
+                    app.package_info().version.to_string(),
+                    move |event| {
+                        if let Err(error) =
+                            events.emit(crate::update::UPDATE_STATE_CHANGED_EVENT, event)
+                        {
+                            tracing::warn!(%error, "could not emit the update state");
+                        }
+                    },
+                );
+                crate::update::spawn_schedule(&updates);
+                app.manage(updates);
+            }
             // Agent access reaches the state through the handle per request,
             // so it is built after the state is managed. It listens now only
             // if the user left it on; a port in use shows in Settings rather
@@ -2739,6 +2799,12 @@ pub fn run() {
             load_project_conversation,
             reclaim_project_attachments,
             project_session_fingerprints,
+            #[cfg(target_os = "macos")]
+            get_update_state,
+            #[cfg(target_os = "macos")]
+            check_for_update,
+            #[cfg(target_os = "macos")]
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

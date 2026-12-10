@@ -4027,6 +4027,7 @@ pub async fn dispatch_message_impl(
             generation_at_capture: generation,
             preferences: Arc::clone(&state.preferences),
             own_mcp_port: Arc::clone(&state.own_mcp_port),
+            intake: state.intake.clone(),
         },
     ));
     // Last point before the hand-off: refuse if the project moved under us while
@@ -4151,6 +4152,7 @@ pub async fn compact_agent_with_impl(
             generation_at_capture: generation,
             preferences: Arc::clone(&state.preferences),
             own_mcp_port: Arc::clone(&state.own_mcp_port),
+            intake: state.intake.clone(),
         },
     ));
     // Same last-moment check as a send: refuse if the project moved under us
@@ -4222,6 +4224,7 @@ pub async fn context_report_agent_impl(
             generation_at_capture: generation,
             preferences: Arc::clone(&state.preferences),
             own_mcp_port: Arc::clone(&state.own_mcp_port),
+            intake: state.intake.clone(),
         },
     ));
     // Same last-moment check as a send: refuse if the project moved under us
@@ -4399,16 +4402,34 @@ pub(crate) async fn forward_message_inputs(
     // the user waits out a hold.
     let sources = resolve_source_inputs(state, sources)?;
 
+    let (token, _guard) = register_forward(state, forward_id)?;
+    forward_resolve(state, body, sources, &token, home_dir, recipient_project).await
+}
+
+/// Register a forward in [`AppState::forwards`] and return its cancel token
+/// with the guard that removes the entry. Refuses, under the same lock, while
+/// work intake is closed, so an update's check of the map either sees the
+/// forward or the forward is refused.
+fn register_forward(
+    state: &AppState,
+    forward_id: Uuid,
+) -> Result<(CancellationToken, ForwardGuard<'_>), AppError> {
     let token = CancellationToken::new();
-    lock(&state.forwards).insert(forward_id, token.clone());
+    {
+        let mut forwards = lock(&state.forwards);
+        if let Some(closed) = state.intake.closed() {
+            return Err(AppError::WorkIntakeClosed(closed));
+        }
+        forwards.insert(forward_id, token.clone());
+    }
     // RAII cleanup: the registry entry is removed when this guard drops — on the
     // normal return *and* if the long-lived command future is aborted mid-await
     // (e.g. webview teardown), so a held forward never leaks a stale cancel token.
-    let _guard = ForwardGuard {
+    let guard = ForwardGuard {
         forwards: &state.forwards,
         forward_id,
     };
-    forward_resolve(state, body, sources, &token, home_dir, recipient_project).await
+    Ok((token, guard))
 }
 
 /// Removes a held forward's cancel-token entry from [`AppState::forwards`] on
@@ -5047,12 +5068,7 @@ pub(crate) async fn forward_prompt_inputs(
     home_dir: &Path,
     recipient_project: ProjectId,
 ) -> Result<ForwardOutcome, AppError> {
-    let token = CancellationToken::new();
-    lock(&state.forwards).insert(forward_id, token.clone());
-    let _guard = ForwardGuard {
-        forwards: &state.forwards,
-        forward_id,
-    };
+    let (token, _guard) = register_forward(state, forward_id)?;
     forward_prompt_resolve(
         state,
         &provider,
@@ -5300,6 +5316,58 @@ pub async fn drain_agents_then_release_locks(
     for project_id in project_ids {
         locks.remove(project_id);
     }
+}
+
+/// Whether any work is active: a registered workflow run or forward, or an
+/// agent with a running, starting, or queued turn. Quit asks it before it
+/// confirms, and an update before it installs. The agents come from the
+/// dispatcher, not `agents_by_id`, so an agent that a folder change or a
+/// project deletion has already removed from that map still counts while it
+/// drains.
+pub(crate) async fn app_has_active_work(state: &AppState) -> bool {
+    if !lock(&state.workflow_runs).is_empty() || !lock(&state.forwards).is_empty() {
+        return true;
+    }
+    state.dispatcher.has_any_pending_work().await
+}
+
+/// Stop every piece of work for an exit, Quit's or an update's: close work
+/// intake, cancel forwards and workflow runs, stop agent access, drain every
+/// agent, and release the projects' instance locks.
+///
+/// Runs are cancelled before agent access stops, because a step that ends
+/// while it stops would find intake closed and fail its run, which keeps the
+/// run's file, rather than end it cancelled.
+///
+/// The project and agent lists are read after intake closes and after agent
+/// access has stopped, so an agent or project that the window or an agent
+/// client creates or loads meanwhile is either on the drain's list or unable
+/// to start a turn. Closed later, a message sent during the drain could reach
+/// an agent whose slot the drain had already dropped and start a turn that
+/// nothing drains.
+pub(crate) async fn shut_down_all_work(
+    state: &AppState,
+    stop_agent_access: impl std::future::Future<Output = ()>,
+) {
+    state
+        .intake
+        .close(crate::lifecycle::IntakeClosed::ShuttingDown);
+    let forward_tokens: Vec<CancellationToken> = lock(&state.forwards).values().cloned().collect();
+    for token in forward_tokens {
+        token.cancel();
+    }
+    // Every registered run: no run can register once intake is closed.
+    let run_projects: Vec<ProjectId> = lock(&state.workflow_runs)
+        .values()
+        .map(|run| run.project_id)
+        .collect();
+    crate::workflow_commands::cancel_runs_for_projects(state, &run_projects).await;
+    // A client waiting on a reply gets an answer rather than a dropped
+    // connection.
+    stop_agent_access.await;
+    let project_ids: Vec<ProjectId> = lock(&state.projects).keys().copied().collect();
+    let agent_ids: Vec<AgentId> = lock(&state.agents_by_id).keys().copied().collect();
+    drain_agents_then_release_locks(state, &agent_ids, &project_ids, CancelSource::Shutdown).await;
 }
 
 /// Load one agent's prior conversation from its harness session file, for the
@@ -9861,6 +9929,7 @@ mod tests {
                 generation_at_capture: generation,
                 preferences: Arc::clone(&state.preferences),
                 own_mcp_port: Arc::clone(&state.own_mcp_port),
+                intake: state.intake.clone(),
             },
         )
     }
@@ -29417,5 +29486,444 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         std::fs::write(dir.join("review-and-reconcile.yml"), "name: x\n").unwrap();
         let err = copy_builtin_workflow_impl("review-and-reconcile", &dir).unwrap_err();
         assert!(matches!(err, AppError::WorkflowCopyExists { .. }));
+    }
+
+    // --- Work intake, the active-work check, and the shared shutdown ----------
+
+    mod work_intake {
+        use super::*;
+        use crate::lifecycle::IntakeClosed;
+
+        #[tokio::test]
+        async fn preflight_refuses_every_turn_while_work_intake_is_closed() {
+            let (_tmp, home, state, _gate, project_id) = state_with_parked_claude(&[]);
+            let agent_id = seed_source(&state, home.path(), project_id, "alice", "hello");
+
+            state.intake.close(IntakeClosed::Updating);
+            let Err(updating) = preflight_for(&state, project_id, agent_id, home.path()).await
+            else {
+                panic!("a turn started while an update was installing");
+            };
+            assert_eq!(
+                updating,
+                "Not sent: Switchboard was installing an update. Send it again."
+            );
+
+            state.intake.reopen_after_update();
+            assert!(
+                preflight_for(&state, project_id, agent_id, home.path())
+                    .await
+                    .is_ok(),
+                "an open intake admits the turn"
+            );
+
+            state.intake.close(IntakeClosed::ShuttingDown);
+            let Err(shutting_down) = preflight_for(&state, project_id, agent_id, home.path()).await
+            else {
+                panic!("a turn started during a shutdown");
+            };
+            assert_eq!(shutting_down, "Switchboard is shutting down.");
+        }
+
+        #[tokio::test]
+        async fn forwards_are_refused_unregistered_while_work_intake_is_closed() {
+            let (_tmp, home, state, _gate, project_id) = state_with_parked_claude(&[]);
+            let source = seed_source(&state, home.path(), project_id, "alice", "hello");
+
+            for reason in [IntakeClosed::Updating, IntakeClosed::ShuttingDown] {
+                state.intake.close(reason);
+                let message = forward_message_impl(
+                    &state,
+                    "Please review:".to_owned(),
+                    vec![src(&state, source)],
+                    Uuid::now_v7(),
+                    home.path(),
+                    project_id,
+                )
+                .await;
+                assert!(
+                    matches!(&message, Err(AppError::WorkIntakeClosed(r)) if *r == reason),
+                    "{message:?}"
+                );
+                assert_eq!(
+                    message.unwrap_err().to_string(),
+                    reason.start_refusal(),
+                    "the refusal says to start the forward again"
+                );
+                let prompt = forward_prompt_impl(
+                    &state,
+                    "local".to_owned(),
+                    "aggregate".to_owned(),
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                    String::new(),
+                    Vec::new(),
+                    Uuid::now_v7(),
+                    home.path(),
+                    project_id,
+                )
+                .await;
+                assert!(
+                    matches!(&prompt, Err(AppError::WorkIntakeClosed(r)) if *r == reason),
+                    "{prompt:?}"
+                );
+                assert!(lock(&state.forwards).is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_forward_is_composed_once_work_intake_reopens() {
+            let (_tmp, home, state, _gate, project_id) = state_with_parked_claude(&[]);
+            let source = seed_source(&state, home.path(), project_id, "alice", "hello");
+            state.intake.close(IntakeClosed::Updating);
+            state.intake.reopen_after_update();
+
+            let outcome = forward_message_impl(
+                &state,
+                "Please review:".to_owned(),
+                vec![src(&state, source)],
+                Uuid::now_v7(),
+                home.path(),
+                project_id,
+            )
+            .await
+            .unwrap();
+            assert!(resolved(&outcome).contains("hello"));
+        }
+
+        #[tokio::test]
+        async fn active_work_counts_a_turn_whose_agent_maintenance_removed() {
+            // A folder change or project deletion removes the project's agents
+            // from `agents_by_id` before it drains them, so a check that walked
+            // that map would call the app idle while the turn still runs.
+            let (_tmp, _home, state, gate, project_id) = state_with_parked_claude(&["parked"]);
+            let agent = create_agent_impl(
+                &state,
+                "alice",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            send_msg(&state, agent.id, "go").await.unwrap();
+            await_turn_running(&state, agent.id).await;
+
+            let maintenance = begin_maintenance(&state, &HashSet::from([project_id])).unwrap();
+            assert!(!lock(&state.agents_by_id).contains_key(&agent.id));
+            assert!(app_has_active_work(&state).await);
+
+            drop(maintenance);
+            gate.notify_waiters();
+        }
+
+        #[tokio::test]
+        async fn the_shutdown_closes_intake_before_it_drains() {
+            // While the drain waits on one agent's turn, a send to an agent with
+            // no actor starts a new actor. Only a closed intake stops that
+            // actor's turn; the drain has either passed the agent already or
+            // will reach it after the turn started.
+            let (_tmp, _home, state, emitter, teardown, _project_id) =
+                state_for_cancellation_teardown();
+            let draining = create_agent_impl(
+                &state,
+                "draining",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            let late = create_agent_impl(
+                &state,
+                "late",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            send_msg(&state, draining.id, "go").await.unwrap();
+            await_turn_running(&state, draining.id).await;
+
+            let late_channel = format!("agent:{}", late.id);
+            let during_drain = async {
+                // The drain has cancelled the turn, whose harness is still
+                // stopping.
+                teardown.entered.notified().await;
+                send_msg(&state, late.id, "sent during the drain")
+                    .await
+                    .unwrap();
+                within(
+                    &emitter,
+                    "the late send's refusal",
+                    emitter.wait_for(|events| {
+                        events.iter().any(|(channel, payload)| {
+                            *channel == late_channel && payload["type"] == "message_failed"
+                        })
+                    }),
+                )
+                .await;
+                teardown.release.notify_one();
+            };
+            tokio::join!(shut_down_all_work(&state, async {}), during_drain);
+
+            let late_events: Vec<serde_json::Value> = emitter
+                .snapshot()
+                .into_iter()
+                .filter(|(channel, _)| *channel == late_channel)
+                .map(|(_, payload)| payload)
+                .collect();
+            assert_eq!(
+                count_type(
+                    &late_events
+                        .iter()
+                        .map(|p| (String::new(), p.clone()))
+                        .collect::<Vec<_>>(),
+                    "turn_start"
+                ),
+                0,
+                "no harness process started for the late send"
+            );
+            let failed = late_events
+                .iter()
+                .find(|p| p["type"] == "message_failed")
+                .unwrap();
+            assert_eq!(failed["error"], "Switchboard is shutting down.");
+        }
+
+        #[tokio::test]
+        async fn a_run_whose_step_ends_while_agent_access_stops_ends_cancelled() {
+            // Every turn parks until signalled, so the test chooses when the
+            // run's first step ends.
+            let signal = Arc::new(tokio::sync::Notify::new());
+            let (tmp, state, emitter) =
+                fresh_state_with_scenario(MockScenario::CompletesOnSignal(Arc::clone(&signal)));
+            let prompts_dir = tmp.path().join("prompts");
+            std::fs::create_dir_all(&prompts_dir).unwrap();
+            let state = state
+                .with_prompts(switchboard_prompts::PromptService::new(
+                    tmp.path().join("config.yaml"),
+                    prompts_dir,
+                    None,
+                    Arc::new(switchboard_prompts::InMemorySecretStore::new()),
+                ))
+                .with_workflows_dir(tmp.path().join("workflows"));
+            register_test_directory(&state, tmp.path().to_str().unwrap());
+            let project = create_project_in_only_dir(&state, "proj");
+            set_active_project_impl(&state, project.id).unwrap();
+            create_agent_impl(
+                &state,
+                "alice",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            seed_workflow(
+                &state,
+                "two-step",
+                "name: two-step\ndescription: d\ninputs:\n  a: agent\nsteps:\n  - {label: First, send: {to: \"{{ a }}\", text: one}}\n  - {label: Wait, wait_for: {agent: \"{{ a }}\"}}\n  - {label: Second, send: {to: \"{{ a }}\", text: two}}\n",
+            );
+            state.prompts.sync().await;
+            let run_id = invoke_workflow_impl(
+                &state,
+                project.id,
+                "two-step",
+                false,
+                &inputs(vec![("a", text("alice"))]),
+                Path::new("/nonexistent-home"),
+            )
+            .unwrap();
+            within(
+                &emitter,
+                "the first step's turn",
+                emitter.wait_for_type("turn_start", 1),
+            )
+            .await;
+
+            // Stands in for agent access stopping: the first step ends
+            // meanwhile, and the stop returns once the run has ended.
+            let agent_access_stopping = async {
+                signal.notify_one();
+                let ended = tokio::time::timeout(WAIT, async {
+                    while lock(&state.workflow_runs).contains_key(&run_id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(ended.is_ok(), "the run did not end");
+            };
+            shut_down_all_work(&state, agent_access_stopping).await;
+
+            let workflow_channel = format!("workflow:{}", project.id);
+            let terminal = emitter
+                .snapshot()
+                .into_iter()
+                .filter(|(channel, _)| *channel == workflow_channel)
+                .map(|(_, payload)| payload)
+                .next_back()
+                .unwrap();
+            assert_eq!(terminal["status"], "cancelled", "{terminal}");
+            let loaded = lock(&state.projects).get(&project.id).cloned().unwrap();
+            assert!(
+                !loaded.run_path(run_id).exists(),
+                "a cancelled run's file is pruned"
+            );
+        }
+
+        /// Install a held update with `state` as the active-work source, and
+        /// assert the first check refused it before intake closed.
+        #[cfg(target_os = "macos")]
+        async fn assert_update_refused_with_intake_open(state: &AppState) {
+            let rig = crate::update::test_support::Rig::new();
+            let release = rig.hold("1.2.0").await;
+            let coordinator = crate::lifecycle::QuitCoordinator::new();
+            let mut intake_at_each_check = Vec::new();
+
+            let install = crate::update::install_update_impl(
+                &rig.updates,
+                &coordinator,
+                &state.intake,
+                || {
+                    intake_at_each_check.push(state.intake.closed());
+                    app_has_active_work(state)
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(install, Err(crate::update::InstallError::ActiveWork { .. })),
+                "{install:?}"
+            );
+            assert_eq!(
+                intake_at_each_check,
+                [None],
+                "one check, made while intake was open"
+            );
+            assert_eq!(state.intake.closed(), None);
+            assert!(release.installs().is_empty());
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn a_registered_run_with_no_turn_refuses_the_update() {
+            let (_tmp, _home, state, _gate, project_id) = state_with_parked_claude(&[]);
+            lock(&state.workflow_runs).insert(
+                Uuid::now_v7(),
+                crate::ops::test_support::idle_run(project_id),
+            );
+            assert!(!state.dispatcher.has_any_pending_work().await);
+
+            assert_update_refused_with_intake_open(&state).await;
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn a_registered_forward_with_no_turn_refuses_the_update() {
+            let (_tmp, _home, state, _gate, _project_id) = state_with_parked_claude(&[]);
+            let (_token, _forward) = register_forward(&state, Uuid::now_v7()).unwrap();
+            assert!(!state.dispatcher.has_any_pending_work().await);
+
+            assert_update_refused_with_intake_open(&state).await;
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn an_update_waits_for_a_queued_message_which_runs_after_the_turn() {
+            let f = forward_queue_fixture(&["first", "second"], 0);
+            let agent = create_agent_impl(
+                &f.state,
+                "alice",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            send_msg(&f.state, agent.id, "running").await.unwrap();
+            await_turn_running(&f.state, agent.id).await;
+            send_msg(&f.state, agent.id, "queued").await.unwrap();
+            let rig = crate::update::test_support::Rig::new();
+            rig.hold("1.2.0").await;
+            let coordinator = crate::lifecycle::QuitCoordinator::new();
+            let state = &f.state;
+
+            let install = crate::update::install_update_impl(
+                &rig.updates,
+                &coordinator,
+                &state.intake,
+                || app_has_active_work(state),
+            )
+            .await;
+
+            assert!(
+                matches!(install, Err(crate::update::InstallError::ActiveWork { .. })),
+                "{install:?}"
+            );
+            assert_eq!(state.intake.closed(), None);
+            f.gate.notify_waiters();
+            crate::update::test_support::until("the queued message runs", || {
+                lock(&f.prompts)
+                    .iter()
+                    .any(|prompt| prompt.contains("queued"))
+            })
+            .await;
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn a_turn_that_starts_after_the_first_check_refuses_the_update() {
+            // The turn passes preflight while intake is still open, so only the
+            // second check, made after intake closes, can find it.
+            let f = forward_queue_fixture(&["late"], 0);
+            let agent = create_agent_impl(
+                &f.state,
+                "alice",
+                HarnessKind::ClaudeCode,
+                AgentSelection::default(),
+            )
+            .unwrap();
+            let rig = crate::update::test_support::Rig::new();
+            rig.hold("1.2.0").await;
+            let coordinator = crate::lifecycle::QuitCoordinator::new();
+            let state = &f.state;
+            let mut checks = 0;
+
+            let install = crate::update::install_update_impl(
+                &rig.updates,
+                &coordinator,
+                &state.intake,
+                || {
+                    checks += 1;
+                    let first = checks == 1;
+                    async move {
+                        let active = app_has_active_work(state).await;
+                        if first {
+                            send_msg(state, agent.id, "sent after the first check")
+                                .await
+                                .unwrap();
+                            await_turn_running(state, agent.id).await;
+                        }
+                        active
+                    }
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(install, Err(crate::update::InstallError::ActiveWork { .. })),
+                "{install:?}"
+            );
+            assert_eq!(checks, 2);
+            assert_eq!(state.intake.closed(), None);
+            assert!(coordinator.begin(), "Quit works again");
+            assert!(
+                state.dispatcher.running_turn_kind(agent.id).await.is_some(),
+                "the turn keeps running"
+            );
+            cancel_turn_impl(state, agent.id);
+            within(
+                &f.emitter,
+                "the cancelled turn ends",
+                f.emitter.wait_for(|events| {
+                    events
+                        .iter()
+                        .any(|(_, payload)| payload["type"] == "agent_idle")
+                }),
+            )
+            .await;
+        }
     }
 }

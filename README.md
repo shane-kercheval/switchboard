@@ -33,7 +33,7 @@ The **Git view** shows branch changes against a comparison base, uncommitted cha
 
 ## Install
 
-macOS only (v1, early development). Switchboard is installed by building from source: a one-time setup, after which it lives in `/Applications` and updates with one command. A signed download from this repository's Releases page is planned, and the downloaded app will update itself.
+macOS only (v1, early development). Switchboard is installed by building from source: a one-time setup, after which it lives in `/Applications` and updates with one command. A signed download from this repository's Releases page is planned, and the downloaded app will update itself. It will request a small update file from GitHub shortly after it starts and every six hours, download the new version when that file names one, and send nothing about your projects. A copy built from source makes neither request.
 
 **1. Clone the repo:**
 

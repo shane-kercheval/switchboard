@@ -51,6 +51,9 @@ import type {
   WorkflowListing,
   WorkflowRunInfo,
   WorkspaceStatus,
+  UpdateEvent,
+  UpdateInstallErrorKind,
+  UpdateSnapshot,
 } from "./types";
 
 export class ActivationFailureError extends Error {
@@ -1014,4 +1017,53 @@ export async function openWorkflowsDir(): Promise<void> {
 /// The user-global workflows folder path, for the Settings display.
 export async function workflowsDir(): Promise<string> {
   return await invoke<string>("workflows_dir");
+}
+
+/// The app's update state and its running version. The command exists only in
+/// the macOS app.
+export async function getUpdateState(): Promise<UpdateSnapshot> {
+  return await invoke<UpdateSnapshot>("get_update_state");
+}
+
+/// Every change of the update state, app-wide.
+export async function listenUpdateStateChanged(
+  handler: (event: UpdateEvent) => void,
+): Promise<UnlistenFn> {
+  return await listen<UpdateEvent>("update_state_changed", (event) => handler(event.payload));
+}
+
+/// Start a check and return at once; the state's events report its progress.
+export async function checkForUpdate(): Promise<void> {
+  await invoke("check_for_update");
+}
+
+export class UpdateInstallError extends Error {
+  /// `other` covers a rejection that is not the command's typed error.
+  readonly type: UpdateInstallErrorKind | "other";
+
+  constructor(type: UpdateInstallErrorKind | "other", message: string) {
+    super(message);
+    this.name = "UpdateInstallError";
+    this.type = type;
+  }
+}
+
+/// Install the downloaded update. On success the app shuts down and restarts,
+/// so the promise may never settle. Rejects with an `UpdateInstallError`.
+export async function installUpdate(): Promise<void> {
+  try {
+    await invoke("install_update");
+  } catch (error) {
+    if (typeof error === "object" && error !== null) {
+      const wire = error as { type?: unknown; message?: unknown };
+      if (typeof wire.message === "string") {
+        const type =
+          wire.type === "active_work" || wire.type === "not_ready" || wire.type === "install_failed"
+            ? wire.type
+            : "other";
+        throw new UpdateInstallError(type, wire.message);
+      }
+    }
+    throw new UpdateInstallError("other", error instanceof Error ? error.message : String(error));
+  }
 }

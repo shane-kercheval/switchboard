@@ -13,6 +13,7 @@ import type {
   ProjectSummary,
   RepoListing,
   Preferences,
+  UpdateState,
 } from "$lib/types";
 import { ALL_HARNESSES } from "$lib/harnessDisplay";
 import { DEFAULT_AGENT_SELECTIONS } from "$lib/agentSelection";
@@ -125,6 +126,7 @@ type Backend = {
   failPinSaveFor: Set<string>;
   agentDefaults: Preferences["agent_defaults"];
   preferencesGate: Promise<void> | null;
+  updateState: UpdateState;
 };
 let backend: Backend;
 let agentSeq = 0;
@@ -165,6 +167,7 @@ function freshBackend(): Backend {
     failPinSaveFor: new Set(),
     agentDefaults: structuredClone(DEFAULT_AGENT_SELECTIONS),
     preferencesGate: null,
+    updateState: { type: "idle", last_checked: null },
   };
 }
 
@@ -424,6 +427,8 @@ const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>): Pr
       return null;
     case "set_visible_project":
       return null;
+    case "get_update_state":
+      return { seq: 1, state: backend.updateState, running_version: "1.0.0" };
     case "notify":
       if (backend.notifyGate !== null) await backend.notifyGate;
       return null;
@@ -597,6 +602,8 @@ describe("App", () => {
     idx._testing.reset();
     const ws = await import("$lib/state/workspace.svelte");
     ws._testing.reset();
+    const updates = await import("$lib/state/updates.svelte");
+    updates._testing.reset();
     const ha = await import("$lib/harnessAvailability.svelte");
     ha._testing.reset();
     const compose = await import("$lib/state/composeStore");
@@ -2888,6 +2895,119 @@ describe("App", () => {
     await waitFor(() => expect(screen.queryByTestId("settings-view")).not.toBeInTheDocument());
     expect(screen.queryByTestId("projects-sidebar")).not.toBeInTheDocument();
     expect(screen.getByTestId("settings-button")).toHaveAttribute("aria-label", "Open settings");
+  });
+
+  // --- the Update button ---
+
+  /// The Update buttons a person can see, so a copy inside the sidebar that
+  /// Settings hides does not count.
+  function visibleUpdateButtons(): HTMLElement[] {
+    return screen.queryAllByTestId("update-button").filter((el) => el.closest("[hidden]") === null);
+  }
+
+  it("shows the Update button just left of the settings button in the sidebar header, and in the title bar once the sidebar collapses", async () => {
+    backend.updateState = { type: "ready", version: "1.2.0", install_error: null };
+    seedProject({
+      projectId: "p-a",
+      directory: DIR_A,
+      name: "alpha",
+      agents: [agent({ id: "ag-1", project_id: "p-a", name: "assistant" })],
+    });
+    await mountApp();
+    await waitFor(() => expect(screen.getByTestId("projects-sidebar")).toBeInTheDocument());
+
+    const sidebar = screen.getByTestId("projects-sidebar");
+    const inHeader = await within(sidebar).findByTestId("update-button");
+    expect(inHeader.nextElementSibling).toBe(within(sidebar).getByTestId("settings-button"));
+    expect(visibleUpdateButtons()).toEqual([inHeader]);
+
+    await fireEvent.click(within(sidebar).getByTestId("projects-sidebar-toggle"));
+    await waitFor(() => expect(screen.queryByTestId("projects-sidebar")).not.toBeInTheDocument());
+
+    expect(visibleUpdateButtons()).toHaveLength(1);
+  });
+
+  it("shows the Update button in the title bar on the welcome screen with no projects", async () => {
+    backend.updateState = { type: "ready", version: "1.2.0", install_error: null };
+    await mountApp();
+    expect(screen.getByTestId("welcome-add-project")).toBeInTheDocument();
+
+    await waitFor(() => expect(visibleUpdateButtons()).toHaveLength(1));
+    expect(screen.queryByTestId("projects-sidebar")).not.toBeInTheDocument();
+  });
+
+  it("shows the Update button in the Git view's title bar, and none while Settings is open", async () => {
+    backend.updateState = { type: "ready", version: "1.2.0", install_error: null };
+    seedProject({
+      projectId: "p-a",
+      directory: DIR_A,
+      name: "alpha",
+      agents: [agent({ id: "ag-1", project_id: "p-a", name: "assistant" })],
+    });
+    await mountApp();
+    await waitFor(() => expect(visibleUpdateButtons()).toHaveLength(1));
+
+    await fireEvent.click(screen.getByTestId("view-toggle-git"));
+    await waitFor(() => expect(screen.getByTestId("git-view")).toBeInTheDocument());
+    expect(visibleUpdateButtons()).toHaveLength(1);
+
+    // The Git view has no settings button.
+    await fireEvent.keyDown(window, { key: ",", metaKey: true });
+    await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+    expect(visibleUpdateButtons()).toHaveLength(0);
+  });
+
+  it("shows no Update button outside the row while Settings is open over the projects view", async () => {
+    backend.updateState = { type: "ready", version: "1.2.0", install_error: null };
+    seedProject({
+      projectId: "p-a",
+      directory: DIR_A,
+      name: "alpha",
+      agents: [agent({ id: "ag-1", project_id: "p-a", name: "assistant" })],
+    });
+    await mountApp();
+    await waitFor(() => expect(visibleUpdateButtons()).toHaveLength(1));
+
+    await fireEvent.click(
+      within(screen.getByTestId("projects-sidebar")).getByTestId("settings-button"),
+    );
+    await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+
+    expect(visibleUpdateButtons()).toHaveLength(0);
+  });
+
+  it("opens Settings at the update row when the button reports a reinstall is needed", async () => {
+    backend.updateState = { type: "reinstall_needed", message: "moved" };
+    seedProject({
+      projectId: "p-a",
+      directory: DIR_A,
+      name: "alpha",
+      agents: [agent({ id: "ag-1", project_id: "p-a", name: "assistant" })],
+    });
+    await mountApp();
+    await waitFor(() => expect(visibleUpdateButtons()).toHaveLength(1));
+    const settingsNav = async (): Promise<void> => {
+      await fireEvent.click(
+        within(screen.getByTestId("projects-sidebar")).getByTestId("settings-button"),
+      );
+      await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+      await fireEvent.click(
+        within(screen.getByRole("navigation", { name: "Settings categories" })).getByRole(
+          "button",
+          { name: "Notifications" },
+        ),
+      );
+      await fireEvent.click(screen.getByTestId("settings-close"));
+      await waitFor(() => expect(screen.queryByTestId("settings-view")).not.toBeInTheDocument());
+    };
+    // Leave Settings on another section, so the button has to choose General.
+    await settingsNav();
+
+    await fireEvent.click(visibleUpdateButtons()[0]!);
+
+    await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+    expect(screen.getByTestId("settings-panel-general")).toBeVisible();
+    expect(screen.getByTestId("update-settings")).toHaveAttribute("data-state", "reinstall_needed");
   });
 
   it("global shortcuts toggle sidebars and open settings", async () => {

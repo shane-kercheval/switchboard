@@ -1893,6 +1893,44 @@ impl Dispatcher {
         rx.await.unwrap_or(true)
     }
 
+    /// Whether any agent has work: [`Self::has_pending_work`] over every slot
+    /// this dispatcher holds, so an agent missing from the app's own maps
+    /// counts too. A closing slot counts, because its actor may still be
+    /// draining a harness process. Every actor is asked before any answer is
+    /// awaited, and an actor answers once a turn it is starting is running, so
+    /// a turn running, starting, or queued when this is called makes it true
+    /// unless the turn has ended by the time its actor answers.
+    pub async fn has_any_pending_work(&self) -> bool {
+        let actors: Vec<mpsc::UnboundedSender<Command>> = {
+            let agents = lock(&self.agents);
+            let mut actors = Vec::with_capacity(agents.len());
+            for slot in agents.values() {
+                match slot {
+                    AgentSlot::Active(tx) => actors.push(tx.clone()),
+                    AgentSlot::Closing { .. } => return true,
+                    AgentSlot::Removed => {}
+                }
+            }
+            actors
+        };
+        let mut replies = Vec::with_capacity(actors.len());
+        for actor in actors {
+            let (tx, rx) = oneshot::channel();
+            if actor.send(Command::PeekWorkPending { reply: tx }).is_err() {
+                // Gone between the lock and the send: as in `has_pending_work`,
+                // its teardown may still be draining the harness process.
+                return true;
+            }
+            replies.push(rx);
+        }
+        for reply in replies {
+            if reply.await.unwrap_or(true) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether this agent's actor still owns work for `send_id`: the send's
     /// turn running, or draining after its terminal until the harness's stream
     /// ends, or its item queued. Unlike [`Self::has_pending_work`], work for

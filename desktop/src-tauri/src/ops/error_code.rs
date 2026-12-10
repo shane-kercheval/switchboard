@@ -102,8 +102,9 @@ pub fn error_code(error: &AppError) -> &'static str {
         | AppError::WorkflowRunActive { .. }
         | AppError::ReplyInUserWorkflow { .. }
         | AppError::RunStartedByUser { .. } => INVALID_ARGUMENT,
-        // Includes `TimedOut`, `Interrupted`, and `Internal`: operational
-        // failures, not the caller's input; their messages say to try again.
+        // Includes `TimedOut`, `Interrupted`, `WorkIntakeClosed`, and
+        // `Internal`: operational failures, not the caller's input. Their
+        // messages say to try again, except a shutdown's refusal.
         _ => INTERNAL,
     }
 }

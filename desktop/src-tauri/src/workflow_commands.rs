@@ -126,6 +126,7 @@ impl ProjectDispatchFactoryProvider {
                     generation_at_capture: generation,
                     preferences: Arc::clone(&state.preferences),
                     own_mcp_port: Arc::clone(&state.own_mcp_port),
+                    intake: state.intake.clone(),
                 },
             );
             factories.insert(
@@ -1427,7 +1428,9 @@ pub fn validate_workflow_invocation_impl(
 /// project where an agent is being removed over agent access, or where an
 /// agent was deleted since the run read its roster (`deletions_seen`), so a
 /// run never starts bound to an agent that is going or gone (see
-/// [`AppState::agent_removals`]).
+/// [`AppState::agent_removals`]). Refuses, under the same acquisition, while
+/// work intake is closed, so an update's check of this map either sees the
+/// run or the run is refused.
 fn register_live_run(
     state: &AppState,
     project_id: ProjectId,
@@ -1436,6 +1439,9 @@ fn register_live_run(
     run: ActiveRun,
 ) -> Result<(), AppError> {
     let mut runs = lock(&state.workflow_runs);
+    if let Some(closed) = state.intake.closed() {
+        return Err(AppError::WorkIntakeClosed(closed));
+    }
     if runs.values().any(|r| r.project_id == project_id) {
         return Err(AppError::WorkflowAlreadyRunning { project_id });
     }
@@ -2115,6 +2121,29 @@ mod tests {
             idle_run(project_id),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_run_is_refused_unregistered_while_work_intake_is_closed() {
+        use crate::lifecycle::IntakeClosed;
+
+        let mut env = crate::ops::test_support::TestEnv::new();
+        let project_id = env.project("p");
+        for reason in [IntakeClosed::Updating, IntakeClosed::ShuttingDown] {
+            env.state.intake.close(reason);
+            let refused = register_live_run(
+                &env.state,
+                project_id,
+                0,
+                Uuid::now_v7(),
+                idle_run(project_id),
+            );
+            assert!(
+                matches!(&refused, Err(AppError::WorkIntakeClosed(r)) if *r == reason),
+                "{refused:?}"
+            );
+            assert!(lock(&env.state.workflow_runs).is_empty());
+        }
     }
 
     #[test]

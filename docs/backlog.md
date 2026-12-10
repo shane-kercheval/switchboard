@@ -217,3 +217,24 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 **Where the detail is.**
 
 - `single_var` in `crates/workflow/src/display.rs` and `pure_expression` in `crates/workflow/src/template.rs`.
+
+## A prompt server that moves to a new authorization server gets the old refresh token
+
+**What a user would get.** When an OAuth prompt server starts naming a different authorization server, Switchboard shows the provider as needing sign-in, and sends nothing from the old sign-in to the new server.
+
+**What we know.** Read from source on 2026-12-10, at rmcp 3.13.0.
+
+- Each time Switchboard builds a provider's OAuth client (`build_oauth_client` in `crates/prompts/src/service.rs`), it fetches and validates the server's metadata again and installs it with `set_metadata`. The token endpoint therefore comes from whichever authorization server the prompt server names now.
+- The stored registration records the issuer it was registered with (`OAuthRegistration::issuer` in `crates/prompts/src/oauth.rs`). Switchboard compares it with the current issuer only during sign-in (`registration_is_compatible` in `crates/prompts/src/signin.rs`), and never before a token refresh.
+- rmcp 3.13's `initialize_from_store` clears stored credentials whose issuer differs from the current metadata's, but it skips the check when the stored issuer is absent. `ProviderCredentialStore::load_sync` builds the credentials with `StoredCredentials::new`, which leaves the issuer absent, so the check never runs.
+- So after such a move, the first refresh after Switchboard next builds the provider's OAuth client, and so reads the new metadata, sends the old refresh token and client id to the new authorization server's token endpoint. Switchboard keeps a built client until the app quits, the user signs out, removes the provider, or re-registers it, so this is usually the first refresh after the next launch. Not reproduced.
+- rmcp 2.2 checked the issuer only in the browser sign-in callback, never against stored credentials before a refresh, so this predates the upgrade to rmcp 3.
+
+**Why it waits.** It needs a prompt server to change its authorization server, which no known server has done, and it was found while upgrading rmcp, outside that change's scope.
+
+**A candidate approach.** This is recorded, not decided. One option is for `load_sync` to pass the registration's issuer through `StoredCredentials::with_issuer`. rmcp would then clear the tokens on a mismatch, `clear_sync` keeps the registration, and the provider would show "needs sign-in". The next sign-in re-registers, because `registration_is_compatible` sees the new issuer. Two constraints on that fix: rmcp compares the two issuers as exact strings, while sign-in compares them after normalizing through the preflight's `as_identifier` (so a trailing slash or a host's case does not count as a change), so the issuer passed to rmcp must be one that compares equal whenever sign-in's comparison does; and `build_oauth_client` ignores the `bool` that `initialize_from_store()` returns, so the fix must make sure a `false` (tokens cleared, no client id configured) still ends in "needs sign-in". Today it would, because `get_access_token` then finds no tokens and returns `AuthorizationRequired`, but a test should pin it. A test would change the issuer the fake authorization server reports between sign-in and refresh.
+
+**Where the detail is.**
+
+- `build_oauth_client` in `crates/prompts/src/service.rs`, and `load_sync` and `clear_sync` in `crates/prompts/src/oauth.rs`.
+- `AuthorizationManager::initialize_from_store` in rmcp 3.13.0, `src/transport/auth.rs`.

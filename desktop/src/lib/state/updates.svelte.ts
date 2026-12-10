@@ -75,7 +75,7 @@ export async function requestInstall(): Promise<void> {
     if (error instanceof UpdateInstallError && error.type === "active_work") {
       updates.refusedAtSeq = updates.seq;
     } else if (!(error instanceof UpdateInstallError && error.type === "install_failed")) {
-      // A failed install reaches the window as `ready` with its error.
+      // A failed install reaches the window as a state change.
       console.warn("[switchboard] the update did not start", error);
     }
   } finally {

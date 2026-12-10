@@ -664,6 +664,8 @@ impl Release for DevFake {
     }
 }
 
+pub(crate) mod restart_marker;
+
 #[cfg(test)]
 pub(crate) mod test_support;
 

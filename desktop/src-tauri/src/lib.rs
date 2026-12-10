@@ -193,10 +193,12 @@ pub(crate) async fn finish_orderly_shutdown(app: tauri::AppHandle, after: AfterS
         coordinator.approve_exit();
         // Capture a move or resize made while shutdown work was draining.
         save_main_window_geometry(&app);
-        match after {
-            AfterShutdown::Exit => app.exit(0),
-            AfterShutdown::Restart => app.request_restart(),
-        }
+        crate::update::restart_marker::end_process(
+            after,
+            update_restart_marker_path().as_deref(),
+            || app.exit(0),
+            || app.request_restart(),
+        );
     }
 }
 
@@ -2112,6 +2114,11 @@ fn window_geometry_path() -> Option<std::path::PathBuf> {
     config_dir().map(|dir| dir.join("window.yaml"))
 }
 
+#[cfg(target_os = "macos")]
+fn update_restart_marker_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|dir| crate::update::restart_marker::path(&dir))
+}
+
 /// Root of the user-global project store (`<config-dir>/store/`).
 ///
 /// A **subdirectory** rather than the config dir itself: the store owns its
@@ -2468,6 +2475,12 @@ pub fn run() {
             }
             let window = window_builder.build()?;
             window.show()?;
+            #[cfg(target_os = "macos")]
+            crate::update::restart_marker::bring_forward_after_update(
+                update_restart_marker_path().as_deref(),
+                std::env::current_exe().ok().as_deref(),
+                crate::update::restart_marker::open_bundle,
+            );
             // Resolve the login-shell PATH in the background, and tell the
             // frontend to re-probe once it lands. Both halves matter: a GUI
             // launch inherits a PATH too minimal to find any harness CLI, and

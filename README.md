@@ -2,11 +2,17 @@
 
 ![Switchboard](docs/images/banner.png)
 
-Switchboard is an orchestrator for AI coding agents: a desktop app you run alongside your existing CLIs, **Claude Code, Codex, and Antigravity**. You direct it from the keyboard, or hand the directing to another agent.
+[![Download for macOS](<https://img.shields.io/badge/Download-macOS%20(Apple%20silicon)-000000?style=for-the-badge&logo=apple>)](https://github.com/shane-kercheval/switchboard/releases/latest/download/Switchboard.dmg)
 
-Spawn several agent sessions in one project, route messages between them, and define reusable workflows for common multi-agent operations such as second-opinion code review, plan-and-implement, and parallel-solution adjudication. Then, when a loop is routine, let an agent run it: with agent access on, a Claude Code, Codex, or Claude Desktop session you already have connects over MCP and creates agents, sends, waits, reviews, and runs your workflows, unattended, while every message shows in the window and the same Stop button works.
+Switchboard is a macOS app that gives Claude Code, Codex, and Antigravity one common interface for running several sessions at once. You use it from the desktop UI, or another agent, such as Claude Code, uses it through Switchboard's MCP server.
 
-It's the coordination layer between agents you already use, at whichever level of control you want: type every message, run a saved workflow, or let an orchestrator run the whole loop under the same rules you'd follow. Not an opinionated SDLC engine, not an agent replacement, and the orchestrator is any agent you bring, with the role Switchboard's prompt gives it, not a planner of its own.
+**An agent orchestrates.** Switchboard's MCP server gives an agent, such as Claude Code, tools to create other agents, send them messages, and read their replies. For example, Claude Code can ask Codex and Antigravity to review a change it just made, and each review comes back to Claude Code as a tool result. Every message appears in Switchboard's window, where you can monitor progress and individual sub-agent responses.
+
+**You orchestrate.** The desktop UI allows users to interact with Claude Code, Codex, and Antigravity agents directly. You can send one message to several agents at once, forward one agent's reply to another, and run saved multi-step workflows. For example, you can ask Claude Code and Codex the same question, and both answers appear in one transcript, labeled by agent.
+
+The agents are the CLIs you already have installed and signed in to, so they run with your own subscriptions, settings, and MCP servers.
+
+![You use Switchboard through its desktop UI and an agent uses it through its MCP server; its fan-out, forwarding, workflows, and prompts reach Claude Code, Codex, and Antigravity through one interface.](docs/images/architecture.svg)
 
 ![Project view](docs/images/project-view.png)
 

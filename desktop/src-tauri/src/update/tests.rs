@@ -347,7 +347,7 @@ async fn a_download_that_never_returns_in_ready_keeps_the_held_version_and_the_n
 }
 
 #[tokio::test(start_paused = true)]
-async fn checks_run_fifteen_seconds_after_launch_and_then_every_six_hours() {
+async fn checks_run_fifteen_seconds_after_launch_and_then_every_hour() {
     let rig = Rig::new();
     for _ in 0..3 {
         rig.offer_nothing();
@@ -358,7 +358,7 @@ async fn checks_run_fifteen_seconds_after_launch_and_then_every_six_hours() {
     assert_eq!(rig.checks_started(), 0);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.checks_started(), 1);
-    tokio::time::sleep(CHECK_INTERVAL.saturating_sub(Duration::from_secs(2))).await;
+    tokio::time::sleep(Duration::from_hours(1) - Duration::from_secs(2)).await;
     assert_eq!(rig.checks_started(), 1);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.checks_started(), 2);

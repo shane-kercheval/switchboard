@@ -33,7 +33,15 @@ The **Git view** shows branch changes against a comparison base, uncommitted cha
 
 ## Install
 
-macOS only (v1, early development). Switchboard is installed by building from source: a one-time setup, after which it lives in `/Applications` and updates with one command. A signed download from this repository's Releases page is planned, and the downloaded app will update itself. It will request a small update file from GitHub shortly after it starts and every six hours, download the new version when that file names one, and send nothing about your projects. A copy built from source makes neither request.
+[Download Switchboard](https://github.com/shane-kercheval/switchboard/releases/latest/download/Switchboard.dmg), open the DMG, and drag Switchboard to Applications. The first time you open it, macOS asks once to confirm that you want to open an app downloaded from the internet.
+
+The download runs on Macs with Apple silicon and has been tested on macOS 27.0.1. There is no download for Intel Macs, and building from source on an Intel Mac is untested.
+
+Switchboard updates itself. Shortly after it starts and then every hour, it requests a small update file from GitHub, and it sends nothing about your projects. When that file names a new version, Switchboard downloads it in the background and shows an Update button next to the settings icon. Clicking the button installs the update and restarts Switchboard. Switchboard installs an update only when no agent or workflow is running.
+
+### Build from source (contributors)
+
+A copy built from source does not check for updates.
 
 **1. Clone the repo:**
 

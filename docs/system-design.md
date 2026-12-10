@@ -973,7 +973,7 @@ React + Tailwind + shadcn/ui is a viable alternative if a future contributor or 
 
 Primary install paths per platform:
 
-- **macOS**: `brew install switchboard` (via a Homebrew tap) or direct `.dmg` download.
+- **macOS**: a `.dmg` download from GitHub Releases, for Apple silicon. The app updates itself from the same releases.
 - **Linux**: `.deb` / `.rpm` packages, or direct binary download for other distros.
 - **Windows**: `.msi` installer or direct `.exe` download.
 

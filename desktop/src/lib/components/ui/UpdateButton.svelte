@@ -47,7 +47,11 @@
         className,
         look === "ready" && "text-accent hover:text-accent",
         look === "error" && "text-status-failed hover:text-status-failed",
-        disabled && "text-muted hover:text-muted cursor-not-allowed hover:bg-transparent",
+        disabled && look !== "ready" && "text-muted hover:text-muted",
+        disabled && "cursor-not-allowed hover:bg-transparent",
+        // Faded like the primitives' disabled controls; it keeps the accent so
+        // it still says an update is waiting.
+        disabled && look === "ready" && "opacity-50",
       )}
     >
       {#if look === "busy"}

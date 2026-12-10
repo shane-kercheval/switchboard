@@ -1,5 +1,5 @@
 //! The app's update state. [`Updates`] checks for a newer release shortly
-//! after launch, every six hours, and on request; downloads and verifies it;
+//! after launch, every hour, and on request; downloads and verifies it;
 //! holds it in memory; and installs it when the user clicks Update.
 //!
 //! Every change is emitted as [`UPDATE_STATE_CHANGED_EVENT`] with a sequence
@@ -23,7 +23,7 @@ pub const UPDATE_STATE_CHANGED_EVENT: &str = "update_state_changed";
 // Under the 30 seconds `scripts/check-launch.sh` runs a release build, so a
 // crash in the first check fails the release workflow's launch check.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
-const CHECK_INTERVAL: Duration = Duration::from_hours(6);
+const CHECK_INTERVAL: Duration = Duration::from_hours(1);
 // The plugin sets no timeout, so without these a request that never returns
 // would stop every later check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);

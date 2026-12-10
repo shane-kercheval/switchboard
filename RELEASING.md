@@ -19,7 +19,7 @@ The run waits for the tests on that commit if they are still running, then build
    - A project loads.
    - An agent answers a message.
    - **Switchboard > About Switchboard** shows the new version.
-4. On the Releases page, click the pencil icon on the draft to open its edit form, and click **Publish release** at the bottom of the form. Leave the form's other fields as they are. Do not add, replace, or delete the draft's files.
+4. On the Releases page, click the pencil icon on the draft to open its edit form. The description holds notes that GitHub generated from the merged pull requests. To publish your own release notes, replace the description with them. Then click **Publish release** at the bottom of the form. Leave the form's other fields as they are. Do not add, replace, or delete the draft's files.
 
 ## When something goes wrong
 

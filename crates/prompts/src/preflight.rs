@@ -1,24 +1,24 @@
-//! The OAuth validation preflight: the mandatory MCP-authorization-spec checks
-//! that `rmcp` omits, run before any credential is sent or browser opened. Both
-//! the OAuth-mode client construction and the sign-in flow call this — there is
-//! exactly one validation boundary.
+//! The OAuth validation preflight: the mandatory MCP-authorization-spec checks,
+//! run before any credential is sent or browser opened. Both the OAuth-mode
+//! client construction and the sign-in flow call this — there is exactly one
+//! validation boundary.
 //!
-//! Each gate maps to a hole in rmcp 1.7.0's auth module:
+//! rmcp's own metadata discovery never runs on our path (see below), so its
+//! discovery-time checks never run either, and these gates replace them. (rmcp
+//! still runs `validate_server_metadata` on the installed metadata inside
+//! `register_client` and `get_authorization_url`.) The gates:
 //!
-//! - **Resource identity (RFC 9728 §3.3).** rmcp's `ResourceServerMetadata`
-//!   deserializes only `authorization_server(s)` and `scopes_supported` — it
-//!   has no `resource` field, so validating that the advertised resource is the
-//!   server we asked about is structurally impossible with rmcp as shipped. We
-//!   parse the protected-resource document ourselves.
-//! - **HTTPS enforcement.** rmcp has two scheme checks and *neither is on our
-//!   path*: `is_https_url` guards only the client-metadata-URL (SEP-991) path
-//!   (auth.rs:2137), and the token-endpoint HTTPS check at auth.rs:1983 belongs
-//!   to the client-credentials flow. Anyone who finds those helpers will assume
-//!   the authorization-code flow is covered; it is not.
-//! - **PKCE refusal.** rmcp's `validate_server_metadata` warns and proceeds
-//!   when `S256` is absent; the spec requires refusal: *"If
-//!   `code_challenge_methods_supported` is absent, the authorization server
-//!   does not support PKCE and MCP clients MUST refuse to proceed."*
+//! - **Resource identity (RFC 9728 §3.3).** We parse the protected-resource
+//!   document ourselves and require its `resource` to be the server we asked
+//!   about.
+//! - **HTTPS enforcement.** rmcp's discovery accepts `http` metadata URLs, and
+//!   its HTTPS checks cover only the client-metadata-URL (SEP-991) and
+//!   client-credentials paths, not the authorization-code flow.
+//! - **PKCE refusal.** rmcp refuses a server that lists challenge methods
+//!   without `S256`, but warns and proceeds when the list is absent; the spec
+//!   requires refusal: *"If `code_challenge_methods_supported` is absent, the
+//!   authorization server does not support PKCE and MCP clients MUST refuse to
+//!   proceed."*
 //!
 //! The validated metadata must be installed with
 //! `AuthorizationManager::set_metadata` so rmcp never re-discovers its own copy
@@ -55,8 +55,8 @@ pub(crate) struct PreflightOutcome {
     pub scopes: Option<Vec<String>>,
 }
 
-/// RFC 9728 protected-resource metadata, parsed by us because rmcp discards the
-/// `resource` field (see module docs).
+/// RFC 9728 protected-resource metadata, parsed by us because rmcp's discovery
+/// is not on our path (see module docs).
 #[derive(Debug, Deserialize)]
 struct ProtectedResourceMetadata {
     resource: Option<String>,
@@ -172,13 +172,18 @@ pub(crate) async fn preflight(
         ));
     }
 
-    let metadata: AuthorizationMetadata = fetch_first_json(
+    let mut metadata: AuthorizationMetadata = fetch_first_json(
         http,
         provider,
         "authorization-server metadata",
         &well_known_as_urls(&auth_server_url),
     )
     .await?;
+    // rmcp reads this list only to add scopes the user never chose: it
+    // appends `offline_access` to a refresh when the list has it (RFC 6749 §6
+    // forbids widening a grant on refresh), and falls back to the whole list
+    // when no scopes are given. Scopes come from `PreflightOutcome::scopes`.
+    metadata.scopes_supported = None;
     validate_as_metadata(
         provider,
         provider_is_loopback,

@@ -1204,7 +1204,7 @@ impl rmcp::ServerHandler for ReviewPromptServer {
         };
         Ok(rmcp::model::GetPromptResult::new(vec![
             rmcp::model::PromptMessage::new_text(
-                rmcp::model::PromptMessageRole::User,
+                rmcp::model::Role::User,
                 format!("Review {context}"),
             ),
         ]))

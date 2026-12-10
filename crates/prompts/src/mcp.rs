@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use rmcp::ServiceExt;
 use rmcp::model::{
-    ErrorCode, GetPromptRequestParams, GetPromptResult, Prompt as McpPrompt, PromptMessageContent,
+    ContentBlock, ErrorCode, GetPromptRequestParams, GetPromptResult, Prompt as McpPrompt,
 };
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -224,7 +224,7 @@ fn extract_text(
     let mut texts = Vec::new();
     for message in &result.messages {
         match &message.content {
-            PromptMessageContent::Text { text } => texts.push(text.clone()),
+            ContentBlock::Text(content) => texts.push(content.text.clone()),
             other => {
                 tracing::warn!(
                     provider = %provider,
@@ -244,12 +244,15 @@ fn extract_text(
     Ok(texts.join("\n\n"))
 }
 
-fn content_kind(content: &PromptMessageContent) -> &'static str {
+fn content_kind(content: &ContentBlock) -> &'static str {
     match content {
-        PromptMessageContent::Text { .. } => "text",
-        PromptMessageContent::Image { .. } => "image",
-        PromptMessageContent::Resource { .. } => "resource",
-        PromptMessageContent::ResourceLink { .. } => "resource_link",
+        ContentBlock::Text(_) => "text",
+        ContentBlock::Image(_) => "image",
+        ContentBlock::Audio(_) => "audio",
+        ContentBlock::Resource(_) => "resource",
+        ContentBlock::ResourceLink(_) => "resource_link",
+        // `ContentBlock` is `#[non_exhaustive]`: rmcp may add content kinds.
+        _ => "unknown",
     }
 }
 
@@ -329,10 +332,7 @@ async fn live_https_connection_establishes() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::{
-        AnnotateAble, ErrorData, PromptArgument as McpArg, PromptMessage, PromptMessageRole,
-        RawResource,
-    };
+    use rmcp::model::{ErrorData, PromptArgument as McpArg, PromptMessage, Resource, Role};
 
     #[test]
     fn maps_prompt_fields_and_defaults_required_to_false() {
@@ -366,12 +366,9 @@ mod tests {
     #[test]
     fn extracts_text_and_drops_non_text_parts() {
         let result = GetPromptResult::new(vec![
-            PromptMessage::new_text(PromptMessageRole::User, "hello"),
-            PromptMessage::new_resource_link(
-                PromptMessageRole::User,
-                RawResource::new("file:///x", "x").no_annotation(),
-            ),
-            PromptMessage::new_text(PromptMessageRole::User, "world"),
+            PromptMessage::new_text(Role::User, "hello"),
+            PromptMessage::new_resource_link(Role::User, Resource::new("file:///x", "x")),
+            PromptMessage::new_text(Role::User, "world"),
         ]);
         let text = extract_text("team", "p", &result).unwrap();
         assert_eq!(text, "hello\n\nworld");
@@ -380,8 +377,8 @@ mod tests {
     #[test]
     fn no_text_content_is_an_error() {
         let result = GetPromptResult::new(vec![PromptMessage::new_resource_link(
-            PromptMessageRole::User,
-            RawResource::new("file:///x", "x").no_annotation(),
+            Role::User,
+            Resource::new("file:///x", "x"),
         )]);
         let err = extract_text("team", "p", &result).unwrap_err();
         assert!(matches!(err, PromptError::McpEmptyContent { .. }));

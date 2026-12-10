@@ -27574,7 +27574,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             };
             Ok(rmcp::model::GetPromptResult::new(vec![
                 rmcp::model::PromptMessage::new_text(
-                    rmcp::model::PromptMessageRole::User,
+                    rmcp::model::Role::User,
                     format!("Review {context}"),
                 ),
             ]))

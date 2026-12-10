@@ -7,8 +7,9 @@
 //! (defeating the preflight's validation boundary) and always registers a new
 //! client (defeating registration reuse). The PKCE verifier lives in an
 //! in-memory state store *inside* the manager, so everything from
-//! `get_authorization_url` through `exchange_code_for_token` happens inside
-//! this one owned async operation — never split across two IPC commands.
+//! `get_authorization_url` through `exchange_code_for_token_with_issuer`
+//! happens inside this one owned async operation — never split across two IPC
+//! commands.
 //!
 //! **Why the redirect is registered port-less but authorized with a concrete
 //! port.** RFC 8252 §7.3 requires an authorization server to allow any port
@@ -19,12 +20,12 @@
 //! makes sign-in fail whenever another instance holds the port.
 //!
 //! **Why the exchange saves into a staging store.** The token exchange is
-//! bounded by a timeout (rmcp builds its own unbounded HTTP client for it),
-//! and a timed-out future cannot cancel a keychain write already running on
-//! the blocking pool — so if the exchange persisted directly, "sign-in timed
-//! out" could be reported while credentials quietly land afterwards. Staging
-//! keeps the bounded step free of durable writes; the real commit runs
-//! afterwards, **unbounded**, and what it returns is what the user is told.
+//! bounded by a timeout, and a timed-out future cannot cancel a keychain
+//! write already running on the blocking pool — so if the exchange persisted
+//! directly, "sign-in timed out" could be reported while credentials quietly
+//! land afterwards. Staging keeps the bounded step free of durable writes; the
+//! real commit runs afterwards, **unbounded**, and what it returns is what the
+//! user is told.
 //!
 //! **Never log the callback query string** — it carries the authorization
 //! code. Errors surface the server's `error`/`error_description` text, never
@@ -97,8 +98,10 @@ const MAX_CONSECUTIVE_ACCEPT_FAILURES: u32 = 10;
 /// Everything the flow needs, injected by `PromptService` (which owns the
 /// gate/lock discipline around this call — see `CredentialLifecycle`).
 pub(crate) struct SignInRequest<'a> {
-    /// The shared bounded client (no redirects); also injected into the
-    /// manager so registration and discovery respect the provider budget.
+    /// The shared bounded client (no redirects), also injected into the
+    /// manager: rmcp sends registration, the token exchange, and refresh
+    /// through it, each request bounded by the provider budget plus
+    /// `HTTP_TIMEOUT_MARGIN`.
     pub http: &'a reqwest::Client,
     pub opener: &'a dyn BrowserOpener,
     pub store: &'a ProviderCredentialStore,
@@ -115,9 +118,10 @@ pub(crate) struct SignInRequest<'a> {
     pub provider: &'a str,
     pub canonical_url: &'a str,
     pub scopes_override: Option<&'a [String]>,
-    /// Bound on the token exchange's network step: rmcp builds its own HTTP
-    /// client for that request, so the injected client's timeout does not
-    /// apply there. The durable commit is deliberately not bounded (see the
+    /// Bound on the token exchange's network step. It must be shorter than the
+    /// injected client's per-request timeout, which also applies to the
+    /// exchange, or a slow exchange fails with a generic request error instead
+    /// of "timed out". The durable commit is deliberately not bounded (see the
     /// module docs).
     pub exchange_timeout: Duration,
     /// Bound on waiting for the browser callback — generous, the user may be
@@ -174,10 +178,15 @@ async fn drive_sign_in(
     // `PreflightOutcome::scopes`); an empty Vec produces exactly that at both
     // registration and authorization. Normalized (sorted, deduplicated) once,
     // so the set sent to the server and the set recorded in the registration
-    // fingerprint are the same value. Because this flow bypasses
-    // `start_authorization`, rmcp's `add_offline_access_if_supported` never
-    // runs — nothing silently appends `offline_access`, so a server that
-    // wants refresh tokens must advertise the scope itself.
+    // fingerprint are the same value. These scopes govern the authorization
+    // request; a later refresh asks for the scopes the server granted, as
+    // stored with the tokens. rmcp appends `offline_access` to neither: this
+    // flow bypasses `start_authorization`, and the preflight clears the
+    // metadata's `scopes_supported`, the list rmcp's
+    // `add_offline_access_if_supported` reads. So the authorization request
+    // includes `offline_access` only when it is among the scopes resolved
+    // here: the provider's configured scopes, the resource's 401 scope
+    // challenge, or the protected-resource metadata.
     let mut scopes = outcome.scopes.unwrap_or_default();
     scopes.sort();
     scopes.dedup();
@@ -299,12 +308,17 @@ async fn exchange_and_commit(
     })?
     .map_err(|reason| flow_err(request.provider, reason))?;
 
-    // Validates `state` against the stored flow state, exchanges the code
-    // (with the PKCE verifier and `resource`), and saves into the staging
-    // store. Bounded: a timeout here provably stores nothing, ever.
+    // Validates `state` and the `iss` parameter against the stored flow
+    // state, exchanges the code (with the PKCE verifier and `resource`), and
+    // saves into the staging store. Bounded: a timeout here provably stores
+    // nothing, ever.
     tokio::time::timeout(
         request.exchange_timeout,
-        manager.exchange_code_for_token(&callback.code, &callback.state),
+        manager.exchange_code_for_token_with_issuer(
+            &callback.code,
+            &callback.state,
+            callback.iss.as_deref(),
+        ),
     )
     .await
     .map_err(|_| {
@@ -442,7 +456,7 @@ fn registration_is_compatible(
 /// The credential store installed on the flow's manager. rmcp's exchange
 /// persists through `save`; capturing that in memory is what makes the
 /// bounded exchange free of durable writes. `load` is never called on the
-/// exchange path (verified against rmcp 1.7.0) and defensively reports no
+/// exchange path (verified against rmcp 2.2.0) and defensively reports no
 /// credentials.
 #[derive(Clone, Default)]
 struct StagingCredentialStore {
@@ -505,6 +519,10 @@ fn query_param(url: &str, name: &str) -> Option<String> {
 struct Callback {
     code: String,
     state: String,
+    /// The RFC 9207 `iss` parameter, if the server sent one. rmcp checks it
+    /// against the issuer in the installed metadata, and requires it when that
+    /// metadata sets `authorization_response_iss_parameter_supported`.
+    iss: Option<String>,
 }
 
 /// What one accepted connection turned out to be.
@@ -640,12 +658,14 @@ fn parse_callback_target(target: &str, expected_state: &str) -> CallbackParse {
     }
     let mut code = None;
     let mut state = None;
+    let mut iss = None;
     let mut error = None;
     let mut error_description = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "code" => code = Some(value.into_owned()),
             "state" => state = Some(value.into_owned()),
+            "iss" => iss = Some(value.into_owned()),
             "error" => error = Some(value.into_owned()),
             "error_description" => error_description = Some(value.into_owned()),
             _ => {}
@@ -673,6 +693,7 @@ fn parse_callback_target(target: &str, expected_state: &str) -> CallbackParse {
         Some(code) => CallbackParse::Success(Callback {
             code,
             state: expected_state.to_owned(),
+            iss,
         }),
         None => CallbackParse::Denied(
             "the browser callback carried neither an authorization code nor an error".to_owned(),
@@ -721,7 +742,16 @@ mod tests {
     fn callback_target_parsing_covers_success_denial_and_noise() {
         assert!(matches!(
             parse_callback_target("/callback?code=abc&state=expected-state", STATE),
-            CallbackParse::Success(Callback { code, state }) if code == "abc" && state == STATE
+            CallbackParse::Success(Callback { code, state, iss: None })
+                if code == "abc" && state == STATE
+        ));
+        assert!(matches!(
+            parse_callback_target(
+                "/callback?code=abc&state=expected-state&iss=https%3A%2F%2Fauth.example.com",
+                STATE,
+            ),
+            CallbackParse::Success(Callback { iss: Some(iss), .. })
+                if iss == "https://auth.example.com"
         ));
         // Denial with a description folds both into the readable reason.
         match parse_callback_target(

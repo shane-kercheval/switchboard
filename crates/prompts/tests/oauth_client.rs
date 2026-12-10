@@ -17,7 +17,7 @@ use std::time::Duration;
 use rmcp::ServerHandler;
 use rmcp::model::{
     ErrorData, GetPromptRequestParams, GetPromptResult, ListPromptsResult, PaginatedRequestParams,
-    Prompt, PromptMessage, PromptMessageRole, ServerCapabilities, ServerInfo,
+    Prompt, PromptMessage, Role, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -56,7 +56,7 @@ impl ServerHandler for TestPromptServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResult, ErrorData> {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
+            Role::User,
             "Hello from OAuth!",
         )]))
     }
@@ -74,6 +74,10 @@ struct ServerState {
     prm_stall: Option<Duration>,
     /// Base URL, filled in after bind (handlers embed it in metadata bodies).
     base: std::sync::OnceLock<String>,
+    /// `scopes_supported` advertised in the authorization-server metadata.
+    as_scopes: Option<Vec<&'static str>>,
+    /// Raw `application/x-www-form-urlencoded` bodies of every token request.
+    token_bodies: std::sync::Mutex<Vec<String>>,
 }
 
 impl ServerState {
@@ -117,18 +121,24 @@ async fn as_metadata(
 ) -> axum::Json<serde_json::Value> {
     state.as_fetches.fetch_add(1, Ordering::SeqCst);
     let base = state.base();
-    axum::Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
         "registration_endpoint": format!("{base}/register"),
         "code_challenge_methods_supported": ["S256"],
-    }))
+    });
+    if let Some(scopes) = &state.as_scopes {
+        body["scopes_supported"] = serde_json::json!(scopes);
+    }
+    axum::Json(body)
 }
 
 async fn token(
     axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
+    body: String,
 ) -> axum::Json<serde_json::Value> {
+    state.token_bodies.lock().unwrap().push(body);
     let hit = state.token_hits.fetch_add(1, Ordering::SeqCst) + 1;
     axum::Json(serde_json::json!({
         "access_token": format!("refreshed-tok-{hit}"),
@@ -455,6 +465,40 @@ async fn near_expiry_token_refreshes_exactly_once_under_concurrency() {
         raw.contains("rotated-refresh-1"),
         "rotated refresh token not persisted"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_requests_only_the_granted_scopes() {
+    // RFC 6749 §6: a refresh may not ask for a scope the grant lacks. The
+    // server lists `offline_access`; the grant does not include it.
+    let (base, state) = spawn_oauth_server(ServerState {
+        as_scopes: Some(vec!["prompts.read", "offline_access"]),
+        ..ServerState::default()
+    })
+    .await;
+    let mcp_url = format!("{base}/mcp");
+    let harness = service_with_config(&oauth_provider_yaml("tiddly", &mcp_url));
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(&envelope_json(&mcp_url, Some(("stale-tok", Some((1, 1)))))).unwrap();
+    envelope["tokens"]["granted_scopes"] = serde_json::json!(["prompts.read"]);
+    harness
+        .secrets
+        .set("oauth:tiddly", &envelope.to_string())
+        .unwrap();
+
+    assert!(matches!(
+        harness.service.sync().await,
+        SyncOutcome::Published { .. }
+    ));
+
+    let bodies = state.token_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(bodies[0].as_bytes())
+            .into_owned()
+            .collect();
+    assert_eq!(params["grant_type"], "refresh_token");
+    assert_eq!(params["scope"], "prompts.read");
 }
 
 #[tokio::test(flavor = "multi_thread")]

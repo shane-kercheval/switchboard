@@ -41,7 +41,7 @@
         }
       ],
       "usage": null,
-      "model": "Gemini 4 Neon",
+      "model": "gemini-4-neon",
       "effort": "low"
     }
   ],

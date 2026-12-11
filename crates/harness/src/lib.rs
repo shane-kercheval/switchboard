@@ -19,6 +19,7 @@ pub mod facets;
 pub mod forward;
 pub mod meta_sidecar;
 pub mod mock;
+pub mod model_list;
 pub mod own_mcp;
 mod parser;
 pub mod resume;

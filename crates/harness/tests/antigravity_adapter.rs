@@ -1679,14 +1679,14 @@ async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
         })
         .collect();
     let expected = [
-        (Some("Gemini 4 Neon"), Some("high")),
-        (Some("Orchestrator (Neon)"), None),
-        (Some("Gemini 4 Carbon"), Some("low")),
-        (Some("Orchestrator (Neon)"), None),
+        (Some("gemini-4-neon"), Some("high")),
+        (Some("gemini-pro-orchestrator-neon"), None),
+        (Some("gemini-4-carbon"), Some("low")),
+        (Some("gemini-pro-orchestrator-neon"), None),
         (Some("gemini-future-high-preview"), None),
-        (Some("Gemini 4 Argon"), Some("xhigh")),
-        (Some("Orchestrator (Neon)"), None),
-        (Some("Gemini 4 Carbon"), Some("xhigh")),
+        (Some("gemini-4-argon"), Some("xhigh")),
+        (Some("gemini-pro-orchestrator-neon"), None),
+        (Some("gemini-4-carbon"), Some("xhigh")),
     ];
     let live: Vec<_> = live
         .iter()
@@ -1696,7 +1696,7 @@ async fn reply_model_metadata_wins_per_turn_live_and_on_reopen() {
         (live.as_slice(), reopened.as_slice()),
         (expected.as_slice(), expected.as_slice())
     );
-    assert_eq!(loaded.meta.unwrap().model, "Gemini 4 Carbon");
+    assert_eq!(loaded.meta.unwrap().model, "gemini-4-carbon");
     assert_reopened_reply_payload(&loaded.turns, live_first_payload);
 }
 

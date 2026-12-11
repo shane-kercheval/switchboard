@@ -20,6 +20,8 @@ use switchboard_core::{
 };
 use switchboard_harness::HarnessAdapter as _;
 use switchboard_harness::antigravity::account_usage::AntigravityAccountUsage;
+use switchboard_harness::antigravity::model_catalog;
+use switchboard_harness::model_list;
 use switchboard_prompts::{InMemorySecretStore, SecretStore};
 use tokio::sync::Notify;
 
@@ -497,9 +499,72 @@ async fn tool_list_is_the_catalog_and_declares_the_result_size(lifecycle: Lifecy
     let wait = tools.iter().find(|t| t.name == "wait_send").unwrap();
     let description = wait.description.as_deref().unwrap();
     assert!(description.contains("Claude Code") && description.contains("Codex"));
+    for name in ["create_agent", "set_agent_model_and_effort"] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_lists_the_offered_models(tool.description.as_deref().unwrap(), name);
+    }
 
     client.cancel().await.unwrap();
     listener.stop().await;
+}
+
+/// `agy --model` takes an id, not a display name, so the tools that set a model
+/// list each offered model by id with its efforts.
+fn assert_lists_the_offered_models(description: &str, tool: &str) {
+    for (harness, list) in [
+        ("claude_code", model_list::claude_code().unwrap()),
+        ("codex", model_list::codex().unwrap()),
+    ] {
+        let line = line_after(description, &format!("- {harness}: models "), tool);
+        let (models, efforts) = line
+            .rsplit_once("; efforts ")
+            .unwrap_or_else(|| panic!("{tool}: the {harness} line has no efforts: {line}"));
+        let ids: Vec<&str> = list
+            .models
+            .iter()
+            .map(|model| model.value.as_str())
+            .collect();
+        assert_eq!(
+            models.split(", ").collect::<Vec<_>>(),
+            ids,
+            "{tool}: the {harness} line should list exactly the offered model ids"
+        );
+        assert_eq!(
+            efforts,
+            format!("{}.", list.efforts.join(", ")),
+            "{tool}: {harness} efforts"
+        );
+    }
+    let line = line_after(description, "- antigravity, efforts per model: ", tool);
+    let entries: Vec<&str> = line
+        .strip_suffix('.')
+        .unwrap_or_else(|| panic!("{tool}: the antigravity line should end with a period: {line}"))
+        .split("; ")
+        .collect();
+    let offered: Vec<String> = model_catalog::catalog()
+        .unwrap()
+        .models
+        .iter()
+        .map(|model| {
+            let efforts = model
+                .efforts
+                .as_ref()
+                .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
+            format!("{}: {efforts}", model.value)
+        })
+        .collect();
+    assert_eq!(
+        entries, offered,
+        "{tool}: the antigravity line should list exactly the offered models"
+    );
+}
+
+/// The rest of the description line that starts with `prefix`.
+fn line_after<'a>(description: &'a str, prefix: &str, tool: &str) -> &'a str {
+    description
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("{tool} has no line starting {prefix:?}:\n{description}"))
 }
 
 #[tokio::test]

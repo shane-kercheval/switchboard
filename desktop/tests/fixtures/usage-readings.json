@@ -346,7 +346,7 @@
             "groups": [
               {
                 "name": "Gemini Models",
-                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
                 "buckets": [
                   {
                     "id": "gemini-5h",
@@ -394,7 +394,7 @@
               },
               {
                 "name": "Claude and GPT models",
-                "description": "Models within this group: Claude Opus, Claude Sonnet",
+                "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
                 "buckets": [
                   {
                     "id": "3p-5h",
@@ -428,7 +428,7 @@
               "resets_at": "2026-12-05T03:00:00Z",
               "observed_at": "2026-12-04T22:45:00Z",
               "duration_minutes": 300,
-              "model": "Gemini 4 Neon, Gemini 4 Carbon"
+              "model": "gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, gemini-pro-orchestrator-neon, gemini-pro-orchestrator, gemini-pro-orchestrator-argon"
             },
             {
               "key": "gemini-weekly",
@@ -437,7 +437,7 @@
               "resets_at": "2026-12-06T00:00:00Z",
               "observed_at": "2026-12-04T22:45:00Z",
               "duration_minutes": 10080,
-              "model": "Gemini 4 Neon, Gemini 4 Carbon"
+              "model": "gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, gemini-pro-orchestrator-neon, gemini-pro-orchestrator, gemini-pro-orchestrator-argon"
             },
             {
               "key": "3p-5h",
@@ -446,7 +446,7 @@
               "resets_at": null,
               "observed_at": "2026-12-04T22:45:00Z",
               "duration_minutes": 300,
-              "model": "Claude Opus, Claude Sonnet"
+              "model": "claude-opus-5-5, claude-sonnet-5-5"
             },
             {
               "key": "3p-weekly",
@@ -455,7 +455,7 @@
               "resets_at": null,
               "observed_at": "2026-12-04T22:45:00Z",
               "duration_minutes": 10080,
-              "model": "Claude Opus, Claude Sonnet"
+              "model": "claude-opus-5-5, claude-sonnet-5-5"
             }
           ]
         }
@@ -471,7 +471,7 @@
             "groups": [
               {
                 "name": "Gemini Models",
-                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                "description": "Models within this group: Gemini 4 Neon, Gemini 5 Preview",
                 "buckets": [
                   {
                     "id": "gemini-5h",
@@ -553,7 +553,7 @@
               "resets_at": "2026-12-06T00:00:00Z",
               "observed_at": "2026-12-04T22:45:00Z",
               "duration_minutes": 10080,
-              "model": "Gemini 4 Neon, Gemini 4 Carbon"
+              "model": "gemini-4-neon, Gemini 5 Preview"
             },
             {
               "key": "3p-5h",

@@ -529,9 +529,35 @@ pub fn save(path: &Path, prefs: &Preferences) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
+    use switchboard_harness::model_list;
     use tempfile::tempdir;
 
     use super::*;
+
+    /// The window seeds new agents from the same defaults, and its pickers offer
+    /// only the shared lists, so a built-in default off a list would seed a
+    /// choice the picker cannot show as offered.
+    #[test]
+    fn the_built_in_claude_code_and_codex_defaults_are_on_the_shared_lists() {
+        let preferences = Preferences::default();
+        for (harness, list) in [
+            (HarnessKind::ClaudeCode, model_list::claude_code().unwrap()),
+            (HarnessKind::Codex, model_list::codex().unwrap()),
+        ] {
+            let defaults = &preferences.agent_defaults[&harness];
+            let models: Vec<&str> = list.models.iter().map(|m| m.value.as_str()).collect();
+            for model in defaults.model_choices.iter().chain(&defaults.default_model) {
+                assert!(models.contains(&model.as_str()), "{harness:?}: {model}");
+            }
+            for effort in defaults
+                .effort_choices
+                .iter()
+                .chain(&defaults.default_effort)
+            {
+                assert!(list.efforts.contains(effort), "{harness:?}: {effort}");
+            }
+        }
+    }
 
     #[test]
     fn default_has_code_editor_and_terminal_app() {

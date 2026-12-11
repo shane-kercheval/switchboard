@@ -106,14 +106,17 @@ fn folded_level<'a, 'b>(id: &'a str, label: &'b str) -> Option<(&'a str, &'b str
     Some((base, base_label, level))
 }
 
-fn label_differences(offered: &[Model], rows: &[CliModel]) -> Vec<String> {
+/// Each row whose label differs from the table's label for an offered or
+/// left-out model. Switchboard turns `agy`'s display names into ids by these
+/// labels, so a renamed model would otherwise reach callers by its display name.
+fn label_differences(table: &ModelCatalog, rows: &[CliModel]) -> Vec<String> {
     rows.iter()
         .filter_map(|CliModel { id, label }| {
             let (base, label) = folded_level(id, label)
                 .map_or((id.as_str(), label.as_str()), |(base, label, _)| {
                     (base, label)
                 });
-            let model = offered.iter().find(|model| model.value == base)?;
+            let model = table.callable_model(base)?;
             (label != model.label).then(|| {
                 format!(
                     "{id}: the table's base label is {:?}, agy lists {label:?}",
@@ -197,7 +200,7 @@ fn the_cli_model_list_groups_folded_levels_by_base_model() {
 }
 
 #[test]
-fn an_offered_label_must_match_at_each_level() {
+fn offered_and_left_out_labels_must_match_at_each_level() {
     let rows = [
         CliModel {
             id: "gemini-4-carbon-low".to_owned(),
@@ -207,28 +210,41 @@ fn an_offered_label_must_match_at_each_level() {
             id: "gemini-4-carbon-high".to_owned(),
             label: "Gemini Carbon (High)".to_owned(),
         },
+        CliModel {
+            id: "claude-opus-5-5-high".to_owned(),
+            label: "Claude Opus 5.5 (High)".to_owned(),
+        },
+        CliModel {
+            id: "gemini-pro-orchestrator-neon".to_owned(),
+            label: "Orchestrator Neon".to_owned(),
+        },
     ];
     assert_eq!(
-        label_differences(&parsed_table().models, &rows),
+        label_differences(parsed_table(), &rows),
         [
-            r#"gemini-4-carbon-high: the table's base label is "Gemini 4 Carbon", agy lists "Gemini Carbon""#
+            r#"gemini-4-carbon-high: the table's base label is "Gemini 4 Carbon", agy lists "Gemini Carbon""#,
+            r#"gemini-pro-orchestrator-neon: the table's base label is "Orchestrator (Neon)", agy lists "Orchestrator Neon""#,
         ]
     );
 }
 
 #[test]
-fn label_lookup_includes_left_out_and_retired_models() {
+fn id_lookup_includes_left_out_and_retired_models() {
     let catalog = parsed_table();
-    assert_eq!(catalog.label("gemini-4-carbon"), Some("Gemini 4 Carbon"));
     assert_eq!(
-        catalog.label("gemini-pro-orchestrator"),
-        Some("Orchestrator (Carbon)")
+        catalog.id_for_label("Gemini 4 Carbon"),
+        Some("gemini-4-carbon")
     );
     assert_eq!(
-        catalog.label("gemini-pro-orchestrator-g1-pro"),
-        Some("Orchestrator (Argon, old id)")
+        catalog.id_for_label("Orchestrator (Carbon)"),
+        Some("gemini-pro-orchestrator")
     );
-    assert!(catalog.label("custom-model").is_none());
+    assert_eq!(
+        catalog.id_for_label("Orchestrator (Argon, old id)"),
+        Some("gemini-pro-orchestrator-g1-pro")
+    );
+    assert!(catalog.id_for_label("gemini-4-carbon").is_none());
+    assert!(catalog.id_for_label("Custom Model").is_none());
 }
 
 #[test]
@@ -287,6 +303,23 @@ fn each_model_id_appears_once_in_the_table() {
             seen.insert(model.value.as_str()),
             "{} appears more than once in antigravityModels.json",
             model.value
+        );
+    }
+}
+
+/// Switchboard turns the display names `agy` writes back into ids through this
+/// table, so two models sharing a label would make that lookup pick one of them.
+#[test]
+fn each_model_label_appears_once_in_the_table() {
+    let table = parsed_table();
+    let mut seen = BTreeSet::new();
+    let left_out = table.left_out.iter().map(|left_out| &left_out.model);
+    let retired = table.retired.iter().map(|retired| &retired.model);
+    for model in table.models.iter().chain(left_out).chain(retired) {
+        assert!(
+            seen.insert(model.label.as_str()),
+            "the label {} appears more than once in antigravityModels.json",
+            model.label
         );
     }
 }
@@ -358,7 +391,7 @@ fn live_antigravity_model_table_matches_the_cli_model_list() {
     let cli = cli_catalog(rows);
     let mut differences = differences(&table(), &cli);
     differences.extend(restored(&parsed_table().retired, &cli));
-    differences.extend(label_differences(&parsed_table().models, rows));
+    differences.extend(label_differences(parsed_table(), rows));
     assert!(
         differences.is_empty(),
         "desktop/src/lib/antigravityModels.json no longer matches agy's model list for the \
@@ -455,9 +488,8 @@ async fn dispatch_ack(
 }
 
 /// Dispatches every offered model at every level the table lists for it, and
-/// checks that the turn footer and the reopened history name the model by its
-/// picker label and level. This checks the labels and levels passed to the
-/// footer, while the CLI model-list test compares the labels independently.
+/// checks that the live turn and the reopened history name the model by its id
+/// and level, whichever of `agy`'s two model reports supplied them.
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
 #[serial_test::serial(antigravity)]
@@ -476,7 +508,7 @@ async fn live_antigravity_offered_models_dispatch_at_every_level() {
                 level.as_deref().unwrap_or("(no effort)")
             );
             let report = dispatch_ack(&adapter, &model.value, level.as_deref()).await;
-            let expected = Some((Some(model.label.clone()), level.clone()));
+            let expected = Some((Some(model.value.clone()), level.clone()));
             if !matches!(report.outcome, Some(TurnOutcome::Completed)) {
                 failures.push(format!("{pair}: the turn ended {:?}", report.outcome));
             }

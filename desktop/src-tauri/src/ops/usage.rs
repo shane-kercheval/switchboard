@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use switchboard_harness::CodexAccountUsage;
 use switchboard_harness::antigravity::account_usage::AntigravityAccountUsage;
+use switchboard_harness::antigravity::model_catalog::id_for_display_name;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -79,7 +80,8 @@ pub enum Scope {
 pub struct UsageWindowReport {
     pub key: String,
     pub scope: Scope,
-    /// The model or list of models this reserve or pool covers, when known.
+    /// The model id this reserve covers, or the comma-separated ids of a pool's
+    /// models, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// 0 to 1, used.
@@ -450,13 +452,12 @@ fn antigravity_report(
             .get("description")
             .and_then(Value::as_str)
             .and_then(|description| description.strip_prefix("Models within this group: "))
-            .filter(|list| !list.trim().is_empty());
+            .filter(|list| !list.trim().is_empty())
+            .map(pool_model_ids);
         if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
-            windows.extend(
-                buckets
-                    .iter()
-                    .filter_map(|bucket| antigravity_window(bucket, model, observed_at, now)),
-            );
+            windows.extend(buckets.iter().filter_map(|bucket| {
+                antigravity_window(bucket, model.as_deref(), observed_at, now)
+            }));
         }
     }
     Some(HarnessUsageReport {
@@ -466,6 +467,17 @@ fn antigravity_report(
         plan: None,
         windows,
     })
+}
+
+/// A pool's members as the ids `--model` takes, in `agy`'s order. `agy` lists
+/// them by display name, separated by `, `; a name the model table does not
+/// know is kept as written.
+fn pool_model_ids(names: &str) -> String {
+    names
+        .split(", ")
+        .map(|name| id_for_display_name(name.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn antigravity_window(

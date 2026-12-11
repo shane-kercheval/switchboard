@@ -55,7 +55,7 @@ test("hover reveals the completed Antigravity reply's exact model and effort", a
   seedTurns(agent.id, [
     {
       ...agentTurn({ id: "agent-1", agentId: agent.id, items: [textItem("ack")] }),
-      model: "Gemini 4 Neon",
+      model: "gemini-4-neon",
       effort: "high",
     },
   ]);

@@ -1,0 +1,36 @@
+# Retry only cancellations GitHub attributes to a runner shortage.
+# A real job failure blocks the retry because the rerun API would retry it too.
+name: rerun lost hygiene jobs
+
+on:
+  workflow_run:
+    workflows: [hygiene]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: rerun-lost-hygiene-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      # The workflow_run event sets github.sha to a default-branch commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Rerun lost hygiene jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: scripts/rerun-lost-hygiene-jobs.sh "$GITHUB_REPOSITORY" "$RUN_ID" "$RUN_ATTEMPT"

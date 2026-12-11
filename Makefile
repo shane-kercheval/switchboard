@@ -423,6 +423,7 @@ test-scripts:
 	bash scripts/stage-release-binary.test.sh
 	bash scripts/release-manifest.test.sh
 	bash scripts/check-release-request.test.sh
+	bash scripts/rerun-lost-hygiene-jobs.test.sh
 	bash scripts/publish-release.test.sh
 	bash scripts/check-latest-release.test.sh
 	bash scripts/check-launch.test.sh

@@ -1826,7 +1826,7 @@ describe("Sidebar agent-scoped event tolerance", () => {
     if (runtime === undefined) throw new Error("expected agent runtime");
     state.runtimes[agent.id] = {
       ...runtime,
-      meta: { model: "Gemini 4 Neon", harness_version: "1.5.24", inventory: {} },
+      meta: { model: "gemini-4-neon", harness_version: "1.5.24", inventory: {} },
     };
 
     render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });

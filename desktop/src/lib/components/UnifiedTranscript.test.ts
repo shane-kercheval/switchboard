@@ -3337,6 +3337,46 @@ describe("UnifiedTranscript hydration failures", () => {
     expect(screen.getByTestId("message-model")).toHaveTextContent("gpt-5.5 (high)");
   });
 
+  it("agent-turn footer names an Antigravity model by its display name, and keeps other ids", async () => {
+    const state = await loadState();
+    const antigravity: AgentRecord = {
+      ...CLAUDE_AGENT,
+      id: "00000000-0000-7000-8000-000000000ccc",
+      name: "carol",
+      harness: "antigravity",
+    };
+    const turn = (agentId: string, turnId: string, model: string) => ({
+      role: "agent" as const,
+      turn_id: turnId,
+      agent_id: agentId,
+      started_at: "2026-05-16T00:00:01Z",
+      status: "complete" as const,
+      items: [{ item_kind: "text" as const, kind: "text" as const, text: "hi" }],
+      model,
+      effort: "high",
+    });
+    state.transcripts[antigravity.id] = [
+      turn(antigravity.id, "agy-known", "gemini-4-neon"),
+      {
+        ...turn(antigravity.id, "agy-unknown", "gemini-5-preview"),
+        started_at: "2026-05-16T00:00:02Z",
+      },
+    ];
+    state.transcripts[CODEX_AGENT.id] = [
+      { ...turn(CODEX_AGENT.id, "codex", "gpt-6.2-sol"), started_at: "2026-05-16T00:00:03Z" },
+    ];
+
+    render(UnifiedTranscript, {
+      props: { projectId: PROJECT_ID, agents: [antigravity, CODEX_AGENT] },
+    });
+
+    expect(screen.getAllByTestId("message-model").map((el) => el.textContent?.trim())).toEqual([
+      "Gemini 4 Neon (high)",
+      "gemini-5-preview (high)",
+      "gpt-6.2-sol (high)",
+    ]);
+  });
+
   it("agent-turn footer shows a bare model when the turn carries no effort", async () => {
     const state = await loadState();
     // A Claude agent left on "Default": we pass no `--effort`, so nothing is

@@ -10,6 +10,11 @@
 /// (`opus`/`sonnet`/`haiku` — "latest of family", no maintenance); the
 /// per-turn transcript footer shows the resolved id.
 ///
+/// Each harness's models live in a JSON file beside this one
+/// (`claudeCodeModels.json`, `codexModels.json`, `antigravityModels.json`)
+/// because the MCP server lists the same models in its tool descriptions, so
+/// the pickers and those descriptions cannot disagree.
+///
 /// The picker gate (shown vs. note) lives in `harnessDisplay.ts`
 /// (`SUPPORTS_MODEL_SELECTION` / `SUPPORTS_EFFORT_SELECTION`); a harness with no
 /// capability has an empty list here and no default.
@@ -17,6 +22,8 @@
 import type { AgentSelection, AgentSelectionChanges, HarnessKind, Preferences } from "./types";
 import { HARNESS_DEFAULT_AGENT_NAME } from "./harnessDisplay";
 import antigravityModels from "./antigravityModels.json";
+import claudeCodeModels from "./claudeCodeModels.json";
+import codexModels from "./codexModels.json";
 
 /// One picker option: `value` is the alias/id submitted to the backend,
 /// `label` the friendlier display text.
@@ -53,22 +60,11 @@ const ANTIGRAVITY_NOT_OFFERED: readonly AntigravityModel[] = [
 /// Per-harness model options. Every harness has a real list — Antigravity's
 /// arrived with agy 1.1.19, which made `--model` a per-invocation flag.
 export const MODEL_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
-  claude_code: [
-    { label: "Fable", value: "fable" },
-    { label: "Opus", value: "opus" },
-    { label: "Sonnet", value: "sonnet" },
-    { label: "Haiku", value: "haiku" },
-  ],
+  claude_code: claudeCodeModels.models.map(({ label, value }) => ({ label, value })),
   /// Codex has no family aliases — `-m` takes an exact id and an agent stays on
   /// it — so the labels keep the generation: a bare `Sol` would read like
-  /// Claude's self-upgrading `Opus`. Which generations are offered, and why,
-  /// is recorded in `harness-behavior.md` §3.3.
-  codex: [
-    { label: "GPT-6.2 Astra", value: "gpt-6.2-astra" },
-    { label: "GPT-6.2 Sol", value: "gpt-6.2-sol" },
-    { label: "GPT-6.1 Terra", value: "gpt-6.1-terra" },
-    { label: "GPT-6 Luna", value: "gpt-6-luna" },
-  ],
+  /// Claude's self-upgrading `Opus`.
+  codex: codexModels.models.map(({ label, value }) => ({ label, value })),
   /// The `models` list of `antigravityModels.json`: the models `agy` lists
   /// that Switchboard offers. The file's `left_out` list holds the rest, and
   /// why each is left out; its `retired` list holds models `agy` no longer
@@ -78,10 +74,9 @@ export const MODEL_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
   /// with `--effort`, and the two-control shape is what matches every other
   /// harness here. Which levels each accepts lives in `effortOptionsFor`.
   ///
-  /// The labels are agy's display names without the level, which is also how
-  /// the turn footer names the model: `split_announced_model` splits agy's
-  /// announced `Gemini 4 Neon (XHigh)` into model `Gemini 4 Neon` and effort
-  /// `xhigh`.
+  /// The labels are agy's display names without the level. Switchboard holds
+  /// the ids, converting the display names agy writes, and the turn footer
+  /// shows a turn's model by its label through `modelLabel`.
   ///
   /// Fixed rather than fetched when the picker opens: `agy models` needs auth
   /// and network, which would give one harness's picker a spinner and a failure
@@ -127,6 +122,20 @@ export function claudeModelFamilyLabel(modelId: string): string {
   return modelId;
 }
 
+/// Display names for every effort level any harness accepts.
+const EFFORT_LABELS: Record<string, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+function effortOptions(levels: readonly string[]): SelectionOption[] {
+  return levels.map((value) => ({ label: EFFORT_LABELS[value] ?? value, value }));
+}
+
 /// Per-harness effort options offered by Switchboard. Codex also accepts `none`
 /// and `minimal` on some older models, but neither is offered: both are unused in
 /// practice and Codex's catalog lists neither for any model in the picker. Effort validity is additionally
@@ -135,27 +144,9 @@ export function claudeModelFamilyLabel(modelId: string): string {
 /// this map directly — an Antigravity model can have no effort axis at all (agy
 /// 1.1.19 offered two), and the helper is what hides the control for one.
 export const EFFORT_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
-  claude_code: [
-    { label: "Low", value: "low" },
-    { label: "Medium", value: "medium" },
-    { label: "High", value: "high" },
-    { label: "XHigh", value: "xhigh" },
-    { label: "Max", value: "max" },
-  ],
-  codex: [
-    { label: "Low", value: "low" },
-    { label: "Medium", value: "medium" },
-    { label: "High", value: "high" },
-    { label: "XHigh", value: "xhigh" },
-    { label: "Max", value: "max" },
-    { label: "Ultra", value: "ultra" },
-  ],
-  antigravity: [
-    { label: "Low", value: "low" },
-    { label: "Medium", value: "medium" },
-    { label: "High", value: "high" },
-    { label: "XHigh", value: "xhigh" },
-  ],
+  claude_code: effortOptions(claudeCodeModels.efforts),
+  codex: effortOptions(codexModels.efforts),
+  antigravity: effortOptions(["low", "medium", "high", "xhigh"]),
 };
 
 /// Antigravity effort levels **per model**, for the offered, left-out and

@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{JsonObject, MetaObject, Tool, ToolAnnotations};
@@ -30,6 +30,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use switchboard_core::{AgentId, HarnessKind, ProjectId, SendId};
+use switchboard_harness::antigravity::model_catalog;
+use switchboard_harness::model_list::{self, ModelOption};
 use switchboard_workflow::InputValue;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -157,6 +159,56 @@ account. A Claude reading is as old as the newest Claude reply anywhere in the a
 Antigravity readings can predate the turn that just finished. Each window's observed_at says. \
 Call get_usage to refresh Codex and Antigravity when eligible.";
 
+/// The model ids and efforts the window's pickers offer, for the descriptions
+/// of the tools that set them. Read from the files the pickers read, so the two
+/// cannot disagree; a value not listed still reaches the harness.
+fn known_models() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(known_models_text);
+    &TEXT
+}
+
+fn known_models_text() -> String {
+    let mut lines = vec!["Model ids and efforts the window offers:".to_owned()];
+    for (harness, list) in [
+        ("claude_code", model_list::claude_code()),
+        ("codex", model_list::codex()),
+    ] {
+        if let Ok(list) = list {
+            lines.push(format!(
+                "- {harness}: models {}; efforts {}.",
+                model_ids(&list.models),
+                list.efforts.join(", ")
+            ));
+        }
+    }
+    if let Ok(catalog) = model_catalog::catalog() {
+        let models: Vec<String> = catalog
+            .models
+            .iter()
+            .map(|model| {
+                let efforts = model
+                    .efforts
+                    .as_ref()
+                    .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
+                format!("{}: {efforts}", model.value)
+            })
+            .collect();
+        lines.push(format!(
+            "- antigravity, efforts per model: {}.",
+            models.join("; ")
+        ));
+    }
+    lines.join("\n")
+}
+
+fn model_ids(models: &[ModelOption]) -> String {
+    models
+        .iter()
+        .map(|model| model.value.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // --- the catalog ---------------------------------------------------------------
 
 macro_rules! tools {
@@ -280,7 +332,9 @@ tools! {
          used_fraction (0 to 1), resets_at, duration_minutes, observed_at, is_using_overage, \
          credits}, fields a reading lacks left out. scope is account (ordinary work on any model), \
          model (a reserve for one model or a set), or model_pool (ordinary allowance for the listed \
-         models). The model field names the models when known. A reserve's headroom is not the \
+         models). The model field holds model ids when known, comma-separated when there are \
+         several; an Antigravity model Switchboard's table lacks keeps the name agy reported, \
+         which may be a display name. A reserve's headroom is not the \
          ordinary allowance. ordinary_usage_allowed and \
          is_using_overage are observed facts, not permission to incur charges. Freshness: Claude \
          reports its limits only with a reply, so its reading is as old as the newest Claude \
@@ -395,7 +449,7 @@ tools! {
          the project as list_projects lists it but without status, with changed: false when it \
          was not archived.";
     CreateAgent = "create_agent" (CreateAgentArgs) [Additive, SetUp]
-        "Add an agent to a project. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
+        format!("Add an agent to a project. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
          inherit Settings. A blank string clears a field, which leaves that choice to the harness. \
          For Antigravity, clearing the model while effort remains returns invalid_argument. \
          Pass a blank effort too, since null \
@@ -408,11 +462,11 @@ tools! {
          models to the harness as given, without checking those values. The next turn can fail \
          with the harness's error. The returned record shows what was saved. list_agents shows \
          the quick choices, which do not restrict MCP. To change the selection later, use \
-         set_agent_model_and_effort.";
+         set_agent_model_and_effort.\n{}", known_models());
     RenameAgent = "rename_agent" (RenameAgentArgs) [Additive, SetUp]
         "Rename an agent. Its id does not change.";
     SetAgentModelAndEffort = "set_agent_model_and_effort" (SetAgentModelAndEffortArgs) [Additive, SetUp]
-        "Change the model, effort, or both for the agent's next turn. Omit a field to keep it, \
+        format!("Change the model, effort, or both for the agent's next turn. Omit a field to keep it, \
          or pass null or a blank string to clear it, which leaves that choice to the harness. \
          With neither field, it returns the current record and leaves the saved selection as it is. \
          For Antigravity, clearing the model while effort remains \
@@ -425,7 +479,7 @@ tools! {
          Claude Code, Codex, and unknown or retired Antigravity models to the harness as given, \
          without checking those values. The next turn can fail with the harness's error. The \
          returned record shows what was saved. list_agents shows the quick choices, which do \
-         not restrict MCP.";
+         not restrict MCP.\n{}", known_models());
     RemoveAgent = "remove_agent" (AgentArgs) [Acts, SetUp]
         "Remove an agent from its project for good: Switchboard's record of it goes, and its \
          card and conversation leave the window. Nothing brings it back; only the harness's own \
@@ -855,12 +909,14 @@ pub struct CreateAgentArgs {
     /// the project (case and `-`/`_` do not distinguish names).
     name: String,
     harness: HarnessArg,
-    /// The model in the harness's own naming. Omit or pass null to inherit
-    /// Settings, or pass a blank string to clear it.
+    /// A model id from this tool's description, or another the harness
+    /// accepts. Omit or pass null to inherit Settings, or pass a blank string
+    /// to clear it.
     #[serde(default)]
     model: Option<String>,
-    /// The effort in the harness's own naming. Omit or pass null to inherit
-    /// Settings, or pass a blank string to clear it.
+    /// An effort from this tool's description, or another the harness
+    /// accepts. Omit or pass null to inherit Settings, or pass a blank string
+    /// to clear it.
     #[serde(default)]
     effort: Option<String>,
 }
@@ -885,13 +941,13 @@ pub struct SetAgentModelAndEffortArgs {
     project_id: ProjectId,
     #[schemars(with = "String")]
     agent_id: AgentId,
-    /// The model in the harness's own naming. Omit to keep it, or pass null
-    /// or a blank string to clear it.
+    /// A model id from this tool's description, or another the harness
+    /// accepts. Omit to keep it, or pass null or a blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     model: SelectionChange,
-    /// The effort in the harness's own naming. Omit to keep it, or pass null
-    /// or a blank string to clear it.
+    /// An effort from this tool's description, or another the harness
+    /// accepts. Omit to keep it, or pass null or a blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     effort: SelectionChange,

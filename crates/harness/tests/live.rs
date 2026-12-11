@@ -11,6 +11,7 @@ use std::path::Path;
 use futures::StreamExt;
 use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
+use switchboard_harness::antigravity::model_catalog;
 use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
 use switchboard_harness::antigravity::paths as agy_paths;
 use switchboard_harness::{
@@ -3773,6 +3774,7 @@ async fn live_antigravity_reads_account_usage() {
         !usage.groups.is_empty(),
         "the subscription must report a pool"
     );
+    let catalog = model_catalog::catalog().expect("antigravityModels.json parses");
     for group in &usage.groups {
         assert!(
             group["name"]
@@ -3783,6 +3785,17 @@ async fn live_antigravity_reads_account_usage() {
             .as_str()
             .and_then(|description| description.strip_prefix("Models within this group: "));
         assert!(membership.is_some_and(|models| !models.trim().is_empty()));
+        for name in membership.unwrap_or_default().split(", ") {
+            let name = name.trim();
+            assert!(
+                catalog.id_for_label(name).is_some(),
+                "agy usage names the model {name:?}, which matches no label in \
+                 desktop/src/lib/antigravityModels.json, so get_usage reports it by that name \
+                 instead of an id. If `agy models` lists a model by this name, add it to the \
+                 table's `models` or `left_out`. Otherwise the table cannot hold the name: record \
+                 the finding in docs/harness-behavior.md and narrow this check."
+            );
+        }
         let buckets = group["buckets"]
             .as_array()
             .expect("a pool must carry buckets");
@@ -3804,14 +3817,22 @@ async fn live_antigravity_reads_account_usage() {
                     .as_f64()
                     .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
             );
-            let reset = bucket["reset_time"]
-                .as_str()
-                .expect("reset_time must be a string");
-            assert!(
-                matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
-                    && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
-                "reset_time must be RFC 3339 with a T separator"
-            );
+            // agy omits reset_time from a pool's 5-hour window, which it marks
+            // `disabled: true`, while the pool's weekly limit is used up.
+            match bucket.get("reset_time") {
+                Some(reset) => {
+                    let reset = reset.as_str().expect("reset_time must be a string");
+                    assert!(
+                        matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
+                            && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
+                        "reset_time must be RFC 3339 with a T separator"
+                    );
+                }
+                None => assert!(
+                    bucket["disabled"].as_bool() == Some(true),
+                    "reset_time may be missing only from a window agy marks disabled"
+                ),
+            }
         }
     }
     let stored = serde_json::to_value(usage).unwrap();
@@ -5825,10 +5846,10 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
     )
     .await;
     let (m1, _) = turn_end_model_effort(&events1).expect("turn 1 TurnEnd");
-    assert!(
-        m1.as_deref()
-            .is_some_and(|m| m.contains("Gemini 4 Hydrogen")),
-        "turn 1 per-turn model = Gemini 4 Hydrogen; got {m1:?}"
+    assert_eq!(
+        m1.as_deref(),
+        Some("gemini-4-hydrogen"),
+        "turn 1 per-turn model"
     );
     let conversation_id = antigravity_capture(&events1).expect("captured conversation id");
 
@@ -5850,9 +5871,10 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
     )
     .await;
     let (m2, _) = turn_end_model_effort(&events2).expect("turn 2 TurnEnd");
-    assert!(
-        m2.as_deref().is_some_and(|m| m.contains("Gemini 4 Neon")),
-        "turn 2 per-turn model = Gemini 4 Neon; got {m2:?}"
+    assert_eq!(
+        m2.as_deref(),
+        Some("gemini-4-neon"),
+        "turn 2 per-turn model"
     );
 
     // The reopened transcript reports the model each turn ran on.
@@ -5860,19 +5882,15 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
         load_antigravity_transcript(&home_dir(), cwd.path(), Some(conversation_id), agent_id)
             .expect("hydrate");
     let models = hydrated_turn_models(&hydrated);
-    assert!(
-        models
-            .first()
-            .and_then(Option::as_deref)
-            .is_some_and(|m| m.contains("Gemini 4 Hydrogen")),
-        "hydrated turn 1 = Gemini 4 Hydrogen; got {models:?}"
+    assert_eq!(
+        models.first().and_then(Option::as_deref),
+        Some("gemini-4-hydrogen"),
+        "hydrated turn 1; got {models:?}"
     );
-    assert!(
-        models
-            .last()
-            .and_then(Option::as_deref)
-            .is_some_and(|m| m.contains("Gemini 4 Neon")),
-        "hydrated last turn = Gemini 4 Neon; got {models:?}"
+    assert_eq!(
+        models.last().and_then(Option::as_deref),
+        Some("gemini-4-neon"),
+        "hydrated last turn; got {models:?}"
     );
 }
 

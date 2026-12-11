@@ -70,6 +70,7 @@
   import { agentCopy } from "$lib/agentCopy.svelte";
   import { shortcut } from "$lib/platform";
   import { HARNESS_COLOR } from "$lib/harnessDisplay";
+  import { modelLabel } from "$lib/agentSelection";
   import Badge from "$lib/components/ui/Badge.svelte";
   import AgentMessageBody from "$lib/components/AgentMessageBody.svelte";
   import FindingsCard from "$lib/components/FindingsCard.svelte";
@@ -762,8 +763,15 @@
 
   /// Show the model only for a completed turn without a journal outcome marker,
   /// because the marker determines whether the turn was cancelled or failed.
+  /// An Antigravity turn carries the model's id, which `agy` users know by its
+  /// display name; the other harnesses' footers show the id they reported.
   function modelOf(turn: AgentTurn): string | undefined {
-    return turn.status === "complete" && !hasOutcomeFor(turn) ? turn.model : undefined;
+    if (turn.status !== "complete" || hasOutcomeFor(turn) || turn.model === undefined) {
+      return undefined;
+    }
+    return agentById[turn.agent_id]?.harness === "antigravity"
+      ? modelLabel("antigravity", turn.model)
+      : turn.model;
   }
 
   /// Show effort only for a completed turn without a journal outcome marker.

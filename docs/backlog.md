@@ -238,3 +238,23 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 
 - `build_oauth_client` in `crates/prompts/src/service.rs`, and `load_sync` and `clear_sync` in `crates/prompts/src/oauth.rs`.
 - `AuthorizationManager::initialize_from_store` in rmcp 3.13.0, `src/transport/auth.rs`.
+
+## The Antigravity picker keeps its own list of effort levels
+
+**What a user would get.** When Google gives an Antigravity model a new effort level, such as `max`, every picker offers it as soon as a maintainer adds it to the model table, `desktop/src/lib/antigravityModels.json`. Today the maintainer also has to edit the window's own list. Users see no difference.
+
+**What we know.** Read from source on 2026-12-10.
+
+- `EFFORT_OPTIONS.antigravity` in `desktop/src/lib/agentSelection.ts` is the hardcoded list `["low", "medium", "high", "xhigh"]`. `effortSupportFor` filters each model's levels from the table through it, and `AgentSelectionEditor.svelte` offers it as the effort quick choices for every Antigravity model.
+- `ANTIGRAVITY_LEVEL_ORDER` in the same file ranks the levels, `max` included, for the fallback level `resolveModelChange` picks when a new model does not take the agent's effort. A level missing from that ranking can appear in the picker but is never picked as a fallback.
+- The Rust side reads the levels from the table, and `EFFORT_LEVELS` in `crates/harness/src/antigravity/mod.rs` already includes `max`. So a level added only to the table would reach the MCP tool descriptions and be accepted over MCP while the picker hides it.
+- In `desktop/src/lib/agentSelection.test.ts`, "offers every effort level the model table lists, for offered, left-out and retired models" fails when a table level is missing from the window's list, and "offers XHigh only to models that take it" pins the four-level list. A mismatch therefore fails `make test` and cannot ship.
+
+**Why it waits.** No wrong list can ship, so the cost today is one extra edit that a failing test names. The fix changes how three picker paths build their options, which was outside the change that made the MCP tools list model ids and moved the Claude Code and Codex lists into JSON files.
+
+**A candidate approach.** This is recorded, not decided. One option is to read a known model's levels from its own table entry instead of filtering them through a global list, and to build the quick choices from the levels of the current models (`models` and `left_out`), so a level that only a retired model takes is not offered. Keep the ranking separate from `EFFORT_LABELS`, which holds display names only. Tests would show that `max` can be selected and is picked as a fallback.
+
+**Where the detail is.**
+
+- `EFFORT_OPTIONS`, `effortSupportFor`, `ANTIGRAVITY_LEVEL_ORDER` and `resolveModelChange` in `desktop/src/lib/agentSelection.ts`, and `AgentSelectionEditor.svelte`.
+- The two tests named above, in `desktop/src/lib/agentSelection.test.ts`.

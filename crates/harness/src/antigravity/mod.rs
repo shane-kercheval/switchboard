@@ -1687,7 +1687,8 @@ impl TurnModel {
 /// `Model Selection` from None to Gemini 3.5 Flash (High). ...".
 ///
 /// The envelope appears only when the selection changes, including the first
-/// selection. Rewording or localization can leave the fallback unknown.
+/// selection. Rewording or localization can leave the fallback unknown. The
+/// announced display name becomes its id where the model table knows it.
 fn extract_model_from_record(rec: &TranscriptRecord) -> Option<ModelAndEffort> {
     if rec.record_type != "USER_INPUT" {
         return None;
@@ -1710,7 +1711,8 @@ fn extract_model_from_record(rec: &TranscriptRecord) -> Option<ModelAndEffort> {
     if raw.is_empty() || raw.eq_ignore_ascii_case("None") {
         return None;
     }
-    Some(split_announced_model(raw))
+    let (name, effort) = split_announced_model(raw);
+    Some((model_catalog::id_for_display_name(&name).to_owned(), effort))
 }
 
 /// Split an announced display name into its model and, where the parenthetical
@@ -3232,8 +3234,37 @@ printf 'Warning: conversation "x" not found.\nError: boom\n' >&2; : > "$1"; exec
         .unwrap();
         assert_eq!(
             extract_model_from_record(&rec),
-            Some(("Gemini 4 Hydrogen".to_owned(), Some("xhigh".to_owned())))
+            Some(("gemini-4-hydrogen".to_owned(), Some("xhigh".to_owned())))
         );
+    }
+
+    #[test]
+    fn announced_display_names_the_table_knows_become_ids() {
+        for (announced, id, effort) in [
+            ("Gemini 4 Carbon (Low)", "gemini-4-carbon", Some("low")),
+            ("Orchestrator (Neon)", "gemini-pro-orchestrator-neon", None),
+            ("Claude Opus 5.5 (High)", "claude-opus-5-5", Some("high")),
+            (
+                "Gemini 3.8 Flash (Medium)",
+                "gemini-3.8-flash",
+                Some("medium"),
+            ),
+            ("Gemini 3.5 Flash (High)", "Gemini 3.5 Flash", Some("high")),
+        ] {
+            let rec: TranscriptRecord = serde_json::from_value(serde_json::json!({
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": format!(
+                    "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to {announced}. Done.</USER_SETTINGS_CHANGE>"
+                ),
+            }))
+            .unwrap();
+            assert_eq!(
+                extract_model_from_record(&rec),
+                Some((id.to_owned(), effort.map(str::to_owned))),
+                "{announced}"
+            );
+        }
     }
 
     #[test]

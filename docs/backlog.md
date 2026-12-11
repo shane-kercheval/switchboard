@@ -239,15 +239,19 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - `build_oauth_client` in `crates/prompts/src/service.rs`, and `load_sync` and `clear_sync` in `crates/prompts/src/oauth.rs`.
 - `AuthorizationManager::initialize_from_store` in rmcp 3.13.0, `src/transport/auth.rs`.
 
-## Some MCP tools can send nothing for 60 seconds, and a client without a session drops them
+## A client without a session drops MCP calls silent for 60 seconds, until rmcp ships rust-sdk#1421
 
-**What a user would get.** An orchestrating agent connected to Switchboard's MCP server without a session, as Claude Code connects, gets an answer from every tool, never a dropped call, while an agent in the project is slow to start a turn or a filesystem the tool reads is slow to answer.
+**What a user would get.** An orchestrating agent connected to Switchboard's MCP server without a session, as Claude Code connects, gets an answer from every tool, never a dropped call, while an agent in the project is slow to start a turn or a filesystem the tool reads is slow to answer. Switchboard also drops the code it carries only to work around `rmcp`.
 
 **What we know.**
 
-- A client that connects on protocol 2026-07-28 has no session, and `rmcp` sends such a call's HTTP status only with the call's first message. Claude Code drops a request whose status has not arrived after 60 seconds, so it drops any call that sends nothing for its first 60 seconds. Measured with Claude Code 2.1.337 on 2026-12-10. A client with a session, such as Codex 0.174.0, receives the status at once and is not affected.
-- When the client sent a progress token, the waits and the two listings, `list_projects` and `list_agents`, run under a wait budget that sends a progress notification 5 seconds into the call and every 60 seconds after, for up to an hour. At the hour a wait returns what it has, and a listing ends with an error saying it changed nothing. Without a token there is no progress to send: a wait returns what it has at 50 seconds, and a listing runs to its end, because Claude Desktop's Chat mode sends no token and still accepts a result after 72 seconds.
-- These tools have no such budget. What can make each one take longer than 60 seconds, read from the code on 2026-12-10 and not measured:
+- A client that connects on protocol 2026-07-28 has no session, and `rmcp` 3.13.0 sends such a call's HTTP status and headers only with the call's first message (`serve_negotiated_request_directly` in `src/transport/streamable_http_server/tower.rs`). It waits so that it can choose the status the 2026-07-28 spec requires for some errors, 400 or 404, and until then it sends nothing, not even its SSE keep-alive comments. Claude Code drops a request whose status has not arrived after 60 seconds. Measured with Claude Code 2.1.337 on 2026-12-10. A client with a session, such as Codex 0.174.0, receives the status at once and is not affected.
+- [rust-sdk#1421](https://github.com/modelcontextprotocol/rust-sdk/pull/1421), open since 2026-11-01, fixes this in `rmcp`: a call still silent after one keep-alive interval gets `200` with an SSE stream, then keep-alive comments. Switchboard sets that interval to 15 seconds (`SSE_PING` in `mcp/server.rs`), so with the fix every call gets its status at 15 seconds. On 2026-12-11 it was not merged and not in the pending 3.14.0 release.
+- Until then, Switchboard makes `rmcp` send the status early, for calls whose client sent a progress token:
+  - A wait sends its first progress notification 5 seconds into the call (`FIRST_PROGRESS_AFTER` in `ops/wait.rs`), then one every 60 seconds, for up to an hour.
+  - `list_projects` and `list_agents` run under the same budget (`listing` in `mcp/tools.rs`), and a listing still running at the hour ends with `ListingTimedOut`, an error saying it changed nothing.
+  - Without a token there is no progress to send: a wait returns what it has at 50 seconds, and a listing runs to its end, because Claude Desktop's Chat mode sends no token and still accepts a result after 72 seconds.
+- These tools have no such budget, so until the fix ships, a call to one of them that sends nothing for 60 seconds is dropped. What can make each one take longer than 60 seconds, read from the code on 2026-12-10 and not measured:
   - `archive_project` runs the busy check `list_projects` runs (`project_is_busy` in `ops/read.rs`), which asks the actor of each agent in the project whether the agent has work. An actor answers no check while it is starting a turn, so the check waits until the turn has started.
   - `remove_agent` asks the agent's actor whether it would accept a send (`accepts_now`), which waits the same way, and then waits for the actor to shut down (`remove_agent_impl`).
   - `read_workflow_run` can ask an agent's actor which recipients are unfinished, for each send in the run whose state is no longer held in memory (`current_send` and `journal_fallback` in `ops/send.rs`), and that question waits the same way.
@@ -256,14 +260,21 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - `list_projects` calls `is_dir()` on each project's working directory (`list_projects_impl` in `commands.rs`), and `list_agents` reads the project's agent registry from the store (`list_project_agents_readonly_impl`, called from `ops/read.rs`). Both run synchronously, before the listing's first progress notification can be sent, so a stalled filesystem, such as a disconnected network mount holding a working directory, blocks the call with no progress. Read from the code, not measured.
 - Each step of a real turn start has its own bound, such as 10 seconds for `codex --version`, so an actor that does not answer for 60 seconds has not been observed. The listings' case was reproduced only with a test adapter that holds the turn start open (`holding_dispatch`).
 
-**Why it waits.** Ending these tools at a deadline is not safe the way it is for a listing. A timeout partway through `archive_project` or `remove_agent` can leave the change made or half made, so the error cannot say the call changed nothing, and each needs its own design for what a timeout means. No real call to these tools has been seen to take 60 seconds.
+**Why it waits.** The fix belongs in `rmcp`, and rust-sdk#1421 makes it for every tool at once. Covering the tools above from Switchboard would need a design for each: a timeout partway through `archive_project` or `remove_agent` can leave the change made or half made, so the error cannot say the call changed nothing. No real call to these tools has been seen to take 60 seconds.
 
-**A candidate approach.** This is recorded, not decided. One option is to run each tool's read-only first step, such as the busy check, under the listings' budget, so a timeout there changes nothing and says so, and to send progress without a deadline during the step that changes state. The read tools could take the listings' budget whole.
+**When rust-sdk#1421 ships.** Upgrade `rmcp` to the first release that contains it, then:
+
+1. Remove `FIRST_PROGRESS_AFTER` and its tests, so a wait sends its first progress notification 60 seconds in.
+2. Remove the listings' budget (`listing` in `mcp/tools.rs`) and the `ListingTimedOut` error with its error code and tests, so a listing runs to its end for every client.
+3. Keep a wait's progress every 60 seconds. Claude Code abandons a call that sends no progress for 300 seconds, whether or not the call's status has arrived.
+4. Run `make test-live-claude`. The 65-second `wait_send` in `live_claude_client_*` must still return its result, which shows that the status at 15 seconds and the keep-alive comments keep Claude Code from dropping the call.
+5. Delete this entry, and add the result to "Later observations" in `docs/research/mcp-client-behavior.md`.
 
 **Where the detail is.**
 
 - `docs/research/mcp-client-behavior.md`, the 2026-12-10 entry under "Later observations", for Claude Code's 60-second limit and how it was measured.
-- `CallContext::listing` in `desktop/src-tauri/src/mcp/tools.rs` and `WaitBudget` in `desktop/src-tauri/src/ops/wait.rs`, for the budget the listings run under.
+- [rust-sdk#1421](https://github.com/modelcontextprotocol/rust-sdk/pull/1421) and its reviews, for the fix and its one cost: an error a handler returns after the keep-alive interval arrives in a `200` response instead of a 400 or 404.
+- `CallContext::listing` in `desktop/src-tauri/src/mcp/tools.rs` and `WaitBudget` in `desktop/src-tauri/src/ops/wait.rs`, for the budget the listings and waits run under.
 
 ## The Antigravity picker keeps its own list of effort levels
 

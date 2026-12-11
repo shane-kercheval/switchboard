@@ -27494,6 +27494,27 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         std::fs::write(dir.join(format!("{stem}.yaml")), yaml).unwrap();
     }
 
+    /// How many `name` events the emitter holds, once it holds at least one.
+    /// For an event a task on Tauri's runtime emits, which can arrive after the
+    /// test's own await returns. Panics after two seconds without one.
+    async fn count_once_emitted(emitter: &RecordingEmitter, name: &str) -> usize {
+        let count = || {
+            emitter
+                .snapshot()
+                .iter()
+                .filter(|(event, _)| event == name)
+                .count()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {name} event within two seconds"));
+        count()
+    }
+
     /// Write a local prompt `.md` into the state's prompt dir (`<tmp>/prompts`).
     fn seed_prompt(tmp: &TempDir, name: &str, frontmatter_args: &str, body: &str) {
         let header = format!("---\nname: {name}\ndescription: d\n{frontmatter_args}---\n");
@@ -28870,14 +28891,13 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         assert!(snapshot.get("tiddly", "review").is_none());
         assert!(snapshot.get("healthy", "review").is_some());
         assert_eq!(server.calls.load(Ordering::SeqCst), 5);
+        // The removal's sync runs on Tauri's runtime; when it takes the lock
+        // before the stale sync retries, it publishes and notifies after
+        // `stale_sync` has returned.
         assert_eq!(
-            emitter
-                .snapshot()
-                .iter()
-                .filter(|(name, _)| name == PROMPTS_SYNCED_EVENT)
-                .count(),
+            count_once_emitted(&emitter, PROMPTS_SYNCED_EVENT).await,
             1,
-            "the in-flight owner settles the latest revision; the queued mutation sync coalesces"
+            "the stale sync and the removal's sync notify once between them"
         );
     }
 

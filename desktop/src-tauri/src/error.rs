@@ -771,6 +771,13 @@ pub enum AppError {
     #[error("{what} did not finish within the wait budget; nothing was sent — try again")]
     TimedOut { what: &'static str },
 
+    /// A listing ran out of its call's wait budget on its busy checks: an
+    /// agent starting a turn answers them only once the turn has started.
+    #[error(
+        "{tool} did not finish within {seconds} seconds, waiting for an agent that is starting a turn to say whether it is busy; the listing changed nothing, so call it again"
+    )]
+    ListingTimedOut { tool: &'static str, seconds: u64 },
+
     /// A fan-out under `refuse` found these recipients busy up front, so the
     /// whole send was refused and nothing was dispatched. Names rather than
     /// ids because the message is what the caller reads; the ids are in the

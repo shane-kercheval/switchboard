@@ -5,16 +5,18 @@
 //! `docs/research/mcp-client-behavior.md`: Claude Desktop through `mcp-remote`
 //! sends no progress token and cancels any call at 60 seconds, so a wait that
 //! cannot be kept alive is capped at 50; Claude Code aborts a call silent for
-//! 300 seconds, so a wait that can be kept alive fires its progress hook every
-//! 60; Claude Code in a terminal backgrounds a long call and delivers its
-//! result into the session, so long waits are the intended use there. The limits key on whether the caller can
-//! be kept alive (the tool layer sets it when the client sent a progress
-//! token), never on the client's name.
+//! 300 seconds, so a wait that can be kept alive fires its progress hook
+//! [`FIRST_PROGRESS_AFTER`] into the call and every 60 seconds after; Claude
+//! Code in a terminal backgrounds a long call and delivers its result into the
+//! session, so long waits are the intended use there. The limits key on whether the caller can be kept alive (the
+//! tool layer sets it when the client sent a progress token), never on the
+//! client's name.
 //!
-//! Every wait also takes a cancellation signal, because `rmcp` does not cancel
-//! a tool call when its client hangs up: the server's shutdown fires it, so
-//! turning agent access off ends every wait early. A client that cancels its
-//! own call ends the wait too, because the MCP server then drops the call.
+//! Every wait also takes a cancellation signal, because on a session `rmcp`
+//! does not cancel a tool call when its client hangs up: the server's
+//! shutdown fires it, so turning agent access off ends every wait early. A
+//! client that cancels its own call ends the wait too, because the MCP
+//! server then drops the call.
 //!
 //! **One driver, one deadline, one progress schedule.** The deadline is fixed
 //! when the budget is created, which is when the call starts, and every
@@ -27,6 +29,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -38,7 +41,12 @@ pub const DEFAULT_WAIT: Duration = Duration::from_secs(50);
 pub const MAX_WAIT_WITHOUT_KEEPALIVE: Duration = Duration::from_secs(50);
 /// The most a wait may run when progress notifications keep the client alive.
 pub const MAX_WAIT_WITH_KEEPALIVE: Duration = Duration::from_hours(1);
-/// How often a kept-alive wait fires its progress hook.
+/// When a kept-alive call fires its first progress hook. Early, because `rmcp`
+/// sends a sessionless call's HTTP status only with its first message and
+/// Claude Code drops a request still without one after 60 seconds; not at
+/// once, so a call that finishes in a few seconds sends no notification.
+pub const FIRST_PROGRESS_AFTER: Duration = Duration::from_secs(5);
+/// How often a kept-alive wait fires its progress hook after the first.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_mins(1);
 /// How far past the deadline the call's finishing steps may run, all together.
 /// A deadline fixed at the call's start has already passed when the final
@@ -50,7 +58,10 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_mins(1);
 /// 60-second cancel of Claude Desktop through `mcp-remote`.
 pub const FINAL_OBSERVATION_GRACE: Duration = Duration::from_secs(5);
 
-pub type ProgressHook = Arc<dyn Fn() + Send + Sync>;
+/// Sends one progress notification. The wait awaits it before going on, so a
+/// notification reaches the client before the call's result, unless the
+/// deadline or the stop ends its send first.
+pub type ProgressHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// How long a blocking operation may run, whether its caller can be kept
 /// alive, what ends it early, and what it does every minute while it runs.
@@ -70,14 +81,14 @@ pub struct WaitBudget {
     /// Held only for the instant it takes to check and advance it, so phases
     /// that overlap never wait on each other, and a tick is claimed by exactly
     /// one of them.
-    next_progress: Arc<Mutex<Option<tokio::time::Instant>>>,
+    next_progress: Arc<Mutex<tokio::time::Instant>>,
 }
 
 impl WaitBudget {
     /// `timeout_seconds` as the caller gave it (`None` for the default), and
     /// whether the caller can be kept alive. The effective limit is clamped
     /// here, so a caller asking for more than it can survive gets a shorter
-    /// wait, never a failure. The deadline starts now.
+    /// wait, never a failure. The deadline and the progress schedule start now.
     #[must_use]
     pub fn new(timeout_seconds: Option<u64>, can_keep_alive: bool) -> Self {
         let requested = timeout_seconds.map_or(DEFAULT_WAIT, Duration::from_secs);
@@ -87,13 +98,14 @@ impl WaitBudget {
             MAX_WAIT_WITHOUT_KEEPALIVE
         };
         let effective = requested.min(cap);
+        let now = tokio::time::Instant::now();
         Self {
-            deadline: tokio::time::Instant::now() + effective,
+            deadline: now + effective,
             requested,
             effective,
             cancel: CancellationToken::new(),
             on_progress: None,
-            next_progress: Arc::new(Mutex::new(None)),
+            next_progress: Arc::new(Mutex::new(now + FIRST_PROGRESS_AFTER)),
         }
     }
 
@@ -160,29 +172,34 @@ impl WaitBudget {
     ) -> Outcome<T> {
         loop {
             let due = self.next_progress_due();
-            tokio::select! {
+            let ticked = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Outcome::Cancelled,
                 () = tokio::time::sleep_until(deadline) => return Outcome::Timeout,
-                () = sleep_until_due(due) => {
-                    if let Some(due) = due
-                        && self.claim_progress_tick(due)
-                        && let Some(hook) = &self.on_progress
-                    {
-                        hook();
-                    }
-                }
+                () = sleep_until_due(due) => due,
                 value = &mut fut => return Outcome::Done(value),
+            };
+            if let Some(due) = ticked
+                && self.claim_progress_tick(due)
+                && let Some(hook) = &self.on_progress
+            {
+                // A client that stops reading fills `rmcp`'s channel and the
+                // send never completes, so it is held to the phase's deadline.
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Outcome::Cancelled,
+                    () = tokio::time::sleep_until(deadline) => return Outcome::Timeout,
+                    () = hook() => {}
+                }
             }
         }
     }
 
-    /// When the next progress notification is due, starting the schedule on
-    /// first use; `None` when the call has no progress hook.
+    /// When the next progress notification is due; `None` when the call has
+    /// no progress hook.
     fn next_progress_due(&self) -> Option<tokio::time::Instant> {
         self.on_progress.as_ref()?;
-        let mut next = lock(&self.next_progress);
-        Some(*next.get_or_insert_with(|| tokio::time::Instant::now() + PROGRESS_INTERVAL))
+        Some(*lock(&self.next_progress))
     }
 
     /// Claim the tick due at `due`, if no overlapping phase has: advance the
@@ -191,7 +208,7 @@ impl WaitBudget {
     /// this caller claimed it and so should fire the hook.
     fn claim_progress_tick(&self, due: tokio::time::Instant) -> bool {
         let mut next = lock(&self.next_progress);
-        if *next != Some(due) {
+        if *next != due {
             return false;
         }
         let now = tokio::time::Instant::now();
@@ -199,7 +216,7 @@ impl WaitBudget {
         if following <= now {
             following = now + PROGRESS_INTERVAL;
         }
-        *next = Some(following);
+        *next = following;
         true
     }
 }
@@ -277,6 +294,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures::FutureExt as _;
+
     use super::*;
 
     fn never() -> watch::Receiver<u64> {
@@ -319,13 +338,94 @@ mod tests {
         let counter = Arc::clone(&ticks);
         let budget = WaitBudget::new(Some(100_000), true).with_progress(Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(()).boxed()
         }));
         assert_eq!(budget.effective_timeout(), MAX_WAIT_WITH_KEEPALIVE);
         let started = tokio::time::Instant::now();
         wait_until(&budget, never(), || async { Observed::NotYet(()) }, || ()).await;
         assert_eq!(started.elapsed(), MAX_WAIT_WITH_KEEPALIVE);
-        let fired = ticks.load(Ordering::SeqCst);
-        assert!((59..=60).contains(&fired), "progress fired {fired} times");
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            60,
+            "one five seconds in, then one a minute"
+        );
+    }
+
+    /// A tick due as the wait ends fires during its final observation; the
+    /// wait returns only once that notification is sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_returns_only_after_its_progress_notifications_are_sent() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (firing, sending) = (Arc::clone(&fired), Arc::clone(&sent));
+        let budget = WaitBudget::new(Some(65), true).with_progress(Arc::new(move || {
+            firing.fetch_add(1, Ordering::SeqCst);
+            let sending = Arc::clone(&sending);
+            async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sending.fetch_add(1, Ordering::SeqCst);
+            }
+            .boxed()
+        }));
+        wait_until(&budget, never(), || async { Observed::NotYet(()) }, || ()).await;
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            2,
+            "one five seconds in and one at the deadline"
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+    }
+
+    /// A hook whose send never completes, as when a client stops reading and
+    /// `rmcp`'s channel fills.
+    fn stuck_send() -> ProgressHook {
+        Arc::new(|| futures::future::pending().boxed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_progress_send_that_never_completes_ends_at_the_deadline() {
+        let budget = WaitBudget::new(Some(30), true).with_progress(stuck_send());
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_hours(2),
+            budget.run(std::future::pending::<()>()),
+        )
+        .await
+        .expect("the phase outlived its deadline");
+        assert!(matches!(outcome, Outcome::Timeout));
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_while_a_progress_send_is_pending_ends_the_phase() {
+        let cancel = CancellationToken::new();
+        let budget = WaitBudget::new(Some(3_600), true)
+            .with_cancel(cancel.clone())
+            .with_progress(stuck_send());
+        let cancelled_at = FIRST_PROGRESS_AFTER + Duration::from_secs(10);
+        tokio::spawn(async move {
+            tokio::time::sleep(cancelled_at).await;
+            cancel.cancel();
+        });
+        let started = tokio::time::Instant::now();
+        let outcome = budget.run(std::future::pending::<()>()).await;
+        assert!(matches!(outcome, Outcome::Cancelled));
+        assert_eq!(started.elapsed(), cancelled_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_alive_call_that_finishes_within_seconds_fires_no_progress() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let budget = WaitBudget::new(Some(3_600), true).with_progress(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(()).boxed()
+        }));
+        let outcome = budget
+            .run(tokio::time::sleep(FIRST_PROGRESS_AFTER / 2))
+            .await;
+        assert!(matches!(outcome, Outcome::Done(())));
+        assert_eq!(ticks.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -371,6 +471,7 @@ mod tests {
         let counter = Arc::clone(&ticks);
         let budget = WaitBudget::new(Some(300), true).with_progress(Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(()).boxed()
         }));
         let other = budget.clone();
         let started = tokio::time::Instant::now();
@@ -387,8 +488,8 @@ mod tests {
         );
         assert_eq!(
             ticks.load(Ordering::SeqCst),
-            4,
-            "one notification per minute for the call, not one per phase"
+            5,
+            "one notification five seconds in and one per minute after for the call, not one per phase"
         );
     }
 
@@ -398,6 +499,7 @@ mod tests {
         let counter = Arc::clone(&ticks);
         let budget = WaitBudget::new(Some(3_600), true).with_progress(Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(()).boxed()
         }));
         let _ = budget
             .run(tokio::time::sleep(Duration::from_secs(10)))
@@ -407,8 +509,8 @@ mod tests {
         let _ = budget.run(tokio::time::sleep(Duration::from_secs(1))).await;
         assert_eq!(
             ticks.load(Ordering::SeqCst),
-            1,
-            "the missed ticks are skipped; the overdue one fires once"
+            2,
+            "one five seconds in; the missed ticks are skipped and the overdue one fires once"
         );
     }
 

@@ -1,18 +1,19 @@
 //! The server end to end, in process: a real listener on an ephemeral port
 //! over a mock-harness `AppState`, driven by `rmcp`'s own client, and by raw
 //! HTTP where a test needs a request that client never sends (no progress
-//! token, a browser's `Origin`, a wrong `Host`).
+//! token, a browser's `Origin`, a wrong `Host`, a client on protocol
+//! 2026-07-28 without a session).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rmcp::model::{CallToolRequestParams, ProgressNotificationParam};
+use rmcp::model::{CallToolRequestParams, ProgressNotificationParam, ProtocolVersion};
 use rmcp::service::{NotificationContext, RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::{ClientHandler, ServiceExt};
+use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt as _, ServiceExt};
 use serde_json::{Value, json};
 use switchboard_core::{
     AgentId, AgentRecord, AgentSelection, HarnessKind, Project, ProjectId, SendId,
@@ -26,7 +27,7 @@ use crate::ops::change::{SelectionChange, SelectionChanges};
 use crate::ops::ledger::{SendStatus, whole_seconds};
 use crate::ops::send::{Body, OnBusyPolicy, SendRequest};
 use crate::ops::test_support::{Script, TestEnv, await_turn_running};
-use crate::ops::wait::WaitBudget;
+use crate::ops::wait::{FIRST_PROGRESS_AFTER, WaitBudget};
 use crate::state::TestSeam;
 
 use super::server::{self, Listener};
@@ -61,6 +62,43 @@ impl ClientHandler for Recorder {
 
 async fn connect(url: &str, token: &str) -> RunningService<RoleClient, Recorder> {
     connect_as(Recorder::default(), url, token).await
+}
+
+/// A client on protocol 2026-07-28, which opens with `server/discover` and has
+/// no session. `rmcp`'s client in this mode does not fall back to
+/// `initialize`, so connecting at all shows the server served it without one.
+async fn connect_sessionless(url: &str, token: &str) -> RunningService<RoleClient, Recorder> {
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+    );
+    Recorder::default()
+        .serve_with_lifecycle(
+            transport,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// How a test client connects: with a session, as Codex does, or without
+/// one, as Claude Code does on protocol 2026-07-28.
+#[derive(Clone, Copy, Debug)]
+enum Lifecycle {
+    Session,
+    Sessionless,
+}
+
+async fn connect_with(
+    lifecycle: Lifecycle,
+    url: &str,
+    token: &str,
+) -> RunningService<RoleClient, Recorder> {
+    match lifecycle {
+        Lifecycle::Session => connect(url, token).await,
+        Lifecycle::Sessionless => connect_sessionless(url, token).await,
+    }
 }
 
 async fn connect_as(
@@ -188,11 +226,20 @@ async fn a_pending_account_read_does_not_hold_other_mcp_tools_or_finished_waits(
 
 #[tokio::test]
 async fn a_client_lists_projects_creates_an_agent_sends_and_waits() {
+    lists_projects_creates_an_agent_sends_and_waits(Lifecycle::Session).await;
+}
+
+#[tokio::test]
+async fn a_client_without_a_session_lists_projects_creates_an_agent_sends_and_waits() {
+    lists_projects_creates_an_agent_sends_and_waits(Lifecycle::Sessionless).await;
+}
+
+async fn lists_projects_creates_an_agent_sends_and_waits(lifecycle: Lifecycle) {
     let mut env = TestEnv::new();
     let project_id = env.project("p");
     let env = env.restart();
     let (listener, url) = serve(&env).await;
-    let client = connect(&url, TOKEN).await;
+    let client = connect_with(lifecycle, &url, TOKEN).await;
 
     let projects = ok(&client, "list_projects", json!({})).await;
     assert_eq!(uuid(&projects[0]["id"]), project_id);
@@ -345,9 +392,20 @@ async fn wait_results_carry_each_recipients_turn_times_and_one_now() {
 
 #[tokio::test]
 async fn the_tool_list_is_the_catalog_and_declares_the_result_size() {
+    tool_list_is_the_catalog_and_declares_the_result_size(Lifecycle::Session).await;
+}
+
+#[tokio::test]
+async fn without_a_session_the_tool_list_is_the_catalog_and_declares_the_result_size() {
+    tool_list_is_the_catalog_and_declares_the_result_size(Lifecycle::Sessionless).await;
+}
+
+/// The instructions come from `initialize` with a session and from
+/// `server/discover` without one.
+async fn tool_list_is_the_catalog_and_declares_the_result_size(lifecycle: Lifecycle) {
     let env = TestEnv::new();
     let (listener, url) = serve(&env).await;
-    let client = connect(&url, TOKEN).await;
+    let client = connect_with(lifecycle, &url, TOKEN).await;
 
     let info = client.peer_info().unwrap();
     assert!(
@@ -672,12 +730,24 @@ async fn requests_without_the_token_or_from_a_web_page_are_refused() {
 
 #[tokio::test]
 async fn stopping_ends_open_streams_and_waits_the_turn_keeps_running_and_the_port_rebinds() {
+    stopping_with_a_wait_open(Lifecycle::Session).await;
+}
+
+#[tokio::test]
+async fn stopping_with_a_sessionless_wait_open_returns_promptly_and_the_port_rebinds() {
+    stopping_with_a_wait_open(Lifecycle::Sessionless).await;
+}
+
+/// The stop answers the wait, closes the client's connection without
+/// waiting out [`server::STOP_GRACE`], leaves the turn running, and frees the
+/// port.
+async fn stopping_with_a_wait_open(lifecycle: Lifecycle) {
     let (env, project_id, agent_id) = unopened_project(TestEnv::new());
     let gate = Arc::new(Notify::new());
     env.adapter.push(Script::parked("partial", &gate));
     let (listener, url) = serve(&env).await;
     let port = listener.port();
-    let client = Arc::new(connect(&url, TOKEN).await);
+    let client = Arc::new(connect_with(lifecycle, &url, TOKEN).await);
 
     let receipt = ok(
         &client,
@@ -705,8 +775,14 @@ async fn stopping_ends_open_streams_and_waits_the_turn_keeps_running_and_the_por
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiting.is_finished());
 
+    let stopping = std::time::Instant::now();
     let stopped = tokio::time::timeout(Duration::from_secs(5), listener.stop()).await;
     assert!(stopped.is_ok(), "stopping returned promptly");
+    assert!(
+        stopping.elapsed() < server::STOP_GRACE,
+        "the connection closed without waiting out the grace: {:?}",
+        stopping.elapsed()
+    );
     // The client's wait ends with an answer, not a dropped stream.
     let answered = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
@@ -739,22 +815,26 @@ async fn stopping_ends_open_streams_and_waits_the_turn_keeps_running_and_the_por
     again.unwrap().stop().await;
 }
 
-/// A request from a client on protocol 2026-07-28, which sends no session id
-/// and carries its version, identity, and capabilities in every request. The
-/// headers and `_meta` follow what Claude Code 2.1.337 sends.
-async fn post_2026_07_28(
-    router: &axum::Router,
-    method: &str,
-    tool: Option<&str>,
-    mut params: Value,
-) -> (u16, Option<String>, Value) {
-    use tower::ServiceExt as _;
-    params["_meta"] = json!({
+/// The `_meta` a client on protocol 2026-07-28 sends with every request, as
+/// Claude Code 2.1.337 sends it, with a progress token when given one.
+fn modern_meta(progress_token: Option<&str>) -> Value {
+    let mut meta = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": { "name": "modern", "version": "0" },
         "io.modelcontextprotocol/clientCapabilities": {}
     });
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    if let Some(token) = progress_token {
+        meta["progressToken"] = json!(token);
+    }
+    meta
+}
+
+/// A POST of `body` from a client on protocol 2026-07-28: no session id, and
+/// the headers Claude Code 2.1.337 sends. The response comes back unread, so a
+/// caller can stream it or drop it.
+async fn post_2026_07_28(router: &axum::Router, body: &Value) -> axum::response::Response {
+    use tower::ServiceExt as _;
+    let method = body["method"].as_str().unwrap().to_owned();
     let mut request = axum::http::Request::post("/mcp")
         .header(axum::http::header::HOST, "127.0.0.1:1")
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {TOKEN}"))
@@ -765,10 +845,10 @@ async fn post_2026_07_28(
         )
         .header("mcp-protocol-version", "2026-07-28")
         .header("mcp-method", method);
-    if let Some(tool) = tool {
-        request = request.header("mcp-name", tool);
+    if let Some(name) = body["params"]["name"].as_str() {
+        request = request.header("mcp-name", name);
     }
-    let response = router
+    router
         .clone()
         .oneshot(
             request
@@ -776,7 +856,12 @@ async fn post_2026_07_28(
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// A response read to its end: its status, the session id it gave if any,
+/// and its JSON-RPC answer, whether that came as plain JSON or as an event.
+async fn answered(response: axum::response::Response) -> (u16, Option<String>, Value) {
     let status = response.status().as_u16();
     let session = response
         .headers()
@@ -786,12 +871,12 @@ async fn post_2026_07_28(
         .await
         .unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
-    // A refusal is plain JSON; an answer would come as an event stream.
     let message = serde_json::from_str(text)
         .or_else(|_| {
             let data = text
                 .lines()
-                .find_map(|line| line.strip_prefix("data:"))
+                .filter_map(|line| line.strip_prefix("data:"))
+                .find(|data| data.contains("\"result\"") || data.contains("\"error\""))
                 .unwrap_or("null");
             serde_json::from_str(data.trim())
         })
@@ -800,28 +885,32 @@ async fn post_2026_07_28(
 }
 
 #[tokio::test]
-async fn a_client_on_2026_07_28_is_refused_and_must_open_a_session() {
+async fn a_client_on_2026_07_28_is_served_without_a_session() {
     let env = TestEnv::new();
     let (router, _shutdown) = in_process(&env);
 
-    let (status, session, message) =
-        post_2026_07_28(&router, "server/discover", None, json!({})).await;
-    assert_eq!(status, 400, "server/discover answered: {message}");
+    let discover = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+        "params": { "_meta": modern_meta(None) }
+    });
+    let (status, session, message) = answered(post_2026_07_28(&router, &discover).await).await;
+    assert_eq!(status, 200, "server/discover answered: {message}");
     assert_eq!(session, None);
-    assert!(message.get("result").is_none(), "{message}");
+    assert!(
+        message["result"]["supportedVersions"]
+            .as_array()
+            .is_some_and(|versions| versions.contains(&json!("2026-07-28"))),
+        "{message}"
+    );
 
-    let (status, session, message) = post_2026_07_28(
-        &router,
-        "tools/call",
-        Some("list_projects"),
-        json!({ "name": "list_projects", "arguments": {} }),
-    )
-    .await;
-    assert_eq!(status, 400, "tools/call answered: {message}");
+    let call = tool_call(2, "list_projects", &json!({}), Some(modern_meta(None)));
+    let (status, session, message) = answered(post_2026_07_28(&router, &call).await).await;
+    assert_eq!(status, 200, "tools/call answered: {message}");
     assert_eq!(session, None);
-    assert!(message.get("result").is_none(), "{message}");
+    assert_eq!(message["result"]["isError"], false, "{message}");
 
-    // The fallback every client takes still opens a session.
+    // The same endpoint still gives a session to a client that opens with
+    // `initialize`.
     open_session(&router).await;
 }
 
@@ -1070,8 +1159,8 @@ async fn a_kept_alive_wait_runs_past_five_minutes_with_progress_every_minute() {
     );
     assert_eq!(
         progress,
-        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
-        "one notification per minute of the 450-second wait"
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        "one notification five seconds in and one per minute after, in a 450-second wait"
     );
 
     // The session is still usable afterwards.
@@ -1088,6 +1177,578 @@ async fn a_kept_alive_wait_runs_past_five_minutes_with_progress_every_minute() {
             .as_array()
             .is_some_and(|t| !t.is_empty())
     );
+}
+
+// --- clients without a session (2026-07-28), in process ---------------------------
+
+/// Claude Code 2.1.337 drops a 2026-07-28 request whose HTTP status has not
+/// arrived after 60 seconds, and `rmcp` sends that status only with the call's
+/// first message.
+#[tokio::test(start_paused = true)]
+async fn a_sessionless_kept_alive_wait_sends_its_status_within_seconds() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("never reached", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, _shutdown) = in_process(&env);
+
+    let started = tokio::time::Instant::now();
+    let response = post_2026_07_28(
+        &router,
+        &wait_send_call(project_id, send_id, Some(modern_meta(Some("wait-1")))),
+    )
+    .await;
+    let status_after = started.elapsed();
+
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(response.headers().get("mcp-session-id").is_none());
+    assert!(
+        status_after < Duration::from_mins(1),
+        "Claude Code drops a request whose status has not arrived after 60 seconds: {status_after:?}"
+    );
+    assert!(
+        status_after <= FIRST_PROGRESS_AFTER + Duration::from_secs(1),
+        "the status arrived after {status_after:?}"
+    );
+    gate.notify_one();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sessionless_kept_alive_wait_runs_past_five_minutes_with_progress_every_minute() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("done at last", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, _shutdown) = in_process(&env);
+
+    let release = Arc::clone(&gate);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(450)).await;
+        release.notify_one();
+    });
+    let started = tokio::time::Instant::now();
+    let response = post_2026_07_28(
+        &router,
+        &wait_send_call(project_id, send_id, Some(modern_meta(Some("wait-1")))),
+    )
+    .await;
+    let (message, progress) = read_sse(response, 2).await;
+    let elapsed = started.elapsed();
+
+    let reply = tool_reply(&message);
+    assert_eq!(reply["result"]["done"], true, "{reply}");
+    assert!(
+        reply["result"]["capped_to_seconds"].is_null(),
+        "a kept-alive wait ran as asked: {reply}"
+    );
+    assert!(
+        elapsed > Duration::from_mins(5),
+        "ran past Claude Code's 300-second silence limit: {elapsed:?}"
+    );
+    assert_eq!(
+        progress,
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        "one notification five seconds in and one per minute after, in a 450-second wait"
+    );
+}
+
+/// The server sends a progress notification due as a wait ends before the
+/// wait's result: one after it would reach a client that has finished the call.
+#[tokio::test(start_paused = true)]
+async fn a_sessionless_wait_sends_its_last_progress_before_its_result() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("partial", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, _shutdown) = in_process(&env);
+
+    let request = tool_call(
+        2,
+        "wait_send",
+        &json!({ "project_id": project_id, "send_id": send_id, "timeout_seconds": 65 }),
+        Some(modern_meta(Some("wait-2"))),
+    );
+    let response = post_2026_07_28(&router, &request).await;
+    let body = tokio::time::timeout(
+        Duration::from_mins(5),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the stream ended after the result")
+    .unwrap();
+    let messages: Vec<Value> = std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str(data.trim()).ok())
+        .collect();
+    let progress: Vec<f64> = messages
+        .iter()
+        .filter(|m| m["method"] == "notifications/progress")
+        .map(|m| m["params"]["progress"].as_f64().unwrap())
+        .collect();
+    assert_eq!(
+        progress,
+        vec![1.0, 2.0],
+        "one five seconds in and one as the 65-second wait ends"
+    );
+    let last = messages.last().unwrap();
+    assert_eq!(last["id"], 2, "the result comes last: {messages:?}");
+    assert_eq!(tool_reply(last)["result"]["done"], false, "{last}");
+    gate.notify_one();
+}
+
+/// A project whose agent's actor is held starting a turn for `held_for` from
+/// now, or for the rest of the test, so a listing's busy check on it waits
+/// that long.
+async fn a_project_with_an_agent_starting_a_turn(
+    held_for: Option<Duration>,
+) -> (TestEnv, ProjectId, Arc<Notify>) {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter
+        .push(Script::reply("ack").holding_dispatch(&gate));
+    send_in_process(&env, project_id, agent_id).await;
+    // Long enough for the actor to reach the held dispatch.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if let Some(held_for) = held_for {
+        let release = Arc::clone(&gate);
+        tokio::spawn(async move {
+            tokio::time::sleep(held_for).await;
+            release.notify_one();
+        });
+    }
+    (env, project_id, gate)
+}
+
+fn listing_args(tool: &str, project_id: ProjectId) -> Value {
+    if tool == "list_agents" {
+        json!({ "project_id": project_id })
+    } else {
+        json!({})
+    }
+}
+
+/// A listing's busy check waits on an agent whose actor is still starting a
+/// turn. The listing sends its status within seconds, as a wait does, so a
+/// client without a session keeps the call past 60 seconds.
+async fn a_listing_held_by_a_starting_agent_keeps_a_sessionless_client(tool: &str) {
+    let (env, project_id, _gate) =
+        a_project_with_an_agent_starting_a_turn(Some(Duration::from_secs(70))).await;
+    let (router, _shutdown) = in_process(&env);
+
+    let started = tokio::time::Instant::now();
+    let response = post_2026_07_28(
+        &router,
+        &tool_call(
+            2,
+            tool,
+            &listing_args(tool, project_id),
+            Some(modern_meta(Some("list-2"))),
+        ),
+    )
+    .await;
+    let status_after = started.elapsed();
+    let (message, progress) = read_sse(response, 2).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        status_after < Duration::from_mins(1),
+        "Claude Code drops a request whose status has not arrived after 60 seconds: {status_after:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(70),
+        "the listing waited for the agent: {elapsed:?}"
+    );
+    assert_eq!(progress, vec![1.0, 2.0]);
+    assert_eq!(message["result"]["isError"], false, "{message}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_projects_held_by_a_starting_agent_keeps_a_sessionless_client() {
+    a_listing_held_by_a_starting_agent_keeps_a_sessionless_client("list_projects").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_agents_held_by_a_starting_agent_keeps_a_sessionless_client() {
+    a_listing_held_by_a_starting_agent_keeps_a_sessionless_client("list_agents").await;
+}
+
+/// Without a progress token a listing runs to its end: Claude Desktop's Chat
+/// mode, through `mcp-remote` on a session, sends no token and still accepts
+/// a result after 72 seconds.
+async fn a_listing_without_a_progress_token_outlasts_fifty_seconds(
+    tool: &str,
+    lifecycle: Lifecycle,
+) {
+    let (env, project_id, _gate) =
+        a_project_with_an_agent_starting_a_turn(Some(Duration::from_secs(55))).await;
+    let (router, _shutdown) = in_process(&env);
+    let args = listing_args(tool, project_id);
+    let session = match lifecycle {
+        Lifecycle::Session => Some(open_session(&router).await),
+        Lifecycle::Sessionless => None,
+    };
+
+    let started = tokio::time::Instant::now();
+    let (is_error, body) = match &session {
+        Some(session) => call_in_process(&router, session, 2, tool, &args).await,
+        None => call_sessionless(&router, 2, tool, &args, None).await,
+    };
+    let elapsed = started.elapsed();
+
+    assert!(!is_error, "{body}");
+    assert!(body["result"].is_array(), "{body}");
+    assert!(
+        elapsed >= Duration::from_secs(55),
+        "the listing waited for the agent: {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_projects_without_a_progress_token_outlasts_fifty_seconds() {
+    a_listing_without_a_progress_token_outlasts_fifty_seconds(
+        "list_projects",
+        Lifecycle::Sessionless,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_agents_without_a_progress_token_outlasts_fifty_seconds() {
+    a_listing_without_a_progress_token_outlasts_fifty_seconds(
+        "list_agents",
+        Lifecycle::Sessionless,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_projects_on_a_session_without_a_progress_token_outlasts_fifty_seconds() {
+    a_listing_without_a_progress_token_outlasts_fifty_seconds("list_projects", Lifecycle::Session)
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_agents_on_a_session_without_a_progress_token_outlasts_fifty_seconds() {
+    a_listing_without_a_progress_token_outlasts_fifty_seconds("list_agents", Lifecycle::Session)
+        .await;
+}
+
+/// With a progress token a listing is kept alive for an hour, as a wait is,
+/// and then says it changed nothing, so the caller knows calling again is
+/// safe.
+#[tokio::test(start_paused = true)]
+async fn a_listing_kept_alive_ends_at_an_hour_having_changed_nothing() {
+    let (env, project_id, _gate) = a_project_with_an_agent_starting_a_turn(None).await;
+    let (router, _shutdown) = in_process(&env);
+
+    let started = tokio::time::Instant::now();
+    let response = post_2026_07_28(
+        &router,
+        &tool_call(
+            2,
+            "list_agents",
+            &listing_args("list_agents", project_id),
+            Some(modern_meta(Some("list-hour"))),
+        ),
+    )
+    .await;
+    let (message, progress) = read_sse(response, 2).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_hours(1) && elapsed < Duration::from_secs(3601),
+        "{elapsed:?}"
+    );
+    assert_eq!(progress.len(), 60, "one five seconds in, then one a minute");
+    assert_eq!(message["result"]["isError"], true, "{message}");
+    let body = tool_reply(&message);
+    assert_eq!(body["code"], "internal");
+    assert_eq!(
+        body["message"],
+        "list_agents did not finish within 3600 seconds, waiting for an agent that is starting a turn to say whether it is busy; the listing changed nothing, so call it again"
+    );
+}
+
+/// A client without a session cancels a call by closing its response stream,
+/// which the 2026-07-28 specification says the server must treat as
+/// cancellation.
+#[tokio::test(start_paused = true)]
+async fn a_sessionless_client_closing_the_calls_stream_ends_the_wait() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("never reached", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, shutdown) = in_process(&env);
+
+    let stream = post_2026_07_28(
+        &router,
+        &wait_send_call(project_id, send_id, Some(modern_meta(Some("wait-1")))),
+    )
+    .await;
+    until_calls_in_flight(&shutdown, 1).await;
+    drop(stream);
+    until_calls_in_flight(&shutdown, 0).await;
+    gate.notify_one();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_answers_a_sessionless_wait_then_ends_its_stream() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("partial", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, shutdown) = in_process(&env);
+
+    let response = post_2026_07_28(
+        &router,
+        &wait_send_call(project_id, send_id, Some(modern_meta(Some("wait-1")))),
+    )
+    .await;
+    until_calls_in_flight(&shutdown, 1).await;
+    let stop = tokio::spawn(async move { shutdown.run().await });
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the stream ended after the stop")
+    .unwrap();
+    stop.await.unwrap();
+
+    let text = std::str::from_utf8(&body).unwrap();
+    let reply = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .find(|message| message["id"] == 2)
+        .expect("the wait answered before its stream ended");
+    assert_eq!(tool_reply(&reply)["result"]["done"], false, "{reply}");
+    gate.notify_one();
+}
+
+/// One tool call from a client on protocol 2026-07-28, with a progress token
+/// when given one: whether it was an error, and its JSON body.
+async fn call_sessionless(
+    router: &axum::Router,
+    id: u64,
+    name: &str,
+    args: &Value,
+    progress_token: Option<&str>,
+) -> (bool, Value) {
+    let request = tool_call(id, name, args, Some(modern_meta(progress_token)));
+    let (message, _) = read_sse(post_2026_07_28(router, &request).await, id).await;
+    let is_error = message["result"]["isError"].as_bool().unwrap_or(false);
+    (is_error, tool_reply(&message))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sessionless_wait_is_capped_at_an_hour_with_a_progress_token_and_fifty_seconds_without() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("done at last", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, _shutdown) = in_process(&env);
+    let args = json!({ "project_id": project_id, "send_id": send_id, "timeout_seconds": 100_000 });
+
+    let started = tokio::time::Instant::now();
+    let (_, without) = call_sessionless(&router, 2, "wait_send", &args, None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(without["result"]["capped_to_seconds"], 50, "{without}");
+    assert!(
+        elapsed >= Duration::from_secs(50) && elapsed <= Duration::from_secs(55),
+        "returned after {elapsed:?}"
+    );
+
+    let started = tokio::time::Instant::now();
+    let (_, with) = call_sessionless(&router, 3, "wait_send", &args, Some("wait-3")).await;
+    let elapsed = started.elapsed();
+    assert_eq!(with["result"]["done"], false, "{with}");
+    assert_eq!(with["result"]["capped_to_seconds"], 3_600, "{with}");
+    assert!(
+        elapsed >= Duration::from_hours(1) && elapsed <= Duration::from_secs(3_605),
+        "returned after {elapsed:?}"
+    );
+    gate.notify_one();
+}
+
+/// A client without a session is held to the result budget its progress token
+/// earns: the full budget with one, the budget Claude Desktop shows inline
+/// without one.
+#[tokio::test]
+async fn a_sessionless_result_is_held_to_its_budget_with_and_without_a_progress_token() {
+    let mut t = Capped::start_sessionless().await;
+    for i in 0..10 {
+        t.exchange(&format!("{i}-{}", "r".repeat(12_000))).await;
+    }
+    let project_id = t.project_id;
+
+    let with = t
+        .call_with_progress("read_conversation", json!({ "project_id": project_id }))
+        .await;
+    assert!(
+        (45_001..=100_000).contains(&serialized_len(&with)),
+        "the full budget: {} characters",
+        serialized_len(&with)
+    );
+    assert!(with["items_omitted"].as_u64().unwrap() > 0);
+
+    let without = t
+        .call("read_conversation", json!({ "project_id": project_id }))
+        .await;
+    assert!(
+        serialized_len(&without) <= 45_000,
+        "the budget shown inline: {} characters",
+        serialized_len(&without)
+    );
+    assert!(without["items_omitted"].as_u64().unwrap() > 0);
+}
+
+/// A client without a session that goes away before its call has answered
+/// anything: the call ends, and the agent's turn runs on.
+#[tokio::test(start_paused = true)]
+async fn a_sessionless_call_dropped_before_any_response_ends_and_the_turn_runs_on() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("partial", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, shutdown) = in_process(&env);
+
+    let request = wait_send_call(project_id, send_id, Some(modern_meta(None)));
+    let pending = tokio::spawn(async move { post_2026_07_28(&router, &request).await });
+    until_calls_in_flight(&shutdown, 1).await;
+    assert!(
+        !pending.is_finished(),
+        "a call without a token sends no status before its answer"
+    );
+    let dropped = tokio::time::Instant::now();
+    pending.abort();
+    let _ = pending.await;
+    until_calls_in_flight(&shutdown, 0).await;
+    assert!(
+        dropped.elapsed() < Duration::from_secs(1),
+        "the call ended {:?} after its request was dropped",
+        dropped.elapsed()
+    );
+    gate.notify_one();
+    let reply = crate::ops::send::wait_send(
+        &env.state,
+        project_id,
+        send_id,
+        &WaitBudget::new(Some(5), false),
+        &env.home(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.recipients[0].status, SendStatus::Completed);
+}
+
+/// A sessionless call stuck where the stop cannot end it, before it has sent
+/// anything: the stop still returns after its grace, and the client's request
+/// gets an answer rather than staying open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_ends_a_sessionless_call_that_outlives_the_grace() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let agent = seed_antigravity_selection(&env, &project, "gemini-4-neon", "low");
+    let (router, shutdown) = in_process(&env);
+
+    // The selection change parks inside a synchronous write, where neither
+    // the stop nor a dropped request can reach it.
+    let barrier = env.seam(TestSeam::SelectionUpdate);
+    let request = tool_call(
+        2,
+        "set_agent_model_and_effort",
+        &json!({ "project_id": project.id, "agent_id": agent.id, "effort": "low" }),
+        Some(modern_meta(Some("set-2"))),
+    );
+    let call = tokio::spawn(async move { post_2026_07_28(&router, &request).await.status() });
+    if tokio::time::timeout(Duration::from_secs(5), barrier.entered.notified())
+        .await
+        .is_err()
+    {
+        env.clear_seam(TestSeam::SelectionUpdate);
+        barrier.release.notify_one();
+        panic!("the call did not reach the selection write");
+    }
+
+    let stopped = tokio::time::timeout(Duration::from_secs(10), shutdown.run()).await;
+    let answered = tokio::time::timeout(Duration::from_secs(10), call).await;
+    env.clear_seam(TestSeam::SelectionUpdate);
+    barrier.release.notify_one();
+
+    assert!(stopped.is_ok(), "the stop returned without the stuck call");
+    let status = answered
+        .expect("the client's request ended with the stop")
+        .unwrap();
+    assert_ne!(status.as_u16(), 200, "the call never answered");
+}
+
+#[tokio::test]
+async fn regenerating_the_token_ends_a_sessionless_wait_and_refuses_the_old_token() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("partial", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (access, _secrets) = access(&env, &dir);
+    access.set_port(free_port()).await.unwrap();
+    let before = access.set_enabled(true).await.unwrap();
+    let old = before.token.clone().unwrap();
+    let client = Arc::new(connect_sessionless(&before.url, &old).await);
+    let waiting = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let Value::Object(args) = json!({
+                "project_id": project_id, "send_id": send_id, "timeout_seconds": 600
+            }) else {
+                unreachable!()
+            };
+            client
+                .call_tool(CallToolRequestParams::new("wait_send").with_arguments(args))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+
+    let after = access.regenerate_token().await.unwrap();
+    let new = after.token.clone().unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the wait's request ended")
+        .unwrap()
+        .expect("the wait answered before the old listener stopped");
+    let text = answered.content[0].as_text().unwrap().text.clone();
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reply["result"]["done"], false, "{reply}");
+
+    let discover = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+        "params": { "_meta": modern_meta(None) }
+    });
+    let modern = [
+        bearer(&old),
+        (
+            reqwest::header::HeaderName::from_static("mcp-protocol-version"),
+            "2026-07-28".to_owned(),
+        ),
+        (
+            reqwest::header::HeaderName::from_static("mcp-method"),
+            "server/discover".to_owned(),
+        ),
+    ];
+    assert_eq!(
+        post(&after.url, &modern, &discover).await.status().as_u16(),
+        401
+    );
+    let fresh = connect_sessionless(&after.url, &new).await;
+    assert!(fresh.list_all_tools().await.is_ok(), "the new token works");
+
+    gate.notify_one();
+    fresh.cancel().await.unwrap();
+    access.shut_down().await;
 }
 
 // --- the Settings lifecycle --------------------------------------------------------
@@ -1890,7 +2551,7 @@ async fn a_kept_alive_forward_waits_for_a_busy_source_with_progress_every_minute
         reply["result"]["recipients"][0]["status"], "accepted",
         "{reply}"
     );
-    assert_eq!(progress, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    assert_eq!(progress, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     let send_id: SendId = reply["result"]["send_id"]
         .as_str()
         .unwrap()
@@ -2368,15 +3029,28 @@ struct Capped {
     coder: AgentId,
     router: axum::Router,
     _shutdown: server::Shutdown,
-    session: String,
+    /// `None` for a client on protocol 2026-07-28, which has none.
+    session: Option<String>,
     id: u64,
 }
 
 impl Capped {
     async fn start() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_sessionless() -> Self {
+        Self::start_with(false).await
+    }
+
+    async fn start_with(session: bool) -> Self {
         let (env, project_id, agents) = workflow_env().await;
         let (router, shutdown) = in_process(&env);
-        let session = open_session(&router).await;
+        let session = if session {
+            Some(open_session(&router).await)
+        } else {
+            None
+        };
         Self {
             env,
             project_id,
@@ -2389,29 +3063,32 @@ impl Capped {
     }
 
     async fn call(&mut self, name: &str, args: Value) -> Value {
-        self.id += 1;
-        let (is_error, body) =
-            call_in_process(&self.router, &self.session, self.id, name, &args).await;
-        assert!(!is_error, "{name} failed: {body}");
-        body
+        self.call_with_token(name, args, None).await
     }
 
     /// [`Self::call`] with a progress token, as Claude Code and Codex send one.
     async fn call_with_progress(&mut self, name: &str, args: Value) -> Value {
+        let token = format!("call-{}", self.id + 1);
+        self.call_with_token(name, args, Some(&token)).await
+    }
+
+    async fn call_with_token(&mut self, name: &str, args: Value, token: Option<&str>) -> Value {
         self.id += 1;
-        let request = tool_call(
-            self.id,
-            name,
-            &args,
-            Some(json!({ "progressToken": format!("call-{}", self.id) })),
-        );
-        let response = post_in_process(&self.router, Some(&self.session), &request).await;
-        let (message, _) = read_sse(response, self.id).await;
-        assert!(
-            !message["result"]["isError"].as_bool().unwrap_or(false),
-            "{name} failed: {message}"
-        );
-        tool_reply(&message)
+        let (is_error, body) = match &self.session {
+            Some(session) => {
+                let meta = token.map(|token| json!({ "progressToken": token }));
+                let request = tool_call(self.id, name, &args, meta);
+                let response = post_in_process(&self.router, Some(session), &request).await;
+                let (message, _) = read_sse(response, self.id).await;
+                (
+                    message["result"]["isError"].as_bool().unwrap_or(false),
+                    tool_reply(&message),
+                )
+            }
+            None => call_sessionless(&self.router, self.id, name, &args, token).await,
+        };
+        assert!(!is_error, "{name} failed: {body}");
+        body
     }
 
     /// One send to the coder, scripted to reply with `reply`, waited to done.
@@ -4108,6 +4785,13 @@ struct Exchange {
     status: u16,
     session_returned: bool,
     response: String,
+    /// Milliseconds after the server started: when the request arrived, when
+    /// its status went out, when the client went away before any status, and
+    /// when the response ended or was dropped.
+    arrived_ms: u128,
+    status_ms: Option<u128>,
+    gone_before_status_ms: Option<u128>,
+    ended_ms: Option<u128>,
 }
 
 impl Exchange {
@@ -4146,10 +4830,11 @@ impl Exchange {
                     .unwrap_or_default(),
             ),
             "tools/call" => format!(
-                "tools/call {} arguments={} progressToken={}",
+                "tools/call {} arguments={} progressToken={} protocolVersion={}",
                 self.tool(),
                 params["arguments"],
                 params["_meta"]["progressToken"],
+                params["_meta"]["io.modelcontextprotocol/protocolVersion"],
             ),
             "" if self.body.is_null() => "(no body)".to_owned(),
             "" => format!("(not a request) {}", self.body),
@@ -4176,7 +4861,11 @@ impl Exchange {
             })
             .collect();
         format!(
-            "{} id={} {sent} [MCP-Protocol-Version {:?}, session id sent {}] -> {} [session id returned {}] {replies:?}",
+            "at {}ms (status at {:?}ms, client gone before a status at {:?}ms, ended at {:?}ms) {} id={} {sent} [MCP-Protocol-Version {:?}, session id sent {}] -> {} [session id returned {}] {replies:?}",
+            self.arrived_ms,
+            self.status_ms,
+            self.gone_before_status_ms,
+            self.ended_ms,
             self.http_method,
             self.body["id"],
             self.protocol_version_header,
@@ -4190,6 +4879,7 @@ impl Exchange {
 /// The real server on a free port with the test token, recording every
 /// exchange.
 struct LiveServer {
+    started: std::time::Instant,
     url: String,
     exchanges: Arc<Mutex<Vec<Exchange>>>,
     shutdown: server::Shutdown,
@@ -4205,6 +4895,7 @@ impl LiveServer {
         let shutdown = server::Shutdown::new();
         let exchanges = Arc::new(Mutex::new(Vec::<Exchange>::new()));
         let log = Arc::clone(&exchanges);
+        let started = std::time::Instant::now();
         let router = server::router(
             port,
             TOKEN.to_owned(),
@@ -4216,13 +4907,14 @@ impl LiveServer {
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let log = Arc::clone(&log);
-                async move { record(&log, request, next).await }
+                async move { record(&log, started, request, next).await }
             },
         ));
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Self {
+            started,
             url: format!("http://127.0.0.1:{port}/mcp"),
             exchanges,
             shutdown,
@@ -4248,8 +4940,28 @@ impl Drop for LiveServer {
     }
 }
 
+/// Stamps an exchange when dropped: the request's handling, if it is dropped
+/// before a status (the client went away), or the response body.
+struct StampOnDrop {
+    log: Arc<Mutex<Vec<Exchange>>>,
+    index: usize,
+    started: std::time::Instant,
+    stamp: fn(&mut Exchange, u128),
+    armed: bool,
+}
+
+impl Drop for StampOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let ms = self.started.elapsed().as_millis();
+            (self.stamp)(&mut self.log.lock().unwrap()[self.index], ms);
+        }
+    }
+}
+
 async fn record(
     log: &Arc<Mutex<Vec<Exchange>>>,
+    started: std::time::Instant,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -4268,9 +4980,17 @@ async fn record(
                 .map(str::to_owned),
             session_sent: parts.headers.contains_key("mcp-session-id"),
             body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            arrived_ms: started.elapsed().as_millis(),
             ..Exchange::default()
         });
         log.len() - 1
+    };
+    let mut gone = StampOnDrop {
+        log: Arc::clone(log),
+        index,
+        started,
+        stamp: |exchange, ms| exchange.gone_before_status_ms = Some(ms),
+        armed: true,
     };
     let response = next
         .run(axum::extract::Request::from_parts(
@@ -4278,14 +4998,24 @@ async fn record(
             axum::body::Body::from(bytes),
         ))
         .await;
+    gone.armed = false;
     {
         let mut log = log.lock().unwrap();
+        log[index].status_ms = Some(started.elapsed().as_millis());
         log[index].status = response.status().as_u16();
         log[index].session_returned = response.headers().contains_key("mcp-session-id");
     }
     let (parts, body) = response.into_parts();
     let tee = Arc::clone(log);
+    let ended = StampOnDrop {
+        log: Arc::clone(log),
+        index,
+        started,
+        stamp: |exchange, ms| exchange.ended_ms = Some(ms),
+        armed: true,
+    };
     let stream = futures::StreamExt::inspect(body.into_data_stream(), move |chunk| {
+        let _ = &ended;
         if let Ok(bytes) = chunk {
             tee.lock().unwrap()[index]
                 .response
@@ -4399,6 +5129,48 @@ fn final_answer(stdout: &str) -> Option<String> {
     })
 }
 
+/// Claude Code 2.1.337 opens with `server/discover` at 2026-07-28 and has no
+/// session; Codex 0.174.0 opens with `initialize` and has one.
+fn assert_connected_as_its_harness_does(harness: HarnessKind, exchanges: &[Exchange]) {
+    let opened = |method: &str| exchanges.iter().find(|e| e.rpc_method() == method);
+    match harness {
+        HarnessKind::ClaudeCode => {
+            let discover = opened("server/discover").expect("no server/discover");
+            assert_eq!(discover.status, 200);
+            assert!(opened("initialize").is_none(), "opened a session");
+            assert!(
+                exchanges
+                    .iter()
+                    .all(|e| !e.session_sent && !e.session_returned),
+                "a session id was sent or returned"
+            );
+        }
+        HarnessKind::Codex => {
+            let initialize = opened("initialize").expect("no initialize");
+            assert_eq!(initialize.status, 200);
+            assert!(initialize.session_returned, "no session opened");
+        }
+        other => panic!("no live MCP client for {other:?}"),
+    }
+}
+
+/// The tool errors the client reported, for a reader of a failed run: Claude
+/// Code's `tool_result` events with `is_error` set.
+fn client_tool_errors(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|event| {
+            event["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|block| block["type"] == "tool_result" && block["is_error"] == true)
+        .map(|block| block["content"].to_string())
+        .collect()
+}
+
 /// A send that stays running until the returned gate is notified.
 async fn live_parked_send() -> (TestEnv, ProjectId, SendId, Arc<Notify>) {
     let (env, project_id, agent_id) = unopened_project(TestEnv::new());
@@ -4408,8 +5180,9 @@ async fn live_parked_send() -> (TestEnv, ProjectId, SendId, Arc<Notify>) {
     (env, project_id, send_id, gate)
 }
 
-/// The installed client connects, lists the tools, makes a call that returns
-/// at once, and makes a call long enough to get a progress notification.
+/// The installed client connects as its harness does, lists the tools, makes
+/// a call that returns at once, and makes a call long enough to get a
+/// progress notification.
 async fn live_client_connects_and_calls_tools(harness: HarnessKind) {
     let (env, project_id, send_id, gate) = live_parked_send().await;
     let server = LiveServer::start(&env).await;
@@ -4429,6 +5202,10 @@ async fn live_client_connects_and_calls_tools(harness: HarnessKind) {
         panic!("the client did not finish: {run:?}");
     };
     eprintln!(
+        "--- {harness:?}: tool errors the client reported {:?}",
+        client_tool_errors(&stdout)
+    );
+    eprintln!(
         "--- {harness:?}: session {}, final answer {:?}",
         stdout
             .lines()
@@ -4442,17 +5219,12 @@ async fn live_client_connects_and_calls_tools(harness: HarnessKind) {
         final_answer(&stdout)
     );
     let exchanges = server.exchanges();
-    let initialize = exchanges
-        .iter()
-        .find(|e| e.rpc_method() == "initialize")
-        .expect("no initialize");
-    assert_eq!(initialize.status, 200);
-    assert!(initialize.session_returned, "no session opened");
+    assert_connected_as_its_harness_does(harness, &exchanges);
     assert!(
         exchanges
             .iter()
-            .any(|e| e.rpc_method() == "tools/list" && e.status == 200 && e.session_sent),
-        "no tools/list in the session"
+            .any(|e| e.rpc_method() == "tools/list" && e.status == 200),
+        "no tools/list"
     );
     let quick = exchanges
         .iter()
@@ -4471,6 +5243,12 @@ async fn live_client_connects_and_calls_tools(harness: HarnessKind) {
         .iter()
         .find(|e| e.tool() == "wait_send")
         .expect("wait_send not called");
+    let status_after = wait.status_ms.map(|ms| ms - wait.arrived_ms);
+    let status_by = (FIRST_PROGRESS_AFTER + Duration::from_secs(5)).as_millis();
+    assert!(
+        status_after.is_some_and(|ms| ms < status_by),
+        "the wait's status took {status_after:?} ms"
+    );
     let replies = wait.replies();
     assert!(
         replies
@@ -4484,7 +5262,8 @@ async fn live_client_connects_and_calls_tools(harness: HarnessKind) {
 }
 
 /// Interrupting the installed client while a wait runs ends the call on the
-/// server.
+/// server: Codex cancels in its session, Claude Code closes the call's
+/// stream.
 async fn live_client_interrupt_ends_a_running_wait(harness: HarnessKind) {
     let (env, project_id, send_id, gate) = live_parked_send().await;
     let server = LiveServer::start(&env).await;
@@ -4517,6 +5296,10 @@ async fn live_client_interrupt_ends_a_running_wait(harness: HarnessKind) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
+    eprintln!(
+        "--- {harness:?}: SIGINT at {}ms",
+        server.started.elapsed().as_millis()
+    );
     signal_group(group.0, "INT");
     let interrupted_at = tokio::time::Instant::now();
     while server.shutdown.calls_in_flight() != 0
@@ -4534,6 +5317,7 @@ async fn live_client_interrupt_ends_a_running_wait(harness: HarnessKind) {
     drop(group);
     gate.notify_one();
 
+    assert_connected_as_its_harness_does(harness, &server.exchanges());
     assert_eq!(still_running, 0, "the wait ran on after the interrupt");
 }
 

@@ -5,7 +5,6 @@
 //! `docs/research/mcp-client-behavior.md`: Claude Desktop through `mcp-remote`
 //! sends no progress token and cancels any call at 60 seconds, so a wait that
 //! cannot be kept alive is capped at 50; Claude Code aborts a call silent for
-//! 300 seconds and `rmcp`'s own session keep-alive ends a session silent for
 //! 300 seconds, so a wait that can be kept alive fires its progress hook every
 //! 60; Claude Code in a terminal backgrounds a long call and delivers its
 //! result into the session, so long waits are the intended use there. The limits key on whether the caller can
@@ -13,8 +12,9 @@
 //! token), never on the client's name.
 //!
 //! Every wait also takes a cancellation signal, because `rmcp` does not cancel
-//! a tool call when its client hangs up: the server's shutdown is the only
-//! thing that can end a wait early, and it must.
+//! a tool call when its client hangs up: the server's shutdown fires it, so
+//! turning agent access off ends every wait early. A client that cancels its
+//! own call ends the wait too, because the MCP server then drops the call.
 //!
 //! **One driver, one deadline, one progress schedule.** The deadline is fixed
 //! when the budget is created, which is when the call starts, and every
@@ -139,23 +139,25 @@ impl WaitBudget {
     /// firing on the call's schedule meanwhile. A future that loses is
     /// dropped, so whatever it was waiting on is released.
     pub async fn run<T>(&self, fut: impl Future<Output = T>) -> Outcome<T> {
-        self.run_until(self.deadline, fut).await
+        self.run_until(self.deadline, Box::pin(fut)).await
     }
 
     /// [`Self::run`] against the call's finishing deadline — the deadline
     /// plus [`FINAL_OBSERVATION_GRACE`], one fixed point for every finishing
     /// step of the call.
     pub async fn run_with_grace<T>(&self, fut: impl Future<Output = T>) -> Outcome<T> {
-        self.run_until(self.deadline + FINAL_OBSERVATION_GRACE, fut)
+        self.run_until(self.deadline + FINAL_OBSERVATION_GRACE, Box::pin(fut))
             .await
     }
 
+    /// `fut` arrives boxed: held by value, every caller's future would also
+    /// hold a copy of each future it runs, which puts calls that render a
+    /// prompt over `clippy::large_futures`'s limit.
     async fn run_until<T>(
         &self,
         deadline: tokio::time::Instant,
-        fut: impl Future<Output = T>,
+        mut fut: std::pin::Pin<Box<impl Future<Output = T>>>,
     ) -> Outcome<T> {
-        tokio::pin!(fut);
         loop {
             let due = self.next_progress_due();
             tokio::select! {

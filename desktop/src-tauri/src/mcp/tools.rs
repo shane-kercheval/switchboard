@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rmcp::handler::server::common::schema_for_type;
-use rmcp::model::{JsonObject, Meta, Tool, ToolAnnotations};
+use rmcp::model::{JsonObject, MetaObject, Tool, ToolAnnotations};
 use rmcp::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -632,7 +632,7 @@ pub fn catalog() -> Vec<Tool> {
     ToolName::ALL
         .iter()
         .map(|tool| {
-            let mut meta = Meta::new();
+            let mut meta = MetaObject::new();
             meta.0.insert(
                 MAX_RESULT_SIZE_META.to_owned(),
                 Value::from(RESULT_BUDGET_CHARS),

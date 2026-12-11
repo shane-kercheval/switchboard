@@ -179,10 +179,10 @@ pub(crate) async fn preflight(
         &well_known_as_urls(&auth_server_url),
     )
     .await?;
-    // rmcp reads this list only to add scopes the user never chose: it
-    // appends `offline_access` to a refresh when the list has it (RFC 6749 §6
-    // forbids widening a grant on refresh), and falls back to the whole list
-    // when no scopes are given. Scopes come from `PreflightOutcome::scopes`.
+    // rmcp reads this list only when it chooses scopes itself: it falls back to
+    // the whole list when given none, and appends `offline_access` when the
+    // list has it. Scopes come from `PreflightOutcome::scopes` instead, so
+    // clearing the list keeps rmcp from asking for scopes the user never chose.
     metadata.scopes_supported = None;
     validate_as_metadata(
         provider,

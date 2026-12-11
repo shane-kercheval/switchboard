@@ -120,25 +120,24 @@ pub struct McpProviderInfo {
 
 /// Outcome of the last attempt to list a provider's prompts.
 ///
-/// Deliberately coarse for **bearer** providers: `rmcp` collapses transport
-/// failures (connection refused, HTTP 401/403) into one opaque error that can't
-/// be reliably sub-classified without coupling to its internals, so a failure
-/// is one `errored` bucket with the underlying message surfaced for detail —
-/// rather than a fragile auth-vs-unreachable split. `store_unavailable` (the
-/// keychain couldn't be read) is genuinely distinct and knowable locally; the
-/// "no credential stored" nudge is carried by [`McpProviderInfo::has_token`].
+/// Deliberately coarse for **bearer** providers: every failure, a 401 or 403
+/// included, is one `errored` bucket with the underlying message surfaced for
+/// detail, because the fix for a rejected pasted token is pasting another, not
+/// signing in. `store_unavailable` (the keychain couldn't be read) is
+/// genuinely distinct and knowable locally; the "no credential stored" nudge
+/// is carried by [`McpProviderInfo::has_token`].
 ///
-/// **OAuth changes that calculus for `needs_auth` only**: the proactive
-/// `AuthClient::get_access_token()` probe returns a *typed*
-/// `AuthorizationRequired` **before any request to the MCP server** — a local
-/// determination, and the only permitted source of this status. It is still
-/// never inferred from a transport error: a token that is inside its expiry
-/// window but revoked server-side fails mid-call as generic `errored` (the
-/// next sync's probe reports `needs_auth` once its refresh fails) — a recorded
-/// limitation, because sub-classifying mid-flight failures would mean reaching
-/// into rmcp's type-erased transport error, exactly the coupling argued
-/// against above. `store_unavailable` likewise stays a *direct* secret-store
-/// probe, never a classification of rmcp's overloaded `InternalError`.
+/// **OAuth providers also report `needs_auth`**, from two typed sources: the
+/// proactive `AuthClient::get_access_token()` probe, which returns
+/// `AuthorizationRequired` before any request reaches the MCP server, and
+/// rmcp's `is_authorization_required()` on a failed request. rmcp sets the
+/// second after the server answers 401 with a `WWW-Authenticate` challenge
+/// and its one refresh and retry cannot recover: the refresh had no refresh
+/// token or got `invalid_grant`, it returned the same token, or the server
+/// answered 401 to the new token too. rmcp's error does not say which. A 401
+/// without a challenge gets no refresh and is `errored`. `store_unavailable` stays a direct
+/// secret-store probe, never a classification of rmcp's overloaded
+/// `InternalError`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ProviderStatus {
@@ -148,8 +147,14 @@ pub enum ProviderStatus {
     Errored { message: String },
     /// The secret store couldn't be read (e.g. keychain locked/absent).
     StoreUnavailable,
-    /// OAuth provider with no usable credentials (never signed in, signed out,
-    /// or refresh failed) — the fix is signing in, not debugging a server.
+    /// OAuth provider whose credentials no longer work: never signed in,
+    /// signed out, a refresh rejected with `invalid_grant`, or a token the
+    /// server keeps answering 401 to, with a `WWW-Authenticate` challenge,
+    /// after rmcp's refresh and retry. A 401 without a challenge is `Errored`.
+    /// The fix is signing in, not debugging a server. A refresh that fails any
+    /// other way is `Errored`: a network error, a 5xx, or an `invalid_client`,
+    /// `unauthorized_client`, or `invalid_scope` answer. Every OAuth row keeps
+    /// its Sign in button, so the user can still sign in again from there.
     NeedsAuth,
     /// No sync has recorded a status yet (e.g. just added, not yet built).
     Unknown,
@@ -878,7 +883,11 @@ impl PromptService {
             }
             let provider =
                 McpProvider::new_oauth(name.clone(), canonical, client, self.provider_timeout);
-            provider.list_uncapped().await.map(Outcome::Listed)
+            match provider.list_uncapped().await {
+                Ok(prompts) => Ok(Outcome::Listed(prompts)),
+                Err(PromptError::McpNeedsAuth { .. }) => Ok(Outcome::NeedsAuth),
+                Err(e) => Err(e),
+            }
         })
         .await;
 
@@ -1318,6 +1327,10 @@ impl PromptService {
         )
         .render_uncapped(name, args)
         .await
+        .map_err(|e| match e {
+            PromptError::McpNeedsAuth { .. } => self.needs_auth(provider_name),
+            other => other,
+        })
     }
 
     /// A render-path needs-sign-in: build the typed error and invalidate the

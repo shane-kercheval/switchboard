@@ -3786,6 +3786,7 @@ async fn live_antigravity_reads_account_usage() {
             .and_then(|description| description.strip_prefix("Models within this group: "));
         assert!(membership.is_some_and(|models| !models.trim().is_empty()));
         for name in membership.unwrap_or_default().split(", ") {
+            let name = name.trim();
             assert!(
                 catalog.id_for_label(name).is_some(),
                 "agy usage names the model {name:?}, which matches no label in \
@@ -3816,17 +3817,20 @@ async fn live_antigravity_reads_account_usage() {
                     .as_f64()
                     .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
             );
-            // agy sends a pool's 5-hour window with `disabled: true` and no reset
-            // time while the pool's weekly limit is used up.
-            match bucket["reset_time"].as_str() {
-                Some(reset) => assert!(
-                    matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
-                        && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
-                    "reset_time must be RFC 3339 with a T separator"
-                ),
+            // agy omits reset_time from a pool's 5-hour window, which it marks
+            // `disabled: true`, while the pool's weekly limit is used up.
+            match bucket.get("reset_time") {
+                Some(reset) => {
+                    let reset = reset.as_str().expect("reset_time must be a string");
+                    assert!(
+                        matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
+                            && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
+                        "reset_time must be RFC 3339 with a T separator"
+                    );
+                }
                 None => assert!(
                     bucket["disabled"].as_bool() == Some(true),
-                    "reset_time must be a string on a window agy does not mark disabled"
+                    "reset_time may be missing only from a window agy marks disabled"
                 ),
             }
         }

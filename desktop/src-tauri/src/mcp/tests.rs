@@ -461,23 +461,30 @@ fn assert_lists_the_offered_models(description: &str, tool: &str) {
             format!("{id} ({label})")
         }
     };
-    for (harness, list) in [
-        ("claude_code", model_list::claude_code().unwrap()),
-        ("codex", model_list::codex().unwrap()),
+    for (harness, list, note) in [
+        (
+            "claude_code",
+            model_list::claude_code().unwrap(),
+            ", each the newest model of its family (a full model id also works)",
+        ),
+        ("codex", model_list::codex().unwrap(), ""),
     ] {
         let line = line_after(description, &format!("- {harness}: models "), tool);
         let (models, efforts) = line
             .rsplit_once("; efforts ")
             .unwrap_or_else(|| panic!("{tool}: the {harness} line has no efforts: {line}"));
+        let models = models
+            .strip_suffix(note)
+            .unwrap_or_else(|| panic!("{tool}: the {harness} models should end {note:?}: {line}"));
         let names: Vec<String> = list
             .models
             .iter()
             .map(|model| entry_name(&model.value, &model.label))
             .collect();
-        let rest = models.strip_prefix(&names.join(", "));
-        assert!(
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(", ")),
-            "{tool}: the {harness} line should list {names:?}: {line}"
+        assert_eq!(
+            models.split(", ").collect::<Vec<_>>(),
+            names,
+            "{tool}: the {harness} line should list exactly the offered models"
         );
         assert_eq!(
             efforts,

@@ -49,7 +49,7 @@ use crate::ops::send::{
     wait_send_budget,
 };
 use crate::ops::usage;
-use crate::ops::wait::{ProgressHook, WaitBudget};
+use crate::ops::wait::{MAX_WAIT_WITH_KEEPALIVE, Outcome, ProgressHook, WaitBudget};
 use crate::ops::workflow::{self, RunWorkflowRequest};
 use crate::ops::{RESULT_BUDGET_CHARS, output_page_chars, result_budget_chars};
 use crate::state::AppState;
@@ -1408,6 +1408,32 @@ impl CallContext {
         }
     }
 
+    /// A listing's busy checks wait on any agent still starting a turn. A
+    /// client that sent a progress token gets the progress a wait gets, up to
+    /// the hour a call can be kept alive, and with it the HTTP status a client
+    /// without a session needs before 60 seconds. Without a token there is no
+    /// progress to send, and a deadline would fail a listing that Claude
+    /// Desktop's Chat mode still accepts after 72 seconds, so the listing runs
+    /// to its end.
+    async fn listing<T>(
+        &self,
+        tool: &'static str,
+        listed: impl Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        if !self.can_keep_alive {
+            return listed.await;
+        }
+        let budget = self.budget(Some(MAX_WAIT_WITH_KEEPALIVE.as_secs()));
+        match budget.run(listed).await {
+            Outcome::Done(listed) => listed,
+            Outcome::Timeout => Err(AppError::ListingTimedOut {
+                tool,
+                seconds: budget.effective_timeout().as_secs(),
+            }),
+            Outcome::Cancelled => Err(AppError::Interrupted),
+        }
+    }
+
     /// The result budget for this call: the caller's `max_chars`, or the
     /// full budget, or [`NO_PROGRESS_RESULT_CHARS`] for a client that sends no
     /// progress token, so Claude Desktop through `mcp-remote` gets results it
@@ -1463,11 +1489,13 @@ pub async fn call(tool: ToolName, args: JsonObject, cx: &CallContext) -> Result<
     match tool {
         ToolName::ListProjects => {
             let a: ListProjectsArgs = parse(args)?;
-            Reply::plain(&read::list_projects(state, a.include_archived, &cx.cancel).await?)
+            let listed = read::list_projects(state, a.include_archived, &cx.cancel);
+            Reply::plain(&cx.listing(tool.as_str(), listed).await?)
         }
         ToolName::ListAgents => {
             let a: ProjectArgs = parse(args)?;
-            Reply::plain(&read::list_agents(state, a.project_id, cx.home(), &cx.cancel).await?)
+            let listed = read::list_agents(state, a.project_id, cx.home(), &cx.cancel);
+            Reply::plain(&cx.listing(tool.as_str(), listed).await?)
         }
         ToolName::GetUsage => {
             parse::<NoArgs>(args)?;

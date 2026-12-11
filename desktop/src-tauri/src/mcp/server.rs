@@ -13,28 +13,38 @@
 //! to finish: a wait returns the state it has, and a send or workflow start
 //! still preparing stops before dispatch (a send already dispatching keeps
 //! going: each runs as its own task). From that moment every new call but a
-//! cancel is refused, because turning access off is the user's brake. The calls get a moment to answer, so a client waiting on
-//! one receives a reply rather than a dropped stream, which `rmcp`'s own
-//! client would retry forever. Then `rmcp`'s token ends every session and
-//! open stream, and only then is `axum` shut down: its graceful shutdown
-//! waits for open connections, and an MCP session can hold an event stream
-//! open indefinitely (`rmcp` keeps it alive every 15 seconds), so shutting
-//! `axum` down first could hang and leave the port bound. A connection still
-//! open after a short grace is dropped. The calls need telling separately
-//! because `rmcp` does not cancel a tool call when its client goes away, and
-//! ending a session does not end the calls running in it.
+//! cancel is refused, because turning access off is the user's brake. The
+//! calls get a moment to answer, so a client waiting on one receives a reply
+//! rather than a dropped stream, which `rmcp`'s own client would retry
+//! forever. Then `rmcp`'s token ends every session and every open stream, a
+//! sessionless call's included, and only then is `axum` shut down: its
+//! graceful shutdown waits for open connections, and an MCP session can hold
+//! an event stream open indefinitely (`rmcp` keeps it alive every 15
+//! seconds), so shutting `axum` down first could hang and leave the port
+//! bound. A connection still open after a short grace is dropped. The calls
+//! need telling separately because on a session `rmcp` does not cancel a tool
+//! call when its client goes away, and ending a session does not end the
+//! calls running in it.
 //!
-//! **Session keep-alive.** `rmcp` ends a session after 300 seconds without a
-//! message in either direction, but only while the client holds no GET stream
-//! and no request waits on a connected stream, so a long call keeps its session
-//! open. Clients whose idle session expired reconnect on their own. A long wait
-//! still sends progress every 60 seconds, because Claude Code aborts a call
-//! that is silent for 300 seconds.
+//! **Protocol versions.** The server offers versions up to 2026-07-28 and
+//! serves two kinds of client on the one endpoint. A client that opens with
+//! `initialize` (Codex, `mcp-remote`) gets a session and cancels a call with
+//! `notifications/cancelled`. A client on 2026-07-28 (Claude Code, which
+//! opens with `server/discover`) has no session: it sends its version and
+//! capabilities with every request, and cancels a call by closing that call's
+//! response stream. `rmcp` ignores a `notifications/cancelled` that arrives
+//! without a session.
 //!
-//! **Protocol versions.** The server accepts versions up to 2025-11-25, so
-//! clients that negotiate a version get a session. Claude Code first sends
-//! `server/discover` for 2026-07-28; `rmcp` refuses it with 400 and Claude
-//! Code falls back to `initialize`.
+//! **Keeping a long call alive.** `rmcp` ends a session after 300 seconds
+//! without a message in either direction, but only while the client holds no
+//! GET stream and no request waits on a connected stream, so a long call keeps
+//! its session open; clients whose idle session expired reconnect on their
+//! own. A sessionless call holds only its own response stream, which nothing
+//! expires. Either way a long wait sends progress 5 seconds in and every 60
+//! seconds after (see [`crate::ops::wait`]): Claude Code aborts a call that
+//! is silent for 300 seconds, and drops a sessionless request whose HTTP
+//! status has not arrived after 60, which `rmcp` sends only with the call's
+//! first message.
 
 use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -76,7 +86,7 @@ pub(crate) const CALLS_GRACE: Duration = Duration::from_secs(2);
 /// sessions end. The reply crosses in-process channels, so this is generous.
 const REPLY_FLUSH: Duration = Duration::from_millis(200);
 /// How long a stop waits for open connections after ending every session.
-const STOP_GRACE: Duration = Duration::from_secs(2);
+pub(super) const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How often an open event stream is pinged so the connection stays up:
 /// `rmcp`'s default. An open stream keeps its session open, so without pings a
 /// connection that dropped silently would hold its session open forever.
@@ -138,13 +148,10 @@ impl ServerHandler for SwitchboardServer {
             .with_instructions(tools::instructions())
     }
 
-    // Capped below 2026-07-28 so clients that negotiate a version (Claude Code,
-    // Codex) open a session, which cancel, shutdown, and keep-alive here depend
-    // on. It does not stop a request whose `_meta` carries 2026-07-28's
-    // per-request fields: `rmcp` serves that without a session even when it
-    // names a version the server supports, and has no setting to refuse it.
+    // A ceiling rather than `rmcp`'s default of every version it knows, so a
+    // version a later `rmcp` adds is not offered before it is tested here.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2026_07_28))
     }
 
     async fn list_tools(
@@ -189,10 +196,11 @@ impl ServerHandler for SwitchboardServer {
         };
         let _in_flight = self.in_flight.enter();
         let started = Instant::now();
-        // A client's own cancellation, or its session ending, drops the call.
-        // That is safe for every tool: a wait has nothing to undo, and a send
-        // runs as its own task, so dropping its caller never leaves it
-        // half-done.
+        // The client's cancellation drops the call: `notifications/cancelled`
+        // or the session ending for a client with a session, the call's
+        // response stream closing for one without. That is safe for every
+        // tool: a wait has nothing to undo, and a send runs as its own task,
+        // so dropping its caller never leaves it half-done.
         let outcome = tokio::select! {
             outcome = run(tool, args, &cx) => Some(outcome),
             () = context.ct.cancelled() => None,
@@ -240,7 +248,7 @@ fn error_body(code: &str, error: &AppError) -> String {
 }
 
 /// Sends a progress notification on the call's token each time the wait
-/// budget asks: every 60 seconds while a kept-alive call waits.
+/// budget asks: 5 seconds into a kept-alive call and every 60 seconds after.
 fn progress_hook(
     context: &RequestContext<RoleServer>,
     token: rmcp::model::ProgressToken,
@@ -252,11 +260,11 @@ fn progress_hook(
         let peer = peer.clone();
         let param = ProgressNotificationParam::new(token.clone(), f64::from(progress))
             .with_message("still waiting");
-        tokio::spawn(async move {
+        Box::pin(async move {
             if let Err(error) = peer.notify_progress(param).await {
                 tracing::debug!(%error, "could not send a progress notification");
             }
-        });
+        })
     })
 }
 
@@ -412,6 +420,8 @@ pub(super) fn router(
     };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
+        // No event store: with one, `rmcp` keeps a sessionless call running
+        // after its client closes the stream, so closing would not cancel it.
         Arc::new(LocalSessionManager::default()),
         config,
     );

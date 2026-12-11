@@ -239,6 +239,32 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - `build_oauth_client` in `crates/prompts/src/service.rs`, and `load_sync` and `clear_sync` in `crates/prompts/src/oauth.rs`.
 - `AuthorizationManager::initialize_from_store` in rmcp 3.13.0, `src/transport/auth.rs`.
 
+## Some MCP tools can send nothing for 60 seconds, and a client without a session drops them
+
+**What a user would get.** An orchestrating agent connected to Switchboard's MCP server without a session, as Claude Code connects, gets an answer from every tool, never a dropped call, while an agent in the project is slow to start a turn or a filesystem the tool reads is slow to answer.
+
+**What we know.**
+
+- A client that connects on protocol 2026-07-28 has no session, and `rmcp` sends such a call's HTTP status only with the call's first message. Claude Code drops a request whose status has not arrived after 60 seconds, so it drops any call that sends nothing for its first 60 seconds. Measured with Claude Code 2.1.337 on 2026-12-10. A client with a session, such as Codex 0.174.0, receives the status at once and is not affected.
+- When the client sent a progress token, the waits and the two listings, `list_projects` and `list_agents`, run under a wait budget that sends a progress notification 5 seconds into the call and every 60 seconds after, for up to an hour. At the hour a wait returns what it has, and a listing ends with an error saying it changed nothing. Without a token there is no progress to send: a wait returns what it has at 50 seconds, and a listing runs to its end, because Claude Desktop's Chat mode sends no token and still accepts a result after 72 seconds.
+- These tools have no such budget. What can make each one take longer than 60 seconds, read from the code on 2026-12-10 and not measured:
+  - `archive_project` runs the busy check `list_projects` runs (`project_is_busy` in `ops/read.rs`), which asks the actor of each agent in the project whether the agent has work. An actor answers no check while it is starting a turn, so the check waits until the turn has started.
+  - `remove_agent` asks the agent's actor whether it would accept a send (`accepts_now`), which waits the same way, and then waits for the actor to shut down (`remove_agent_impl`).
+  - `read_workflow_run` can ask an agent's actor which recipients are unfinished, for each send in the run whose state is no longer held in memory (`current_send` and `journal_fallback` in `ops/send.rs`), and that question waits the same way.
+  - `read_conversation`, `read_reply`, and `read_latest_reply` read the project's journal and the agents' session files, so their time grows with those files' size. They ask no actor. Whether any real session file takes 60 seconds to read is not known.
+  - `describe_workflow` waits for a prompt sync when the workflow names a prompt that is not cached yet. The sync queries the MCP prompt servers in parallel, each held to 10 seconds (`PROVIDER_TIMEOUT` in `crates/prompts/src/service.rs`), so it stays well under 60 seconds unless it waits behind a sync already running.
+- `list_projects` calls `is_dir()` on each project's working directory (`list_projects_impl` in `commands.rs`), and `list_agents` reads the project's agent registry from the store (`list_project_agents_readonly_impl`, called from `ops/read.rs`). Both run synchronously, before the listing's first progress notification can be sent, so a stalled filesystem, such as a disconnected network mount holding a working directory, blocks the call with no progress. Read from the code, not measured.
+- Each step of a real turn start has its own bound, such as 10 seconds for `codex --version`, so an actor that does not answer for 60 seconds has not been observed. The listings' case was reproduced only with a test adapter that holds the turn start open (`holding_dispatch`).
+
+**Why it waits.** Ending these tools at a deadline is not safe the way it is for a listing. A timeout partway through `archive_project` or `remove_agent` can leave the change made or half made, so the error cannot say the call changed nothing, and each needs its own design for what a timeout means. No real call to these tools has been seen to take 60 seconds.
+
+**A candidate approach.** This is recorded, not decided. One option is to run each tool's read-only first step, such as the busy check, under the listings' budget, so a timeout there changes nothing and says so, and to send progress without a deadline during the step that changes state. The read tools could take the listings' budget whole.
+
+**Where the detail is.**
+
+- `docs/research/mcp-client-behavior.md`, the 2026-12-10 entry under "Later observations", for Claude Code's 60-second limit and how it was measured.
+- `CallContext::listing` in `desktop/src-tauri/src/mcp/tools.rs` and `WaitBudget` in `desktop/src-tauri/src/ops/wait.rs`, for the budget the listings run under.
+
 ## The Antigravity picker keeps its own list of effort levels
 
 **What a user would get.** When Google gives an Antigravity model a new effort level, such as `max`, every picker offers it as soon as a maintainer adds it to the model table, `desktop/src/lib/antigravityModels.json`. Today the maintainer also has to edit the window's own list. Users see no difference.

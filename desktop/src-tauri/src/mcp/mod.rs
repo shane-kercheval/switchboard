@@ -183,8 +183,8 @@ impl AgentAccess {
     }
 
     /// Replace the token. A running listener restarts, which ends every open
-    /// session, so every client is cut off at once rather than at its next
-    /// request.
+    /// session and every call in flight, so no client goes on using the old
+    /// token.
     pub async fn regenerate_token(&self) -> Result<AgentAccessStatus, AppError> {
         let mut inner = self.inner.lock().await;
         token::regenerate(self.secrets.as_ref())?;

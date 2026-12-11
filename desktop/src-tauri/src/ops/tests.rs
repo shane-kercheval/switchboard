@@ -2339,6 +2339,7 @@ async fn a_kept_alive_forward_fires_progress_past_five_minutes_and_completes() {
     let counter = Arc::clone(&ticks);
     let budget = WaitBudget::new(Some(3_600), true).with_progress(Arc::new(move || {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(()))
     }));
     let releaser = Arc::clone(&gate);
     tokio::spawn(async move {

@@ -2,7 +2,7 @@
 
 **Captured:** 2026-10-10
 **Versions:** Claude Code 2.1.289 (CLI, interactive and `-p`); Codex CLI 0.161.0 (model GPT-6-Astra, medium effort); Claude Desktop 2.31226.1 (Chat, and Code in Local mode) through `mcp-remote` 0.14.3; probe server on `rmcp` 1.7.0.
-**Decision:** Every `wait_*` call defaults to 50 seconds, and a call that carries no progress token is capped there. A call with a progress token may ask for up to an hour, with progress every 60 seconds. Results stay under 25,000 serialized characters (superseded: the MCP plan's revision 10 sets 100,000 for every client). No client needs MCP tasks. Claude Desktop uses `mcp-remote`, and Codex is configured per folder, in a trusted orchestration folder (both superseded 2026-11-14: Desktop's Code tab uses the Claude Code entry, named `switchboard`, and `mcp-remote` serves Chat under the name `switchboard-chat`, since with two entries named `switchboard` the Code tab calls through the bridge; Codex is configured in `~/.codex/config.toml`; see "Later observations"). Details and the measurements behind each are in "Decisions this note settles".
+**Decision:** Every `wait_*` call defaults to 50 seconds, and a call that carries no progress token is capped there. A call with a progress token may ask for up to an hour, with progress every 60 seconds (from 2026-12-10, the first 5 seconds into the call; see "Later observations"). Results stay under 25,000 serialized characters (superseded: the MCP plan's revision 10 sets 100,000 for every client). No client needs MCP tasks. Claude Desktop uses `mcp-remote`, and Codex is configured per folder, in a trusted orchestration folder (both superseded 2026-11-14: Desktop's Code tab uses the Claude Code entry, named `switchboard`, and `mcp-remote` serves Chat under the name `switchboard-chat`, since with two entries named `switchboard` the Code tab calls through the bridge; Codex is configured in `~/.codex/config.toml`; see "Later observations"). Details and the measurements behind each are in "Decisions this note settles".
 **Consumed by:** [implementation_plans/2026-10-09-mcp.md](../implementation_plans/2026-10-09-mcp.md) (M0; the numbers M1, M3, and M4 use)
 
 ## Question
@@ -316,3 +316,61 @@ Measurements made after the milestones, each with how it was made.
     Code tab session's `wait_send` with `timeout_seconds` 600 on a 96-second turn returned in
     one call, with no `capped_to_seconds` and `seconds_since_ended` 0. The setup with a
     `switchboard-chat` entry beside the direct entry was not measured.
+- **2026-12-10, Claude Code without a session (protocol 2026-07-28).** Versions: Claude Code
+  2.1.337 and 2.1.289 (`claude -p`, Haiku) and Codex 0.174.0 against Switchboard's server on `rmcp` 3.13.0,
+  offering protocol versions up to 2026-07-28. Measured with the live tests
+  `live_claude_client_*` and `live_codex_client_*` in `desktop/src-tauri/src/mcp/tests.rs`,
+  which print every HTTP exchange with the times its request arrived, its status went out,
+  and its response ended.
+  - **How Claude Code connects.** It sends `server/discover` at 2026-07-28. When that
+    succeeds, it never sends `initialize`, never receives a session id, and opens no `GET`
+    stream. Every POST carries the headers `MCP-Protocol-Version: 2026-07-28` and
+    `Mcp-Method` (and `Mcp-Name` on `tools/call`), and a `_meta` holding
+    `io.modelcontextprotocol/protocolVersion`, `clientInfo`, `clientCapabilities`,
+    `claudecode/toolUseId`, and an integer `progressToken`. Against a server that offers
+    only 2025-11-25 and earlier, `server/discover` gets 400 and Claude Code falls back to
+    `initialize` at 2025-11-25 with a session.
+  - **A long call whose first message comes late.** `rmcp` sends the HTTP status of a reply
+    without a session only with the call's first message. A 65-second `wait_send` whose first
+    progress notification was due at 60 seconds never received a status: Claude Code dropped
+    the request 60.0 seconds after sending it, and its tool result read "Error: The operation
+    timed out." (two runs). These runs don't separate a limit on the status from a limit on
+    any silence, because once the status is out the server's 15-second SSE pings satisfy
+    either.
+  - **A long call with progress from its start.** With the first progress notification sent
+    when the wait started (the schedule tried before the final one below), the status went out
+    within a millisecond, and a 65-second and a 330-second `wait_send` both returned their
+    result, with progress at 0 seconds and every 60 after. A call without a session therefore outlives the 300-second silence limit of E2 and
+    E3 the way a call in a session does.
+  - **Interrupt.** SIGINT to `claude -p` during a wait closed that call's connection, with no
+    `notifications/cancelled` and no `DELETE`, and the call ended on the server within 4 ms.
+    With a session, Claude Code 2.1.337 sends `notifications/cancelled` instead.
+  - **Exit.** Claude Code sends nothing when it exits, with a session or without one.
+  - **Claude Code 2.1.289.** Run with the same live tests, from the npm package
+    `@anthropic-ai/claude-code-darwin-arm64@2.1.289` placed first on `PATH`. It connects the way
+    2.1.337 does: `server/discover` at 2026-07-28, then every request without a session and with
+    a `_meta` that `rmcp` accepts as complete, so every call got 200. On interrupt it closed the
+    call's connection before the status went out, and the call ended on the server. 2.1.289 is
+    the oldest version tested without a session.
+  - **A notification after the result.** In the 2.1.289 run, a 65-second `wait_send` whose
+    progress was due at 5 and 65 seconds sent its second notification after its result,
+    because the server sent each notification from a separate task and the tick at 65 seconds
+    fired as the wait ended. The server now sends each notification before the wait goes on.
+  - **Codex.** Codex 0.174.0 does not offer 2026-07-28. With the server offering it, Codex
+    sent `initialize` at 2025-06-18, received a session, opened a `GET` stream, and sent
+    `DELETE` when it exited.
+  - **The final schedule, live.** With the first notification 5 seconds into the call and each
+    sent before the wait goes on, the last runs of `live_claude_client_*` (Claude Code 2.1.337)
+    and `live_codex_client_*` (Codex 0.174.0) passed. Claude Code, without a session, received
+    the 65-second `wait_send`'s HTTP status 5.0 seconds after its request, then progress 1,
+    progress 2 at 65 seconds, and the result last. Codex, in its session, received the status
+    at once, then progress 1, progress 2, and the result. A `list_projects` that finished in
+    milliseconds sent no progress to either client. On interrupt, Claude Code closed the call's
+    connection 2 seconds into the wait, before its status, and the call ended on the server;
+    Codex sent `notifications/cancelled`, the call ended within 1 ms, and Codex sent `DELETE`.
+  - **What followed.** The server offers protocol versions up to 2026-07-28. A kept-alive call
+    fires its first progress notification 5 seconds in, so a call that finishes sooner sends
+    none, then one every 60 seconds, and sends each before the call's result
+    (`desktop/src-tauri/src/ops/wait.rs`). A `list_projects` or `list_agents` call with a progress
+    token runs under the same budget, because its busy checks wait on any agent still starting
+    a turn; without a token it runs to its end, with no deadline.

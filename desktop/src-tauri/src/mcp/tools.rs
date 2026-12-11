@@ -159,8 +159,8 @@ account. A Claude reading is as old as the newest Claude reply anywhere in the a
 Antigravity readings can predate the turn that just finished. Each window's observed_at says. \
 Call get_usage to refresh Codex and Antigravity when eligible.";
 
-/// The models and efforts the window's pickers offer, for the descriptions of
-/// the tools that set them. Read from the files the pickers read, so the two
+/// The model ids and efforts the window's pickers offer, for the descriptions
+/// of the tools that set them. Read from the files the pickers read, so the two
 /// cannot disagree; a value not listed still reaches the harness.
 fn known_models() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(known_models_text);
@@ -168,24 +168,18 @@ fn known_models() -> &'static str {
 }
 
 fn known_models_text() -> String {
-    let mut lines = vec![
-        "Models and efforts the window offers. Pass the id, not the display name in parentheses:"
-            .to_owned(),
-    ];
-    if let Ok(list) = model_list::claude_code() {
-        lines.push(format!(
-            "- claude_code: models {}, each the newest model of its family (a full model id also \
-             works); efforts {}.",
-            model_names(&list.models),
-            list.efforts.join(", ")
-        ));
-    }
-    if let Ok(list) = model_list::codex() {
-        lines.push(format!(
-            "- codex: models {}; efforts {}.",
-            model_names(&list.models),
-            list.efforts.join(", ")
-        ));
+    let mut lines = vec!["Model ids and efforts the window offers:".to_owned()];
+    for (harness, list) in [
+        ("claude_code", model_list::claude_code()),
+        ("codex", model_list::codex()),
+    ] {
+        if let Ok(list) = list {
+            lines.push(format!(
+                "- {harness}: models {}; efforts {}.",
+                model_ids(&list.models),
+                list.efforts.join(", ")
+            ));
+        }
     }
     if let Ok(catalog) = model_catalog::catalog() {
         let models: Vec<String> = catalog
@@ -196,7 +190,7 @@ fn known_models_text() -> String {
                     .efforts
                     .as_ref()
                     .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
-                format!("{}: {efforts}", model_name(&model.value, &model.label))
+                format!("{}: {efforts}", model.value)
             })
             .collect();
         lines.push(format!(
@@ -207,21 +201,12 @@ fn known_models_text() -> String {
     lines.join("\n")
 }
 
-fn model_names(models: &[ModelOption]) -> String {
+fn model_ids(models: &[ModelOption]) -> String {
     models
         .iter()
-        .map(|model| model_name(&model.value, &model.label))
+        .map(|model| model.value.as_str())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// The id, followed by the display name only where it says more than the id.
-fn model_name(id: &str, label: &str) -> String {
-    if id.eq_ignore_ascii_case(label) {
-        id.to_owned()
-    } else {
-        format!("{id} ({label})")
-    }
 }
 
 // --- the catalog ---------------------------------------------------------------

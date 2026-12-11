@@ -451,40 +451,25 @@ async fn the_tool_list_is_the_catalog_and_declares_the_result_size() {
 }
 
 /// `agy --model` takes an id, not a display name, so the tools that set a model
-/// list each offered id with its efforts, and the display name beside an id it
-/// differs from.
+/// list each offered model by id with its efforts.
 fn assert_lists_the_offered_models(description: &str, tool: &str) {
-    let entry_name = |id: &str, label: &str| {
-        if id.eq_ignore_ascii_case(label) {
-            id.to_owned()
-        } else {
-            format!("{id} ({label})")
-        }
-    };
-    for (harness, list, note) in [
-        (
-            "claude_code",
-            model_list::claude_code().unwrap(),
-            ", each the newest model of its family (a full model id also works)",
-        ),
-        ("codex", model_list::codex().unwrap(), ""),
+    for (harness, list) in [
+        ("claude_code", model_list::claude_code().unwrap()),
+        ("codex", model_list::codex().unwrap()),
     ] {
         let line = line_after(description, &format!("- {harness}: models "), tool);
         let (models, efforts) = line
             .rsplit_once("; efforts ")
             .unwrap_or_else(|| panic!("{tool}: the {harness} line has no efforts: {line}"));
-        let models = models
-            .strip_suffix(note)
-            .unwrap_or_else(|| panic!("{tool}: the {harness} models should end {note:?}: {line}"));
-        let names: Vec<String> = list
+        let ids: Vec<&str> = list
             .models
             .iter()
-            .map(|model| entry_name(&model.value, &model.label))
+            .map(|model| model.value.as_str())
             .collect();
         assert_eq!(
             models.split(", ").collect::<Vec<_>>(),
-            names,
-            "{tool}: the {harness} line should list exactly the offered models"
+            ids,
+            "{tool}: the {harness} line should list exactly the offered model ids"
         );
         assert_eq!(
             efforts,
@@ -507,7 +492,7 @@ fn assert_lists_the_offered_models(description: &str, tool: &str) {
                 .efforts
                 .as_ref()
                 .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
-            format!("{}: {efforts}", entry_name(&model.value, &model.label))
+            format!("{}: {efforts}", model.value)
         })
         .collect();
     assert_eq!(

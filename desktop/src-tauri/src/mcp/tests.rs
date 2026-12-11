@@ -19,6 +19,8 @@ use switchboard_core::{
 };
 use switchboard_harness::HarnessAdapter as _;
 use switchboard_harness::antigravity::account_usage::AntigravityAccountUsage;
+use switchboard_harness::antigravity::model_catalog;
+use switchboard_harness::model_list;
 use switchboard_prompts::{InMemorySecretStore, SecretStore};
 use tokio::sync::Notify;
 
@@ -439,9 +441,64 @@ async fn the_tool_list_is_the_catalog_and_declares_the_result_size() {
     let wait = tools.iter().find(|t| t.name == "wait_send").unwrap();
     let description = wait.description.as_deref().unwrap();
     assert!(description.contains("Claude Code") && description.contains("Codex"));
+    for name in ["create_agent", "set_agent_model_and_effort"] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_lists_the_offered_models(tool.description.as_deref().unwrap(), name);
+    }
 
     client.cancel().await.unwrap();
     listener.stop().await;
+}
+
+/// A caller that passed a display name got a failed turn naming the effort, so
+/// the tools that set a model list each offered id with its efforts, and the
+/// display name beside an id it differs from.
+fn assert_lists_the_offered_models(description: &str, tool: &str) {
+    for (harness, list) in [
+        ("claude_code", model_list::claude_code().unwrap()),
+        ("codex", model_list::codex().unwrap()),
+    ] {
+        let line = description
+            .lines()
+            .find(|line| line.starts_with(&format!("- {harness}: ")))
+            .unwrap_or_else(|| panic!("{tool} has no {harness} line:\n{description}"));
+        for model in &list.models {
+            let named = if model.value.eq_ignore_ascii_case(&model.label) {
+                model.value.clone()
+            } else {
+                format!("{} ({})", model.value, model.label)
+            };
+            assert!(
+                line.contains(&named),
+                "{tool}: {harness} lacks {named}: {line}"
+            );
+        }
+        let efforts = format!("efforts {}.", list.efforts.join(", "));
+        assert!(
+            line.ends_with(&efforts),
+            "{tool}: {harness} lacks {efforts}: {line}"
+        );
+    }
+    let catalog = model_catalog::catalog().unwrap();
+    let line = description
+        .lines()
+        .find(|line| line.starts_with("- antigravity"))
+        .unwrap_or_else(|| panic!("{tool} has no antigravity line:\n{description}"));
+    for model in &catalog.models {
+        let efforts = model.efforts.as_ref().unwrap().join(", ");
+        let named = format!("{} ({}): {efforts}", model.value, model.label);
+        assert!(
+            line.contains(&named),
+            "{tool}: antigravity lacks {named}: {line}"
+        );
+    }
+    for left_out in catalog.left_out.iter().chain(&catalog.retired) {
+        assert!(
+            !description.contains(&left_out.model.value),
+            "{tool} lists {}, which the window does not offer",
+            left_out.model.value
+        );
+    }
 }
 
 #[tokio::test]

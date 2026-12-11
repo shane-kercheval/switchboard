@@ -89,11 +89,7 @@ pub(super) fn reply_model_from_line(
         .rsplit_once('-')
         .filter(|(base, effort)| !base.trim().is_empty() && super::EFFORT_LEVELS.contains(effort))
         .map_or((id, None), |(id, effort)| (id, Some(effort.to_owned())));
-    let label = super::model_catalog::catalog()
-        .ok()
-        .and_then(|catalog| catalog.label(id))
-        .unwrap_or(id);
-    Some((label.to_owned(), effort))
+    Some((id.to_owned(), effort))
 }
 
 /// A tool invocation inside a `PLANNER_RESPONSE.tool_calls[]`. Compact

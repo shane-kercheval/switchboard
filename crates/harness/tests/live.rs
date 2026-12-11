@@ -5825,10 +5825,10 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
     )
     .await;
     let (m1, _) = turn_end_model_effort(&events1).expect("turn 1 TurnEnd");
-    assert!(
-        m1.as_deref()
-            .is_some_and(|m| m.contains("Gemini 4 Hydrogen")),
-        "turn 1 per-turn model = Gemini 4 Hydrogen; got {m1:?}"
+    assert_eq!(
+        m1.as_deref(),
+        Some("gemini-4-hydrogen"),
+        "turn 1 per-turn model"
     );
     let conversation_id = antigravity_capture(&events1).expect("captured conversation id");
 
@@ -5850,9 +5850,10 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
     )
     .await;
     let (m2, _) = turn_end_model_effort(&events2).expect("turn 2 TurnEnd");
-    assert!(
-        m2.as_deref().is_some_and(|m| m.contains("Gemini 4 Neon")),
-        "turn 2 per-turn model = Gemini 4 Neon; got {m2:?}"
+    assert_eq!(
+        m2.as_deref(),
+        Some("gemini-4-neon"),
+        "turn 2 per-turn model"
     );
 
     // The reopened transcript reports the model each turn ran on.
@@ -5860,19 +5861,15 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
         load_antigravity_transcript(&home_dir(), cwd.path(), Some(conversation_id), agent_id)
             .expect("hydrate");
     let models = hydrated_turn_models(&hydrated);
-    assert!(
-        models
-            .first()
-            .and_then(Option::as_deref)
-            .is_some_and(|m| m.contains("Gemini 4 Hydrogen")),
-        "hydrated turn 1 = Gemini 4 Hydrogen; got {models:?}"
+    assert_eq!(
+        models.first().and_then(Option::as_deref),
+        Some("gemini-4-hydrogen"),
+        "hydrated turn 1; got {models:?}"
     );
-    assert!(
-        models
-            .last()
-            .and_then(Option::as_deref)
-            .is_some_and(|m| m.contains("Gemini 4 Neon")),
-        "hydrated last turn = Gemini 4 Neon; got {models:?}"
+    assert_eq!(
+        models.last().and_then(Option::as_deref),
+        Some("gemini-4-neon"),
+        "hydrated last turn; got {models:?}"
     );
 }
 

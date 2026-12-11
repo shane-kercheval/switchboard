@@ -217,18 +217,22 @@ fn an_offered_label_must_match_at_each_level() {
 }
 
 #[test]
-fn label_lookup_includes_left_out_and_retired_models() {
+fn id_lookup_includes_left_out_and_retired_models() {
     let catalog = parsed_table();
-    assert_eq!(catalog.label("gemini-4-carbon"), Some("Gemini 4 Carbon"));
     assert_eq!(
-        catalog.label("gemini-pro-orchestrator"),
-        Some("Orchestrator (Carbon)")
+        catalog.id_for_label("Gemini 4 Carbon"),
+        Some("gemini-4-carbon")
     );
     assert_eq!(
-        catalog.label("gemini-pro-orchestrator-g1-pro"),
-        Some("Orchestrator (Argon, old id)")
+        catalog.id_for_label("Orchestrator (Carbon)"),
+        Some("gemini-pro-orchestrator")
     );
-    assert!(catalog.label("custom-model").is_none());
+    assert_eq!(
+        catalog.id_for_label("Orchestrator (Argon, old id)"),
+        Some("gemini-pro-orchestrator-g1-pro")
+    );
+    assert!(catalog.id_for_label("gemini-4-carbon").is_none());
+    assert!(catalog.id_for_label("Custom Model").is_none());
 }
 
 #[test]
@@ -287,6 +291,23 @@ fn each_model_id_appears_once_in_the_table() {
             seen.insert(model.value.as_str()),
             "{} appears more than once in antigravityModels.json",
             model.value
+        );
+    }
+}
+
+/// Switchboard turns the display names `agy` writes back into ids through this
+/// table, so two models sharing a label would make that lookup pick one of them.
+#[test]
+fn each_model_label_appears_once_in_the_table() {
+    let table = parsed_table();
+    let mut seen = BTreeSet::new();
+    let left_out = table.left_out.iter().map(|left_out| &left_out.model);
+    let retired = table.retired.iter().map(|retired| &retired.model);
+    for model in table.models.iter().chain(left_out).chain(retired) {
+        assert!(
+            seen.insert(model.label.as_str()),
+            "the label {} appears more than once in antigravityModels.json",
+            model.label
         );
     }
 }
@@ -455,9 +476,8 @@ async fn dispatch_ack(
 }
 
 /// Dispatches every offered model at every level the table lists for it, and
-/// checks that the turn footer and the reopened history name the model by its
-/// picker label and level. This checks the labels and levels passed to the
-/// footer, while the CLI model-list test compares the labels independently.
+/// checks that the live turn and the reopened history name the model by its id
+/// and level, whichever of `agy`'s two model reports supplied them.
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
 #[serial_test::serial(antigravity)]
@@ -476,7 +496,7 @@ async fn live_antigravity_offered_models_dispatch_at_every_level() {
                 level.as_deref().unwrap_or("(no effort)")
             );
             let report = dispatch_ack(&adapter, &model.value, level.as_deref()).await;
-            let expected = Some((Some(model.label.clone()), level.clone()));
+            let expected = Some((Some(model.value.clone()), level.clone()));
             if !matches!(report.outcome, Some(TurnOutcome::Completed)) {
                 failures.push(format!("{pair}: the turn ended {:?}", report.outcome));
             }

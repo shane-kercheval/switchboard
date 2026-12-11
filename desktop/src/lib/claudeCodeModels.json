@@ -1,0 +1,10 @@
+{
+  "$comment": "The Claude Code models and efforts Switchboard offers. `models` are what the window's pickers show; `efforts` are the levels `--effort` accepts for every model. agentSelection.ts reads this file for the pickers, and the MCP server lists it in the create_agent and set_agent_model_and_effort descriptions (crates/harness/src/model_list.rs reads it). Each value is a family alias that resolves to the newest model of that family, so the list needs no update when Anthropic ships a model; a full model id also works. A value not listed here still reaches `claude --model` unchecked. Why these values: docs/harness-behavior.md §3.3 and §3.4.",
+  "models": [
+    { "value": "fable", "label": "Fable" },
+    { "value": "opus", "label": "Opus" },
+    { "value": "sonnet", "label": "Sonnet" },
+    { "value": "haiku", "label": "Haiku" }
+  ],
+  "efforts": ["low", "medium", "high", "xhigh", "max"]
+}

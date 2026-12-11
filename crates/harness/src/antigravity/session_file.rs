@@ -1211,7 +1211,7 @@ mod tests {
         assert!(matches!(
             reply,
             Turn::Agent { model: Some(model), effort: Some(effort), .. }
-                if model == "Gemini 4 Neon" && effort == "high"
+                if model == "gemini-4-neon" && effort == "high"
         ));
 
         let failed = content.replace(r#""CANCELED""#, r#""FAILED""#);

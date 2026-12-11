@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import type { Attachment } from "svelte/attachments";
   import type { AgentRecord, ConversationItem, ProjectId } from "$lib/types";
   import { HEARTBEAT_TIMEOUT_MS } from "$lib/types";
   import { cn, formatDuration, isIsoTimestampAfter } from "$lib/utils";
@@ -1647,74 +1648,69 @@
   const LIVE_TOP_FADE =
     "[mask-image:linear-gradient(to_bottom,transparent_0,black_2.5rem)] [-webkit-mask-image:linear-gradient(to_bottom,transparent_0,black_2.5rem)]";
 
-  /// Inner bottom-pin for a capped live region. Each streaming unit's scroll
-  /// element gets its own `PinTracker` instance, so columns pin independently
-  /// while sharing the outer transcript's exact attribution rules (see
-  /// $lib/scrollPin.ts): any genuine upward scroll releases immediately — one
-  /// wheel tick over a streaming column freezes it — the re-pin threshold
-  /// applies only on the way back down, and the region's own re-pin writes
-  /// report themselves so they read as zero-delta. `args.signal` is the unit's
-  /// streamed-content length — Svelte re-runs `update` when it changes,
-  /// re-pinning to the newest activity if still pinned. `args.key` scopes the
-  /// top-fade flag.
-  function liveScroll(node: HTMLElement, args: { key: string; signal: number }) {
-    const pin = createPinTracker();
-    // Columns pin independently, so diagnostics name the column rather than
-    // aggregating every cap under one label.
-    const scope: PinScope = `cap:${args.key}`;
-    const samplePin = (source: SampleSource): void => {
-      const sampled = geometryOf(node);
-      const pinnedBefore = pin.pinned;
-      const attribution = pin.onScrollEvent(sampled, source);
-      debugSample(scope, attribution, sampled, pinnedBefore, pin.pinned);
-    };
-    const sync = (): void => {
-      samplePin("scroll");
-      liveTopFade[args.key] = node.scrollTop > 8;
-    };
-    const wheel = (event: WheelEvent): void => {
-      const routing = wheelRouting(node, event);
-      if (routing === "ignore") return;
-      const flipped =
-        routing === "intent" ? pin.notifyIntent(event.deltaY) : pin.notifyGesture(event.deltaY);
-      debugInput(scope, event.deltaY > 0 ? "wheel-down" : "wheel-up", event.deltaY);
-      if (flipped) debugTransition(scope, "UNPIN (input)", geometryOf(node));
-    };
-    node.addEventListener("scroll", sync);
-    node.addEventListener("wheel", wheel, { passive: true });
-    node.scrollTop = node.scrollHeight;
-    pin.notifyProgrammaticWrite(geometryOf(node));
-    debugWrite(scope, geometryOf(node));
-    liveTopFade[args.key] = node.scrollTop > 8;
-    return {
-      update(next: { key: string; signal: number }): void {
-        // Same delivery race as the outer scroller (see `syncPin`): the chunk
-        // that triggers this update is handled before the browser dispatches
-        // the `scroll` event for the user's own movement inside the cap, so
-        // classify from live geometry before following. Unconditional, unlike
-        // the outer gate: an unpinned cap takes no other sample and issues no
-        // follow-write, so its `lastMax` would freeze while the stream grew —
-        // and the reader's next scroll would arrive carrying every chunk's
-        // worth of growth, which reads as an engine adjustment however small
-        // the movement was.
-        samplePin("pass");
-        if (pin.pinned) {
-          node.scrollTop = node.scrollHeight;
-          pin.notifyProgrammaticWrite(geometryOf(node));
-          debugWrite(scope, geometryOf(node));
-        }
-        liveTopFade[next.key] = node.scrollTop > 8;
-      },
-      destroy(): void {
+  /// Bottom-pin for one capped live region, with its own `PinTracker` so each
+  /// fan-out column follows or holds independently under the outer transcript's
+  /// rules ($lib/scrollPin.ts). The follow-write runs in a `$effect` because
+  /// Svelte runs effects only after a chunk is in the DOM; a write before that
+  /// leaves the cap one chunk short of the bottom.
+  function liveScroll(key: string, signal: () => number): Attachment<HTMLElement> {
+    return (node) => {
+      const pin = createPinTracker();
+      // Columns pin independently, so diagnostics name the column rather than
+      // aggregating every cap under one label.
+      const scope: PinScope = `cap:${key}`;
+      const samplePin = (source: SampleSource): void => {
+        const sampled = geometryOf(node);
+        const pinnedBefore = pin.pinned;
+        const attribution = pin.onScrollEvent(sampled, source);
+        debugSample(scope, attribution, sampled, pinnedBefore, pin.pinned);
+      };
+      const sync = (): void => {
+        samplePin("scroll");
+        liveTopFade[key] = node.scrollTop > 8;
+      };
+      const wheel = (event: WheelEvent): void => {
+        const routing = wheelRouting(node, event);
+        if (routing === "ignore") return;
+        const flipped =
+          routing === "intent" ? pin.notifyIntent(event.deltaY) : pin.notifyGesture(event.deltaY);
+        debugInput(scope, event.deltaY > 0 ? "wheel-down" : "wheel-up", event.deltaY);
+        if (flipped) debugTransition(scope, "UNPIN (input)", geometryOf(node));
+      };
+      node.addEventListener("scroll", sync);
+      node.addEventListener("wheel", wheel, { passive: true });
+      node.scrollTop = node.scrollHeight;
+      pin.notifyProgrammaticWrite(geometryOf(node));
+      debugWrite(scope, geometryOf(node));
+      liveTopFade[key] = node.scrollTop > 8;
+      $effect(() => {
+        signal();
+        untrack(() => {
+          // Sample on every chunk, pinned or not, so the tracker's previous
+          // bottom (`lastMax`) keeps up with the stream. With a stale `lastMax`,
+          // a wheel to the bottom fails to re-pin the cap if a chunk lands before
+          // its `scroll` event and moves the bottom 32px or more, and a downward
+          // scroll landing at the stale bottom or less than 32px above it
+          // re-pins the cap and jumps it to the end of the stream.
+          samplePin("pass");
+          if (pin.pinned) {
+            node.scrollTop = node.scrollHeight;
+            pin.notifyProgrammaticWrite(geometryOf(node));
+            debugWrite(scope, geometryOf(node));
+          }
+          liveTopFade[key] = node.scrollTop > 8;
+        });
+      });
+      return () => {
         node.removeEventListener("scroll", sync);
         node.removeEventListener("wheel", wheel);
         // A completed turn never re-streams, so its top-fade flag is dead now.
-        delete liveTopFade[args.key];
-      },
+        delete liveTopFade[key];
+      };
     };
   }
 
-  /// A streaming unit's content-length signal, so `liveScroll`'s `update` fires
+  /// A streaming unit's content-length signal, so `liveScroll`'s follow re-runs
   /// on every streamed token/tool mutation (item counts can stay constant).
   function liveSignalOf(turn: AgentTurn): number {
     let n = turn.items.length;
@@ -1836,7 +1832,7 @@
       )}
       data-testid="turn-live-scroll"
       data-live-region
-      use:liveScroll={{ key: liveKey, signal: liveSignalOf(turn) }}
+      {@attach liveScroll(liveKey, () => liveSignalOf(turn))}
     >
       {@render turnItems(turn, false)}
     </div>

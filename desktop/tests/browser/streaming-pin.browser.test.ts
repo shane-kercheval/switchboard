@@ -1,8 +1,18 @@
-import { tick } from "svelte";
+import { flushSync, tick } from "svelte";
 import { beforeEach, expect, test, vi } from "vitest";
 import { page } from "vitest/browser";
 
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => vi.fn()) }));
+// Captured listeners let a spec stream through the real per-agent event path
+// (see the harness header for why the map must be hoisted).
+const { listeners } = vi.hoisted(() => ({
+  listeners: new Map<string, (e: { payload: unknown }) => void>(),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, cb: (e: { payload: unknown }) => void) => {
+    listeners.set(name, cb);
+    return vi.fn();
+  }),
+}));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async () => null),
   convertFileSrc: (p: string) => `asset://localhost/${p}`,
@@ -10,7 +20,15 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("$lib/native", () => ({ copyText: vi.fn(async () => undefined) }));
 
 import { mountTranscript } from "./mount";
-import { registerAgent, seedTurns, resetState, distanceFromBottom, userScrollTo } from "./harness";
+import {
+  fireTo,
+  registerAgent,
+  seedTurns,
+  resetState,
+  distanceFromBottom,
+  userScrollTo,
+} from "./harness";
+import type { NormalizedEvent } from "$lib/types";
 import { ALICE, BOB, PROJECT_ID, agentTurn, longText, textItem, userTurn } from "./fixtures";
 
 // Standalone streaming responses use the transcript's outer scroll rather than
@@ -20,7 +38,12 @@ import { ALICE, BOB, PROJECT_ID, agentTurn, longText, textItem, userTurn } from 
 
 beforeEach(() => {
   resetState();
+  listeners.clear();
 });
+
+function fire(channel: string, event: NormalizedEvent): void {
+  fireTo(listeners as Parameters<typeof fireTo>[0], channel, event);
+}
 
 test("a standalone live response uses the transcript's outer scroll", async () => {
   await registerAgent(ALICE);
@@ -284,11 +307,11 @@ test("wheeling back to the bottom mid-stream re-pins, even when a chunk lands fi
 });
 
 test("wheeling back to the bottom of a live cap re-pins it to the stream", async () => {
-  // The same gesture race one level in: a capped column's follow-write runs
-  // when the chunk arrives, before the browser delivers the `scroll` event for
-  // the user's own wheel, so the cap must classify from live geometry when a
-  // gesture is outstanding. Two columns keep the cap (a standalone stream uses
-  // the outer scroll instead).
+  // The same gesture race one level in: a 30-line chunk lands before the
+  // browser delivers the `scroll` event for the user's wheel, so the wheel ends
+  // far above the new bottom and re-pins against the bottom the cap recorded
+  // before that chunk. Two columns keep the cap (a standalone stream uses the
+  // outer scroll instead).
   await registerAgent(ALICE);
   await registerAgent(BOB);
   const column = (agentId: string, turnId: string, lines: number) => [
@@ -388,11 +411,8 @@ test("a wheel a live cap consumes gives the transcript intent, not provenance", 
 });
 
 test("an unpinned live cap re-pins after many chunks", async () => {
-  // An unpinned cap samples nothing and writes nothing, so without the
-  // unconditional pre-sample its idea of the content height freezes while the
-  // stream grows. The reader's next scroll then arrives carrying every chunk's
-  // growth at once, which used to read as an engine adjustment however small
-  // the movement — and the cap never followed again.
+  // A reader who scrolls back in a cap while the stream grows can return:
+  // scrolling to the cap's bottom re-pins it, and the next chunk keeps it there.
   await registerAgent(ALICE);
   await registerAgent(BOB);
   const column = (agentId: string, turnId: string, lines: number) => [
@@ -418,7 +438,7 @@ test("an unpinned live cap re-pins after many chunks", async () => {
   const capGap = (): number => cap().scrollHeight - cap().scrollTop - cap().clientHeight;
   await expect.poll(() => capGap()).toBeLessThan(32);
 
-  // Read back in the cap, then let several chunks land.
+  // Read back in the cap while the stream grows by 90 lines.
   userScrollTo(cap(), 0);
   grow(90);
   grow(120);
@@ -430,6 +450,57 @@ test("an unpinned live cap re-pins after many chunks", async () => {
   await expect.poll(() => capGap()).toBeLessThan(32);
   grow(180);
   await expect.poll(() => capGap()).toBeLessThan(32);
+});
+
+test("a small scroll down near where an unpinned cap's stream used to end keeps it unpinned", async () => {
+  // The cap samples every chunk while unpinned, so its idea of the bottom keeps
+  // up with the stream. With the bottom from before the reader scrolled away, a
+  // downward scroll landing at that bottom or less than 32px above it would
+  // re-pin the cap and jump it to the end.
+  await registerAgent(ALICE);
+  await registerAgent(BOB);
+  const column = (agentId: string, turnId: string, lines: number) => [
+    userTurn({ id: `user-${turnId}`, agentId, text: "compare", sendId: "send-fanout" }),
+    agentTurn({
+      id: turnId,
+      agentId,
+      status: "streaming" as const,
+      sendId: "send-fanout",
+      items: [textItem(longText(lines))],
+    }),
+  ];
+  const grow = (lines: number) => {
+    seedTurns(ALICE.id, column(ALICE.id, "alice-streaming", lines));
+    seedTurns(BOB.id, column(BOB.id, "bob-streaming", lines));
+  };
+  grow(60);
+
+  mountTranscript({ projectId: PROJECT_ID, agents: [ALICE, BOB] });
+  const caps = page.getByTestId("turn-live-scroll");
+  await expect.poll(() => caps.elements().length).toBe(2);
+  const cap = (): HTMLElement => caps.elements()[0] as HTMLElement;
+  const capGap = (): number => cap().scrollHeight - cap().scrollTop - cap().clientHeight;
+  await expect.poll(() => capGap()).toBeLessThan(32);
+
+  // Everything from here runs in one task, because a rendering step in between
+  // would deliver the native `scroll` event for the first scroll, and that
+  // sample alone would bring the cap's idea of the bottom up to date.
+  // Scroll up a little to read, then let the stream grow well past that point.
+  const oldBottom = cap().scrollHeight - cap().clientHeight;
+  userScrollTo(cap(), oldBottom - 100);
+  grow(90);
+  grow(120);
+  flushSync();
+  expect(capGap()).toBeGreaterThan(1000);
+
+  // Scroll down 80px, landing 20px above where the stream used to end.
+  userScrollTo(cap(), oldBottom - 20);
+  const held = cap().scrollTop;
+  grow(150);
+  flushSync();
+
+  expect(Math.abs(cap().scrollTop - held)).toBeLessThan(8);
+  expect(capGap()).toBeGreaterThan(1000);
 });
 
 test("a cap-origin wheel does not drag a reader who is holding a place", async () => {
@@ -524,4 +595,157 @@ test("a live cap keeps following when its content is replaced mid-flush", async 
   await expect.poll(() => capGap()).toBeLessThan(32);
   grow(120);
   await expect.poll(() => capGap()).toBeLessThan(32);
+});
+
+test("a live cap fades its top edge only while content sits above its view", async () => {
+  await registerAgent(ALICE);
+  await registerAgent(BOB);
+  const column = (agentId: string, turnId: string) => [
+    userTurn({ id: `user-${turnId}`, agentId, text: "compare", sendId: "send-fanout" }),
+    agentTurn({
+      id: turnId,
+      agentId,
+      status: "streaming" as const,
+      sendId: "send-fanout",
+      items: [textItem(longText(60))],
+    }),
+  ];
+  seedTurns(ALICE.id, column(ALICE.id, "alice-streaming"));
+  seedTurns(BOB.id, column(BOB.id, "bob-streaming"));
+
+  mountTranscript({ projectId: PROJECT_ID, agents: [ALICE, BOB] });
+  const caps = page.getByTestId("turn-live-scroll");
+  await expect.poll(() => caps.elements().length).toBe(2);
+  const cap = (i: number): HTMLElement => caps.elements()[i] as HTMLElement;
+  const maskOf = (el: Element): string => {
+    const style = getComputedStyle(el);
+    return style.getPropertyValue("mask-image") || style.getPropertyValue("-webkit-mask-image");
+  };
+  // True only for the whole gradient being two stops, transparent at the top
+  // edge and opaque from a px offset below it, so the rest of the cap stays
+  // fully visible. This is WebKit's computed form: it omits the default
+  // `to bottom` direction and reports colors as `rgb()`/`rgba()`.
+  const fadesTopEdge = (el: Element): boolean => {
+    const gradient = /^linear-gradient\(rgba\(0, 0, 0, 0\) 0px, rgb\(0, 0, 0\) ([\d.]+)px\)$/.exec(
+      maskOf(el),
+    );
+    return gradient !== null && Number(gradient[1]) > 0;
+  };
+  const unmasked = (el: Element): boolean => ["", "none"].includes(maskOf(el));
+
+  // Both columns start at their bottoms, with content above the view.
+  await expect.poll(() => fadesTopEdge(cap(0))).toBe(true);
+  await expect.poll(() => fadesTopEdge(cap(1))).toBe(true);
+
+  // At the top the first line is never faded; the other column keeps its fade.
+  userScrollTo(cap(0), 0);
+  await expect.poll(() => unmasked(cap(0))).toBe(true);
+  expect(fadesTopEdge(cap(1))).toBe(true);
+
+  userScrollTo(cap(0), 200);
+  await expect.poll(() => fadesTopEdge(cap(0))).toBe(true);
+});
+
+test("a live cap follows whole messages that arrive as single chunks", async () => {
+  // Codex sends each agent message whole. After a tool row the message starts a
+  // new text item; right after another message it is appended to that item.
+  await registerAgent(ALICE);
+  await registerAgent(BOB);
+  const column = (agentId: string, turnId: string) => [
+    userTurn({ id: `user-${turnId}`, agentId, text: "compare", sendId: "send-fanout" }),
+    agentTurn({
+      id: turnId,
+      agentId,
+      status: "streaming" as const,
+      sendId: "send-fanout",
+      items: [textItem(longText(60))],
+    }),
+  ];
+  seedTurns(ALICE.id, column(ALICE.id, "alice-streaming"));
+  seedTurns(BOB.id, column(BOB.id, "bob-streaming"));
+
+  mountTranscript({ projectId: PROJECT_ID, agents: [ALICE, BOB] });
+  const caps = page.getByTestId("turn-live-scroll");
+  await expect.poll(() => caps.elements().length).toBe(2);
+  const cap = (): HTMLElement => caps.elements()[0] as HTMLElement;
+  const capGap = (): number => cap().scrollHeight - cap().scrollTop - cap().clientHeight;
+  await expect.poll(() => capGap()).toBeLessThan(32);
+
+  const channel = `agent:${ALICE.id}`;
+  const deliver = async (event: NormalizedEvent): Promise<void> => {
+    const heightBefore = cap().scrollHeight;
+    fire(channel, event);
+    await expect.poll(() => cap().scrollHeight).toBeGreaterThan(heightBefore);
+    expect(capGap()).toBeLessThan(32);
+  };
+
+  await deliver({
+    type: "tool_started",
+    turn_id: "alice-streaming",
+    tool_use_id: "tool-1",
+    kind: "builtin",
+    name: "Bash",
+    input: {},
+    facet: { facet_kind: "shell", command: "make test" },
+  });
+  await deliver({
+    type: "content_chunk",
+    turn_id: "alice-streaming",
+    kind: "text",
+    text: longText(30, "First message"),
+  });
+  await deliver({
+    type: "content_chunk",
+    turn_id: "alice-streaming",
+    kind: "text",
+    text: "\n" + longText(30, "Second message"),
+  });
+});
+
+test("a pinned transcript stays at the bottom when a finished column drops the live caps", async () => {
+  // Once one column settles, no column in the fan-out is capped, so the
+  // still-streaming column grows to its full height at once; the transcript has
+  // to follow that growth.
+  await registerAgent(ALICE);
+  await registerAgent(BOB);
+  const column = (agentId: string, turnId: string, lines: number, done: boolean) => [
+    userTurn({ id: `user-${turnId}`, agentId, text: "compare", sendId: "send-fanout" }),
+    agentTurn({
+      id: turnId,
+      agentId,
+      status: done ? ("complete" as const) : ("streaming" as const),
+      ...(done ? { endedAt: "2026-05-16T00:00:05Z" } : {}),
+      sendId: "send-fanout",
+      items: [textItem(longText(lines))],
+    }),
+  ];
+  const seed = (aliceDone: boolean, bobLines: number) => {
+    seedTurns(ALICE.id, [
+      userTurn({ id: "top-a", agentId: ALICE.id, text: longText(40), at: "2026-05-16T00:00:00Z" }),
+      ...column(ALICE.id, "alice-turn", 60, aliceDone),
+    ]);
+    seedTurns(BOB.id, column(BOB.id, "bob-streaming", bobLines, false));
+  };
+  seed(false, 60);
+
+  mountTranscript({ projectId: PROJECT_ID, agents: [ALICE, BOB] });
+  const caps = page.getByTestId("turn-live-scroll");
+  await expect.poll(() => caps.elements().length).toBe(2);
+  const c = () => page.getByTestId("unified-transcript").element() as HTMLElement;
+  await expect.poll(() => c().scrollHeight > c().clientHeight + 100).toBe(true);
+  await expect.poll(() => distanceFromBottom()).toBeLessThan(32);
+
+  seed(true, 60);
+  await expect.poll(() => caps.elements().length).toBe(1);
+  // Bob's live region no longer scrolls on its own.
+  const bob = (): HTMLElement => caps.elements()[0] as HTMLElement;
+  await expect.poll(() => getComputedStyle(bob()).overflowY).toBe("visible");
+  expect(bob().scrollHeight - bob().clientHeight).toBeLessThanOrEqual(1);
+  await expect.poll(() => distanceFromBottom()).toBeLessThan(32);
+
+  // So Bob's next chunk grows the transcript itself, which must follow it.
+  const heightBefore = c().scrollHeight;
+  seed(true, 90);
+  await expect.poll(() => c().scrollHeight).toBeGreaterThan(heightBefore);
+  await expect.poll(() => distanceFromBottom()).toBeLessThan(32);
 });

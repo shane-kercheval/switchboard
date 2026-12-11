@@ -11,6 +11,7 @@ use std::path::Path;
 use futures::StreamExt;
 use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
+use switchboard_harness::antigravity::model_catalog;
 use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
 use switchboard_harness::antigravity::paths as agy_paths;
 use switchboard_harness::{
@@ -3773,6 +3774,7 @@ async fn live_antigravity_reads_account_usage() {
         !usage.groups.is_empty(),
         "the subscription must report a pool"
     );
+    let catalog = model_catalog::catalog().expect("antigravityModels.json parses");
     for group in &usage.groups {
         assert!(
             group["name"]
@@ -3783,6 +3785,16 @@ async fn live_antigravity_reads_account_usage() {
             .as_str()
             .and_then(|description| description.strip_prefix("Models within this group: "));
         assert!(membership.is_some_and(|models| !models.trim().is_empty()));
+        for name in membership.unwrap_or_default().split(", ") {
+            assert!(
+                catalog.id_for_label(name).is_some(),
+                "agy usage names the model {name:?}, which matches no label in \
+                 desktop/src/lib/antigravityModels.json, so get_usage reports it by that name \
+                 instead of an id. If `agy models` lists a model by this name, add it to the \
+                 table's `models` or `left_out`. Otherwise the table cannot hold the name: record \
+                 the finding in docs/harness-behavior.md and narrow this check."
+            );
+        }
         let buckets = group["buckets"]
             .as_array()
             .expect("a pool must carry buckets");
@@ -3804,14 +3816,19 @@ async fn live_antigravity_reads_account_usage() {
                     .as_f64()
                     .is_some_and(|fraction| (0.0..=1.0).contains(&fraction))
             );
-            let reset = bucket["reset_time"]
-                .as_str()
-                .expect("reset_time must be a string");
-            assert!(
-                matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
-                    && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
-                "reset_time must be RFC 3339 with a T separator"
-            );
+            // agy sends a pool's 5-hour window with `disabled: true` and no reset
+            // time while the pool's weekly limit is used up.
+            match bucket["reset_time"].as_str() {
+                Some(reset) => assert!(
+                    matches!(reset.as_bytes().get(10), Some(b'T' | b't'))
+                        && chrono::DateTime::parse_from_rfc3339(reset).is_ok(),
+                    "reset_time must be RFC 3339 with a T separator"
+                ),
+                None => assert!(
+                    bucket["disabled"].as_bool() == Some(true),
+                    "reset_time must be a string on a window agy does not mark disabled"
+                ),
+            }
         }
     }
     let stored = serde_json::to_value(usage).unwrap();

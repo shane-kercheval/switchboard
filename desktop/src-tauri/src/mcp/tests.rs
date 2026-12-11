@@ -450,55 +450,71 @@ async fn the_tool_list_is_the_catalog_and_declares_the_result_size() {
     listener.stop().await;
 }
 
-/// A caller that passed a display name got a failed turn naming the effort, so
-/// the tools that set a model list each offered id with its efforts, and the
-/// display name beside an id it differs from.
+/// `agy --model` takes an id, not a display name, so the tools that set a model
+/// list each offered id with its efforts, and the display name beside an id it
+/// differs from.
 fn assert_lists_the_offered_models(description: &str, tool: &str) {
+    let entry_name = |id: &str, label: &str| {
+        if id.eq_ignore_ascii_case(label) {
+            id.to_owned()
+        } else {
+            format!("{id} ({label})")
+        }
+    };
     for (harness, list) in [
         ("claude_code", model_list::claude_code().unwrap()),
         ("codex", model_list::codex().unwrap()),
     ] {
-        let line = description
-            .lines()
-            .find(|line| line.starts_with(&format!("- {harness}: ")))
-            .unwrap_or_else(|| panic!("{tool} has no {harness} line:\n{description}"));
-        for model in &list.models {
-            let named = if model.value.eq_ignore_ascii_case(&model.label) {
-                model.value.clone()
-            } else {
-                format!("{} ({})", model.value, model.label)
-            };
-            assert!(
-                line.contains(&named),
-                "{tool}: {harness} lacks {named}: {line}"
-            );
-        }
-        let efforts = format!("efforts {}.", list.efforts.join(", "));
+        let line = line_after(description, &format!("- {harness}: models "), tool);
+        let (models, efforts) = line
+            .rsplit_once("; efforts ")
+            .unwrap_or_else(|| panic!("{tool}: the {harness} line has no efforts: {line}"));
+        let names: Vec<String> = list
+            .models
+            .iter()
+            .map(|model| entry_name(&model.value, &model.label))
+            .collect();
+        let rest = models.strip_prefix(&names.join(", "));
         assert!(
-            line.ends_with(&efforts),
-            "{tool}: {harness} lacks {efforts}: {line}"
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(", ")),
+            "{tool}: the {harness} line should list {names:?}: {line}"
+        );
+        assert_eq!(
+            efforts,
+            format!("{}.", list.efforts.join(", ")),
+            "{tool}: {harness} efforts"
         );
     }
-    let catalog = model_catalog::catalog().unwrap();
-    let line = description
+    let line = line_after(description, "- antigravity, efforts per model: ", tool);
+    let entries: Vec<&str> = line
+        .strip_suffix('.')
+        .unwrap_or_else(|| panic!("{tool}: the antigravity line should end with a period: {line}"))
+        .split("; ")
+        .collect();
+    let offered: Vec<String> = model_catalog::catalog()
+        .unwrap()
+        .models
+        .iter()
+        .map(|model| {
+            let efforts = model
+                .efforts
+                .as_ref()
+                .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
+            format!("{}: {efforts}", entry_name(&model.value, &model.label))
+        })
+        .collect();
+    assert_eq!(
+        entries, offered,
+        "{tool}: the antigravity line should list exactly the offered models"
+    );
+}
+
+/// The rest of the description line that starts with `prefix`.
+fn line_after<'a>(description: &'a str, prefix: &str, tool: &str) -> &'a str {
+    description
         .lines()
-        .find(|line| line.starts_with("- antigravity"))
-        .unwrap_or_else(|| panic!("{tool} has no antigravity line:\n{description}"));
-    for model in &catalog.models {
-        let efforts = model.efforts.as_ref().unwrap().join(", ");
-        let named = format!("{} ({}): {efforts}", model.value, model.label);
-        assert!(
-            line.contains(&named),
-            "{tool}: antigravity lacks {named}: {line}"
-        );
-    }
-    for left_out in catalog.left_out.iter().chain(&catalog.retired) {
-        assert!(
-            !description.contains(&left_out.model.value),
-            "{tool} lists {}, which the window does not offer",
-            left_out.model.value
-        );
-    }
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("{tool} has no line starting {prefix:?}:\n{description}"))
 }
 
 #[tokio::test]

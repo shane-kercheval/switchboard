@@ -169,7 +169,8 @@ fn known_models() -> &'static str {
 
 fn known_models_text() -> String {
     let mut lines = vec![
-        "Known models and efforts. Pass the id, not the display name in parentheses:".to_owned(),
+        "Models and efforts the window offers. Pass the id, not the display name in parentheses:"
+            .to_owned(),
     ];
     if let Ok(list) = model_list::claude_code() {
         lines.push(format!(
@@ -346,7 +347,9 @@ tools! {
          used_fraction (0 to 1), resets_at, duration_minutes, observed_at, is_using_overage, \
          credits}, fields a reading lacks left out. scope is account (ordinary work on any model), \
          model (a reserve for one model or a set), or model_pool (ordinary allowance for the listed \
-         models). The model field names the models when known. A reserve's headroom is not the \
+         models). The model field holds model ids when known, comma-separated when there are \
+         several; an Antigravity model Switchboard's table lacks keeps the name agy reported, \
+         which may be a display name. A reserve's headroom is not the \
          ordinary allowance. ordinary_usage_allowed and \
          is_using_overage are observed facts, not permission to incur charges. Freshness: Claude \
          reports its limits only with a reply, so its reading is as old as the newest Claude \

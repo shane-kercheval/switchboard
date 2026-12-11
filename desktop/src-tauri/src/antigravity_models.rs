@@ -106,14 +106,17 @@ fn folded_level<'a, 'b>(id: &'a str, label: &'b str) -> Option<(&'a str, &'b str
     Some((base, base_label, level))
 }
 
-fn label_differences(offered: &[Model], rows: &[CliModel]) -> Vec<String> {
+/// Each row whose label differs from the table's label for an offered or
+/// left-out model. Switchboard turns `agy`'s display names into ids by these
+/// labels, so a renamed model would otherwise reach callers by its display name.
+fn label_differences(table: &ModelCatalog, rows: &[CliModel]) -> Vec<String> {
     rows.iter()
         .filter_map(|CliModel { id, label }| {
             let (base, label) = folded_level(id, label)
                 .map_or((id.as_str(), label.as_str()), |(base, label, _)| {
                     (base, label)
                 });
-            let model = offered.iter().find(|model| model.value == base)?;
+            let model = table.callable_model(base)?;
             (label != model.label).then(|| {
                 format!(
                     "{id}: the table's base label is {:?}, agy lists {label:?}",
@@ -197,7 +200,7 @@ fn the_cli_model_list_groups_folded_levels_by_base_model() {
 }
 
 #[test]
-fn an_offered_label_must_match_at_each_level() {
+fn offered_and_left_out_labels_must_match_at_each_level() {
     let rows = [
         CliModel {
             id: "gemini-4-carbon-low".to_owned(),
@@ -207,11 +210,20 @@ fn an_offered_label_must_match_at_each_level() {
             id: "gemini-4-carbon-high".to_owned(),
             label: "Gemini Carbon (High)".to_owned(),
         },
+        CliModel {
+            id: "claude-opus-5-5-high".to_owned(),
+            label: "Claude Opus 5.5 (High)".to_owned(),
+        },
+        CliModel {
+            id: "gemini-pro-orchestrator-neon".to_owned(),
+            label: "Orchestrator Neon".to_owned(),
+        },
     ];
     assert_eq!(
-        label_differences(&parsed_table().models, &rows),
+        label_differences(parsed_table(), &rows),
         [
-            r#"gemini-4-carbon-high: the table's base label is "Gemini 4 Carbon", agy lists "Gemini Carbon""#
+            r#"gemini-4-carbon-high: the table's base label is "Gemini 4 Carbon", agy lists "Gemini Carbon""#,
+            r#"gemini-pro-orchestrator-neon: the table's base label is "Orchestrator (Neon)", agy lists "Orchestrator Neon""#,
         ]
     );
 }
@@ -379,7 +391,7 @@ fn live_antigravity_model_table_matches_the_cli_model_list() {
     let cli = cli_catalog(rows);
     let mut differences = differences(&table(), &cli);
     differences.extend(restored(&parsed_table().retired, &cli));
-    differences.extend(label_differences(&parsed_table().models, rows));
+    differences.extend(label_differences(parsed_table(), rows));
     assert!(
         differences.is_empty(),
         "desktop/src/lib/antigravityModels.json no longer matches agy's model list for the \

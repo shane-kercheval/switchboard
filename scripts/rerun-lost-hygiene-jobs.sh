@@ -78,7 +78,7 @@ done <<<"$non_successful_jobs"
 ((other == 0)) || skip "Not all non-successful jobs were lost ($lost lost, $other other)."
 ((lost > 0)) || skip "No jobs were lost."
 
-# Read freshness after the job and annotation requests so newer runs can block the retry.
+# Check for a newer run after reading jobs and annotations, so a push during those reads still blocks the retry.
 latest=$(gh api --method GET "repos/$slug/actions/workflows/hygiene.yml/runs" -f "branch=$branch" -f "event=$event" -F per_page=100 |
   jq -er --argjson head_repository "$head_repository" --arg branch "$branch" --arg event "$event" '
     if (.workflow_runs | type) != "array" then error("Expected a workflow_runs array")
@@ -92,7 +92,6 @@ IFS=$'\t' read -r latest_id latest_attempt latest_status <<<"$latest"
 [[ $latest_id == "$run_id" ]] || skip "This run is not the newest hygiene run for its branch."
 
 if [[ $latest_attempt != "$attempt" || $latest_status != completed ]]; then
-  # A dry run can replay the earlier attempt that triggered the workflow.
   [[ -n $dry_run ]] || skip "This attempt is no longer the latest completed attempt."
   printf '%s: Replaying attempt %s. The current attempt is %s.\n' "$label" "$attempt" "$latest_attempt"
 fi

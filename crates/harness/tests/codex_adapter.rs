@@ -479,6 +479,77 @@ async fn a_fork_whose_parent_file_is_gone_fails_its_turn_with_codexs_error() {
     }
 }
 
+/// The line `codex exec` 0.176.0+ prints to stderr when it exits before
+/// starting a session because no login is available.
+const CODEX_SIGNED_OUT_LINE: &str = "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.";
+
+#[tokio::test]
+async fn a_signed_out_exit_fails_as_auth_failure() {
+    // The shape codex-cli 0.177.3 produced with no login: exit 1, nothing on
+    // stdout, and the signed-out line on stderr.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture_path = tmp.path().join("signed-out.jsonl");
+    std::fs::write(
+        &fixture_path,
+        format!("// stderr:Reading additional input from stdin...\n// stderr:{CODEX_SIGNED_OUT_LINE}\n// exit:1\n"),
+    )
+    .unwrap();
+
+    let events = dispatch_fixture(&codex_agent(), tmp.path(), fixture_path.to_str().unwrap()).await;
+
+    let terminals: Vec<&AdapterEvent> = events
+        .iter()
+        .filter(|e| matches!(e, AdapterEvent::TurnEnd { .. }))
+        .collect();
+    assert_eq!(terminals.len(), 1, "exactly one terminal event: {events:?}");
+    match terminals[0] {
+        AdapterEvent::TurnEnd {
+            outcome: TurnOutcome::Failed { kind, message },
+            ..
+        } => {
+            assert_eq!(*kind, FailureKind::AuthFailure, "got {message}");
+            assert!(
+                message.contains("Codex authentication required"),
+                "got {message}"
+            );
+            assert!(message.contains("codex login"), "got {message}");
+        }
+        other => panic!("expected TurnEnd(AuthFailure), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_completed_turn_keeps_its_outcome_when_stderr_has_the_signed_out_line() {
+    // The signed-out line counts only when no terminal stream event arrived.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture_path = tmp.path().join("completed-with-line.jsonl");
+    let turn = std::fs::read_to_string(fixture("text-only")).unwrap();
+    std::fs::write(
+        &fixture_path,
+        format!("// stderr:{CODEX_SIGNED_OUT_LINE}\n{turn}"),
+    )
+    .unwrap();
+
+    let events = dispatch_fixture(&codex_agent(), tmp.path(), fixture_path.to_str().unwrap()).await;
+
+    let terminals: Vec<&AdapterEvent> = events
+        .iter()
+        .filter(|e| matches!(e, AdapterEvent::TurnEnd { .. }))
+        .collect();
+    assert_eq!(terminals.len(), 1, "exactly one terminal event: {events:?}");
+    assert!(
+        matches!(
+            terminals[0],
+            AdapterEvent::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                ..
+            }
+        ),
+        "expected TurnEnd(Completed), got {:?}",
+        terminals[0]
+    );
+}
+
 #[tokio::test]
 async fn corrupt_thread_started_emits_adapter_failure() {
     // thread.started without a thread_id field — the locator can't be

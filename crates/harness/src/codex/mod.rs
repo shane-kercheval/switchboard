@@ -45,6 +45,7 @@ pub(crate) mod world_state;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -536,12 +537,22 @@ async fn run_producer(
     let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(
         crate::subprocess::STDERR_TAIL_CAPACITY,
     )));
-    let stderr_task = tokio::spawn(crate::subprocess::drain_stderr(
+    // Set as each line arrives, because the bounded tail can drop early lines.
+    let signed_out = Arc::new(AtomicBool::new(false));
+    let stderr_task = tokio::spawn(crate::subprocess::drain_stderr_with_observer(
         stderr,
         agent_id,
         turn_id,
         Arc::clone(&stderr_tail),
         "codex",
+        {
+            let signed_out = Arc::clone(&signed_out);
+            move |line: &str| {
+                if parser::is_codex_signed_out_line(line) {
+                    signed_out.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+        },
     ));
 
     let mut terminal_seen = false;
@@ -863,6 +874,7 @@ async fn run_producer(
             turn_id,
             &stderr_tail,
             state.last_error.take(),
+            signed_out.load(AtomicOrdering::Relaxed),
         ));
     }
 
@@ -1215,13 +1227,47 @@ fn apply_per_turn_usage(
 /// without a terminal event. `buffered_error` is the most-recent `{type:
 /// "error"}` stdout payload (after JSON unwrap), used as the primary
 /// diagnostic message. Stderr tail is appended as secondary context.
+///
+/// `signed_out` makes the turn an `AuthFailure` with the authored message: a
+/// signed-out `codex exec` exits before writing any stream event, so its
+/// stderr line is the only sign-in signal.
 fn synthesize_truncation_turn_end(
     turn_id: TurnId,
     stderr_tail: &Mutex<VecDeque<String>>,
     buffered_error: Option<String>,
+    signed_out: bool,
 ) -> AdapterEvent {
+    let (kind, message) = if signed_out {
+        (
+            FailureKind::AuthFailure,
+            parser::CODEX_AUTH_MESSAGE.to_owned(),
+        )
+    } else {
+        (
+            FailureKind::AdapterFailure,
+            truncation_message(stderr_tail, buffered_error),
+        )
+    };
+    AdapterEvent::TurnEnd {
+        turn_id,
+        outcome: TurnOutcome::Failed { kind, message },
+        ended_at: Utc::now(),
+        usage: None,
+        context_window_source: None,
+        stable_message_id: None,
+        first_message_id: None,
+        spend: None,
+        model: None,
+        effort: None,
+    }
+}
+
+fn truncation_message(
+    stderr_tail: &Mutex<VecDeque<String>>,
+    buffered_error: Option<String>,
+) -> String {
     let stderr_msg = crate::subprocess::format_stderr_tail(stderr_tail);
-    let message = match (buffered_error, stderr_msg.is_empty()) {
+    match (buffered_error, stderr_msg.is_empty()) {
         (Some(err), true) => {
             let unwrapped = parser::unwrap_error_message(&err);
             format!("{unwrapped} (stream ended without turn.failed)")
@@ -1236,21 +1282,6 @@ fn synthesize_truncation_turn_end(
         (None, false) => {
             format!("harness exited without terminal stream event; stderr: {stderr_msg}")
         }
-    };
-    AdapterEvent::TurnEnd {
-        turn_id,
-        outcome: TurnOutcome::Failed {
-            kind: FailureKind::AdapterFailure,
-            message,
-        },
-        ended_at: Utc::now(),
-        usage: None,
-        context_window_source: None,
-        stable_message_id: None,
-        first_message_id: None,
-        spend: None,
-        model: None,
-        effort: None,
     }
 }
 
@@ -1509,6 +1540,65 @@ mod tests {
             "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
             folder.display()
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires codex installed — run with: make test-live"]
+    async fn live_codex_signed_out_turn_fails_as_auth_failure() {
+        // Fails if Codex rewords its signed-out stderr line: the turn then
+        // falls back to an adapter failure carrying the raw stderr.
+        let home = tempfile::TempDir::new().unwrap();
+        let cwd = tempfile::TempDir::new().unwrap();
+        let args = build_args(
+            &live_luna_agent(),
+            "Reply with only the word ack.",
+            None,
+            &[],
+            false,
+        );
+        let mut command = codex_command_in_home(home.path(), cwd.path(), &args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("codex started");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        tokio::time::timeout(
+            Duration::from_mins(3),
+            run_producer(
+                child,
+                stdout,
+                stderr,
+                tx,
+                uuid::Uuid::now_v7(),
+                switchboard_core::AgentId::now_v7(),
+                None,
+                home.path().to_owned(),
+                cwd.path().to_owned(),
+                CancellationToken::new(),
+                Utc::now(),
+            ),
+        )
+        .await
+        .expect("the signed-out turn ended within three minutes");
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(
+                events.as_slice(),
+                [AdapterEvent::TurnEnd {
+                    outcome: TurnOutcome::Failed {
+                        kind: FailureKind::AuthFailure,
+                        message,
+                    },
+                    ..
+                }] if message == parser::CODEX_AUTH_MESSAGE
+            ),
+            "a signed-out turn must end as the authored auth failure: {events:?}"
+        );
     }
 
     // These run against an empty CODEX_HOME with only the dummy API key: Codex

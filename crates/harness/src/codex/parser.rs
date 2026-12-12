@@ -477,6 +477,14 @@ pub fn is_codex_auth_failure(message: &str) -> bool {
     message.contains("401 Unauthorized")
 }
 
+/// Whether a `codex` stderr line is the one `codex exec` prints when it exits
+/// before starting a session because no login is available (0.176.0 and
+/// later): ``Error: Not logged in. Run `codex login` or set CODEX_API_KEY.``
+/// That exit writes nothing to stdout, so this line is the only sign-in signal.
+pub fn is_codex_signed_out_line(line: &str) -> bool {
+    line.contains("Not logged in. Run `codex login`")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,6 +1096,20 @@ mod tests {
         ));
         assert!(!is_codex_auth_failure(
             "The 'invalid-model-name' model is not supported …"
+        ));
+    }
+
+    #[test]
+    fn is_codex_signed_out_line_matches_the_signed_out_exit_line() {
+        // Verbatim from codex-cli 0.177.3 run with an empty CODEX_HOME.
+        assert!(is_codex_signed_out_line(
+            "Error: Not logged in. Run `codex login` or set CODEX_API_KEY."
+        ));
+        assert!(!is_codex_signed_out_line(
+            "Reading additional input from stdin..."
+        ));
+        assert!(!is_codex_signed_out_line(
+            "Error: thread/resume: thread/resume failed: missing source rollout (code -32600)"
         ));
     }
 

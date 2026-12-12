@@ -551,7 +551,7 @@ mod tests {
         );
     }
 
-    fn antigravity_selection(model: &str, effort: Option<&str>) -> AgentSelection {
+    fn selection_with_model_and_effort(model: &str, effort: Option<&str>) -> AgentSelection {
         AgentSelection {
             model: Some(model.to_owned()),
             effort: effort.map(str::to_owned),
@@ -566,7 +566,7 @@ mod tests {
         for model in catalog.callable_models() {
             let accepted = model.efforts.as_deref().unwrap_or_default();
             for (rank, level) in RANKED.into_iter().enumerate() {
-                let selection = antigravity_selection(&model.value, Some(level));
+                let selection = selection_with_model_and_effort(&model.value, Some(level));
                 let explicit =
                     resolve_mcp_effort(HarnessKind::Antigravity, selection.clone(), true);
                 if accepted.iter().any(|effort| effort == level) {
@@ -621,7 +621,7 @@ mod tests {
             (Some("  "), true, None),
             (None, false, None),
         ] {
-            let selection = antigravity_selection("gemini-4-carbon", input);
+            let selection = selection_with_model_and_effort("gemini-4-carbon", input);
             let resolved =
                 resolve_mcp_effort(HarnessKind::Antigravity, selection, explicit).unwrap();
             assert_eq!(resolved.effort.as_deref(), expected);
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn mcp_effort_does_not_validate_against_unknown_or_retired_models() {
         for id in ["custom-model", "gemini-4-argon"] {
-            let selection = antigravity_selection(id, Some("max"));
+            let selection = selection_with_model_and_effort(id, Some("max"));
             for explicit in [false, true] {
                 assert_eq!(
                     resolve_mcp_effort(HarnessKind::Antigravity, selection.clone(), explicit)
@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn mcp_distinguishes_codex_product_restrictions_from_provider_support() {
         let model = "gpt-6.3-astra";
-        let selection = antigravity_selection(model, Some("persistent"));
+        let selection = selection_with_model_and_effort(model, Some("persistent"));
         assert!(
             provider_efforts(HarnessKind::Codex, model)
                 .unwrap()

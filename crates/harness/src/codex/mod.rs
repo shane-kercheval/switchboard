@@ -1462,13 +1462,16 @@ mod tests {
     const DUMMY_CODEX_API_KEY: &str = "sk-switchboard-live-test-not-a-key";
 
     /// The real `codex` with `args` in `cwd`, with `home` as its `CODEX_HOME`
-    /// and none of the developer's credentials in its environment.
+    /// and none of the developer's credentials in its environment. It also
+    /// removes `CODEX_SQLITE_HOME`, which would point Codex's database outside
+    /// `CODEX_HOME`; a `sqlite_home` in system or managed config still applies.
     fn codex_command_in_home(home: &Path, cwd: &Path, args: &[String]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("codex");
         command
             .args(args)
             .current_dir(cwd)
             .env("CODEX_HOME", home)
+            .env_remove("CODEX_SQLITE_HOME")
             .stdin(Stdio::null())
             .kill_on_drop(true);
         for name in CODEX_CREDENTIAL_VARS {
@@ -1546,7 +1549,12 @@ mod tests {
     #[ignore = "requires codex installed — run with: make test-live"]
     async fn live_codex_signed_out_turn_fails_as_auth_failure() {
         // Fails if Codex rewords its signed-out stderr line: the turn then
-        // falls back to an adapter failure carrying the raw stderr.
+        // falls back to an adapter failure carrying the raw stderr. Codex runs
+        // the sign-in check only for its built-in OpenAI provider at the default
+        // endpoint, so on a machine whose /etc/codex/config.toml or managed
+        // config picks another provider, Codex skips the check, may send this
+        // one trivial prompt to that provider, and the test fails showing the
+        // turn's real outcome.
         let home = tempfile::TempDir::new().unwrap();
         let cwd = tempfile::TempDir::new().unwrap();
         let args = build_args(

@@ -94,9 +94,8 @@ export const SUPPORTS_MODEL_SELECTION: Record<HarnessKind, boolean> = {
 /// (`-c model_reasoning_effort=`) and Antigravity (`--effort`). Same sync +
 /// exhaustiveness rationale as [`SUPPORTS_MODEL_SELECTION`].
 ///
-/// This says only that the axis is drivable. Antigravity's valid levels are
-/// **per-model**, and several of its models have no axis at all — a form must
-/// therefore derive its options from `effortOptionsFor`, not from this flag.
+/// This flag gates the effort control. `effortSupportFor` determines which
+/// levels the selected model supports, including models with no effort axis.
 export const SUPPORTS_EFFORT_SELECTION: Record<HarnessKind, boolean> = {
   claude_code: true,
   codex: true,

@@ -50,17 +50,10 @@ impl HarnessKind {
     /// model_reasoning_effort=`), Antigravity (`--effort`) — per
     /// `harness-behavior.md` §3.4.
     ///
-    /// **Antigravity's levels are per-model.** Unlike Claude, which accepts
-    /// any level for any model and silently degrades, `agy` validates
-    /// client-side before dispatch: a model without an axis *rejects* one, and
-    /// the valid set differs by model (Gemini 4 Neon and Hydrogen take low
-    /// through xhigh; Gemini 4 Carbon takes low through high). The window's
-    /// pickers always store a level for a model that has them
-    /// (`effortIsRequired`); core does not enforce it, so an agent whose effort
-    /// was cleared through MCP dispatches a bare model, for which `agy` has
-    /// picked the model's default level since 1.3.4. This flag only says the axis is
-    /// drivable; which levels a given model accepts is the picker's business — see
-    /// `effortOptionsFor` in `desktop/src/lib/agentSelection.ts`.
+    /// The window and MCP look up supported levels for each model. The
+    /// Antigravity picker requires an effort for models with levels.
+    /// An agent whose effort was cleared through MCP dispatches a bare model
+    /// and `agy` picks its default.
     ///
     /// A *separate* axis from model selection, kept as its own gate even though
     /// every current harness supports both: the axes are independent (a harness

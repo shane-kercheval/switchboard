@@ -18,6 +18,32 @@ const BASE: AgentSelection = {
 };
 
 describe("AgentSelectionEditor", () => {
+  it("disables unsupported Codex efforts without dropping saved quick choices", () => {
+    const onChange = vi.fn();
+    render(AgentSelectionEditor, {
+      props: {
+        harness: "codex",
+        selection: {
+          model: "gpt-6-luna",
+          effort: "ultra",
+          model_choices: ["gpt-6-luna", "gpt-6.2-sol"],
+          effort_choices: ["max", "ultra"],
+        },
+        context: "start",
+        onChange,
+      },
+    });
+
+    expect(screen.getByTestId("agent-selection-effort-choice-ultra")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const assignment = screen.getByTestId("agent-selection-effort-current");
+    expect(within(assignment).getByRole("option", { name: "Ultra" })).toBeDisabled();
+    expect(within(assignment).getByRole("option", { name: "Max" })).toBeEnabled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("explains quick choices in dialogs and calls the starting assignment Default", () => {
     render(AgentSelectionEditor, {
       props: { harness: "claude_code", selection: BASE, context: "start", onChange: vi.fn() },

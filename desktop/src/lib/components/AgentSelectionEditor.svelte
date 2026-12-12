@@ -4,6 +4,7 @@
     EFFORT_OPTIONS,
     MODEL_OPTIONS,
     activatableEffortValues,
+    effortIsRequired,
     effortSupportFor,
     modelLabel,
     resolveModelChange,
@@ -33,6 +34,7 @@
     context: Context;
     onChange: (selection: AgentSelection) => void;
     disabled?: boolean;
+    validateActivePair?: boolean;
     testidPrefix?: string;
   };
 
@@ -42,6 +44,7 @@
     context,
     onChange,
     disabled = false,
+    validateActivePair = true,
     testidPrefix = "agent-selection",
   }: Props = $props();
   let interactionMessage = $state<InteractionMessage | null>(null);
@@ -58,11 +61,11 @@
   const modelSupported = $derived(SUPPORTS_MODEL_SELECTION[harness]);
   const effortSupported = $derived(SUPPORTS_EFFORT_SELECTION[harness]);
   const effortSupport = $derived(effortSupportFor(harness, selection.model));
-  const effortDefaultIsIndependent = $derived(
-    context === "default" && effortSupport.kind === "none",
-  );
+  const effortDefaultIsIndependent = $derived(preservesEffortPreference(selection.model));
   const validEfforts = $derived(activatableEffortValues(selection, harness));
-  const pairValid = $derived(selectionIsValid(selection, harness));
+  const pairValid = $derived(
+    !validateActivePair || effortDefaultIsIndependent || selectionIsValid(selection, harness),
+  );
   const interactionResetKey = $derived(
     JSON.stringify([
       harness,
@@ -116,6 +119,13 @@
       : { ...selection, effort_choices: values, effort: value };
   }
 
+  function preservesEffortPreference(model: string | null): boolean {
+    return (
+      context === "default" &&
+      (harness !== "antigravity" || effortSupportFor(harness, model).kind === "none")
+    );
+  }
+
   function toggleChoice(axis: Axis, value: string): void {
     if (disabled) return;
     interactionMessage = null;
@@ -133,15 +143,16 @@
         onChange(withAxis(axis, nextChoices, current(axis)));
         return;
       }
-      const fallback = orderedChoices(axis, nextChoices)[0] ?? null;
+      const fallback =
+        orderedChoices(axis, nextChoices).find(
+          (choice) => axis === "model" || effortDefaultIsIndependent || effortCompatible(choice),
+        ) ?? null;
       const next = withAxis(axis, nextChoices, fallback);
       if (axis === "effort" || fallback === null) {
         onChange(next);
         return;
       }
-      // Settings defaults are independent axes. Inspect the fallback model so
-      // removing a no-effort default preserves the separate effort default.
-      if (context === "default" && effortSupportFor(harness, fallback).kind === "none") {
+      if (preservesEffortPreference(fallback)) {
         onChange(next);
         return;
       }
@@ -156,7 +167,13 @@
       return;
     }
     if (axis === "model") {
-      onChange({ ...selection, model_choices: nextChoices, model: value });
+      const next = { ...selection, model_choices: nextChoices, model: value };
+      if (preservesEffortPreference(value)) {
+        onChange(next);
+        return;
+      }
+      const resolved = resolveModelChange(next, harness, value);
+      onChange(resolved.ok ? resolved.selection : next);
       return;
     }
     const next = withAxis(
@@ -181,9 +198,7 @@
       onChange({ ...selection, effort: value });
       return;
     }
-    // Settings defaults are independent axes. Inspect the target model here so
-    // switching to a no-effort default preserves the separate effort default.
-    if (context === "default" && effortSupportFor(harness, value).kind === "none") {
+    if (preservesEffortPreference(value)) {
       onChange({ ...selection, model: value });
       return;
     }
@@ -229,6 +244,11 @@
   {@const axisChoices = choices(axis)}
   {@const axisCurrent = current(axis)}
   {@const unavailableMessage = assignmentUnavailableMessage(axis)}
+  {@const showHarnessDefault =
+    context === "start" &&
+    axis === "effort" &&
+    axisCurrent === null &&
+    !effortIsRequired(harness, selection.model ?? undefined)}
   {@const compact = options.length > 5}
   <fieldset class="space-y-2" {disabled} data-testid={`${testidPrefix}-${axis}`}>
     <legend class="text-fg text-sm font-medium">{label}</legend>
@@ -267,7 +287,7 @@
       <p class="text-muted text-xs" data-testid={`${testidPrefix}-${axis}-unavailable`}>
         {unavailableMessage}
       </p>
-    {:else if context !== "current" && axisChoices.length > 1}
+    {:else if context !== "current" && (axisChoices.length > 1 || (showHarnessDefault && axisChoices.length === 1))}
       <label class="block space-y-1">
         <span class="text-muted text-xs">{roleLabel}</span>
         <Select
@@ -278,7 +298,11 @@
             label: optionLabel(options, value),
             disabled: axis === "effort" && effortDisabled(value),
           }))}
-          placeholder={axisCurrent === null ? "Select a value" : undefined}
+          placeholder={showHarnessDefault
+            ? "Harness default"
+            : axisCurrent === null
+              ? "Select a value"
+              : undefined}
           aria-label={`${roleLabel} ${label.toLowerCase()}`}
           data-testid={`${testidPrefix}-${axis}-current`}
           onchange={(event) => chooseCurrent(axis, event.currentTarget.value)}

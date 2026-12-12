@@ -632,8 +632,7 @@ async function seedAgentsForInstalledHarnesses(projectId: ProjectId): Promise<vo
     // dialog — it is just not seeded automatically.
     if (!AUTO_SEED_ON_NEW_PROJECT[harness]) continue;
     try {
-      // Every auto-created agent is born with a known, displayed model/effort
-      // (`undefined` for a no-capability harness → backend stores `None`).
+      // Claude Code and Codex use the harness default when no configured effort fits.
       const defaults = preferences.agent_defaults[harness];
       const resolved = selectionForNewAgent(defaults, harness);
       if (!resolved.ok) throw new Error(resolved.reason);

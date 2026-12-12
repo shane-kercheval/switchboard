@@ -1,10 +1,98 @@
 {
-  "$comment": "The Claude Code models and efforts Switchboard offers. `models` are what the window's pickers show; `efforts` are the levels `--effort` accepts for every model. agentSelection.ts reads this file for the pickers, and the MCP server lists it in the create_agent and set_agent_model_and_effort descriptions (crates/harness/src/model_list.rs reads it). Each value is a family alias that resolves to the newest model of that family, so the list needs no update when Anthropic ships a model; a full model id also works. A value not listed here still reaches `claude --model` unchecked. Why these values: docs/harness-behavior.md §3.3 and §3.4.",
+  "$comment": "Claude Code effort support from Anthropic's Model configuration. The picker offers family aliases; each target is the documented first-party default. Pinned IDs in left_out are also checked. See docs/harness-behavior.md \u00a73.4.",
   "models": [
-    { "value": "fable", "label": "Fable" },
-    { "value": "opus", "label": "Opus" },
-    { "value": "sonnet", "label": "Sonnet" },
-    { "value": "haiku", "label": "Haiku" }
+    {
+      "value": "fable",
+      "label": "Fable",
+      "target": "claude-fable-5-2"
+    },
+    {
+      "value": "opus",
+      "label": "Opus",
+      "target": "claude-opus-5-5"
+    },
+    {
+      "value": "sonnet",
+      "label": "Sonnet",
+      "target": "claude-sonnet-5-5"
+    },
+    {
+      "value": "haiku",
+      "label": "Haiku",
+      "target": "claude-haiku-5-5"
+    }
   ],
-  "efforts": ["low", "medium", "high", "xhigh", "max"]
+  "efforts": ["low", "medium", "high", "xhigh", "max"],
+  "left_out": [
+    {
+      "value": "claude-fable-5-2",
+      "label": "Fable 5.2",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-fable-5-1",
+      "label": "Fable 5.1",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-fable-5",
+      "label": "Fable 5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-opus-5-5",
+      "label": "Opus 5.5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-opus-5",
+      "label": "Opus 5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-opus-4-8",
+      "label": "Opus 4.8",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-opus-4-7",
+      "label": "Opus 4.7",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-opus-4-6",
+      "label": "Opus 4.6",
+      "efforts": ["low", "medium", "high", "max"]
+    },
+    {
+      "value": "claude-sonnet-5-5",
+      "label": "Sonnet 5.5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-sonnet-5",
+      "label": "Sonnet 5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-sonnet-4-6",
+      "label": "Sonnet 4.6",
+      "efforts": ["low", "medium", "high", "max"]
+    },
+    {
+      "value": "claude-haiku-5-5",
+      "label": "Haiku 5.5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-haiku-4-5",
+      "label": "Haiku 4.5",
+      "efforts": null
+    },
+    {
+      "value": "claude-haiku-4-5-20251001",
+      "label": "Haiku 4.5",
+      "efforts": null
+    }
+  ]
 }

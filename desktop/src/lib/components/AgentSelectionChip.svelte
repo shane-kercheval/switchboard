@@ -4,7 +4,6 @@
   import {
     EFFORT_OPTIONS,
     activatableEffortValues,
-    effortSupportFor,
     modelLabel,
     resolveModelChange,
     type SelectionOption,
@@ -27,7 +26,6 @@
 
   const values = $derived(axis === "model" ? selection.model_choices : selection.effort_choices);
   const current = $derived(axis === "model" ? selection.model : selection.effort);
-  const effortSupport = $derived(effortSupportFor(harness, selection.model));
   const activatableEfforts = $derived(activatableEffortValues(selection, harness));
   const axisName = $derived(axis === "model" ? "model" : "reasoning effort");
   // One configured current choice is metadata, two preserve the old one-click
@@ -58,7 +56,7 @@
         ? result
         : { ok: false, reason: `${result.reason} Open Model settings to add one.` };
     }
-    if (effortSupport.kind === "known" && !activatableEfforts.has(value)) {
+    if (!activatableEfforts.has(value)) {
       return { ok: false, reason: "Unavailable for the current model" };
     }
     return { ok: true, selection: { ...selection, effort: value } };
@@ -71,8 +69,11 @@
   }
 
   function directTarget(): string | null {
-    if (values.length === 0) return null;
-    return values.find((value) => value !== current) ?? values[0] ?? null;
+    const alternatives = values.filter((value) => value !== current);
+    // An unavailable alternative supplies the disabled control's explanation.
+    return (
+      alternatives.find((value) => resultFor(value).ok) ?? alternatives[0] ?? values[0] ?? null
+    );
   }
 
   function activationLabel(value: string): string {

@@ -1,23 +1,5 @@
-/// Curated, per-harness model and effort option lists for the create/attach
-/// pickers, plus each harness's preselected create-form default.
-///
-/// **These are suggestions, not a validated allow-list.** Only `agy` lists its
-/// models, and Codex values are plan-gated per account, so the lists are
-/// hardcoded from live-verified probes (`harness-behavior.md` §3.3/§3.4) and
-/// patched as models ship/sunset. A curated value that's out-of-plan for the
-/// user's account still dispatches and fails reactively as a normal failed
-/// turn — we don't pre-validate. Claude uses durable aliases
-/// (`opus`/`sonnet`/`haiku` — "latest of family", no maintenance); the
-/// per-turn transcript footer shows the resolved id.
-///
-/// Each harness's models live in a JSON file beside this one
-/// (`claudeCodeModels.json`, `codexModels.json`, `antigravityModels.json`)
-/// because the MCP server lists the same models in its tool descriptions, so
-/// the pickers and those descriptions cannot disagree.
-///
-/// The picker gate (shown vs. note) lives in `harnessDisplay.ts`
-/// (`SUPPORTS_MODEL_SELECTION` / `SUPPORTS_EFFORT_SELECTION`); a harness with no
-/// capability has an empty list here and no default.
+/// The model and effort tables are shared with the MCP server through the
+/// JSON imports below. Model availability depends on the harness and account.
 
 import type { AgentSelection, AgentSelectionChanges, HarnessKind, Preferences } from "./types";
 import { HARNESS_DEFAULT_AGENT_NAME } from "./harnessDisplay";
@@ -136,34 +118,32 @@ function effortOptions(levels: readonly string[]): SelectionOption[] {
   return levels.map((value) => ({ label: EFFORT_LABELS[value] ?? value, value }));
 }
 
-/// Per-harness effort options offered by Switchboard. Codex also accepts `none`
-/// and `minimal` on some older models, but neither is offered: both are unused in
-/// practice and Codex's catalog lists neither for any model in the picker. Effort validity is additionally
-/// **per-model** for Antigravity (see `effortOptionsFor`), so a form scoped to a
-/// chosen model must derive its options through that helper rather than reading
-/// this map directly — an Antigravity model can have no effort axis at all (agy
-/// 1.1.19 offered two), and the helper is what hides the control for one.
+/// Effort quick choices offered by the window for each harness.
 export const EFFORT_OPTIONS: Record<HarnessKind, SelectionOption[]> = {
   claude_code: effortOptions(claudeCodeModels.efforts),
   codex: effortOptions(codexModels.efforts),
   antigravity: effortOptions(["low", "medium", "high", "xhigh"]),
 };
 
-/// Antigravity effort levels **per model**, for the offered, left-out and
-/// retired models alike. `agy` validates the pair client-side before dispatch,
-/// so a wrong entry fails loudly and quota-free with the CLI naming the valid
-/// set, unlike Claude, which silently degrades.
-///
-/// The sets differ per model (Neon and Hydrogen take `xhigh`, Carbon stops at
-/// `high`, the retired GPT-OSS took only `medium`, and the orchestrators take
-/// none), which is why this is a per-model map rather than one list. `null`
-/// explicitly means no effort axis; absence means a model the table does not
-/// know, whose persisted effort must survive. A single-valued entry renders as
-/// one already-selected option, which states what the turn will run at, so the
-/// picker and the turn footer describe the model the same way.
-const ANTIGRAVITY_MODEL_EFFORTS: Record<string, readonly string[] | null> = Object.fromEntries(
-  [...ANTIGRAVITY_MODELS, ...ANTIGRAVITY_NOT_OFFERED].map(({ value, efforts }) => [value, efforts]),
-);
+type ModelEffortTable = ReadonlyMap<string, readonly string[] | null>;
+
+function effortTable(
+  models: readonly { value: string; efforts: readonly string[] | null }[],
+): ModelEffortTable {
+  return new Map(models.map(({ value, efforts }) => [value, efforts]));
+}
+
+const CLAUDE_PINNED_EFFORTS = effortTable(claudeCodeModels.left_out);
+const MODEL_EFFORTS: Record<HarnessKind, ModelEffortTable> = {
+  claude_code: new Map([
+    ...CLAUDE_PINNED_EFFORTS,
+    ...claudeCodeModels.models.map(
+      ({ value, target }) => [value, CLAUDE_PINNED_EFFORTS.get(target) ?? null] as const,
+    ),
+  ]),
+  codex: effortTable([...codexModels.models, ...codexModels.left_out]),
+  antigravity: effortTable([...ANTIGRAVITY_MODELS, ...ANTIGRAVITY_NOT_OFFERED]),
+};
 
 export type EffortSupport =
   | { kind: "known"; options: SelectionOption[] }
@@ -171,25 +151,22 @@ export type EffortSupport =
   | { kind: "unknown"; options: SelectionOption[] };
 
 export function effortSupportFor(harness: HarnessKind, model: string | null): EffortSupport {
-  if (harness !== "antigravity") return { kind: "known", options: EFFORT_OPTIONS[harness] };
-  if (model === null || model === "") return { kind: "none" };
-  const levels = ANTIGRAVITY_MODEL_EFFORTS[model];
-  if (levels === undefined) return { kind: "unknown", options: EFFORT_OPTIONS.antigravity };
+  if (model === null || model === "") {
+    return harness === "antigravity"
+      ? { kind: "none" }
+      : { kind: "unknown", options: EFFORT_OPTIONS[harness] };
+  }
+  const id =
+    harness === "claude_code" && model.endsWith("[1m]") ? model.slice(0, -"[1m]".length) : model;
+  const levels = MODEL_EFFORTS[harness].get(id);
+  if (levels === undefined) return { kind: "unknown", options: EFFORT_OPTIONS[harness] };
   if (levels === null) return { kind: "none" };
   return {
     kind: "known",
-    options: EFFORT_OPTIONS.antigravity.filter((option) => levels.includes(option.value)),
+    options: EFFORT_OPTIONS[harness].filter((option) => levels.includes(option.value)),
   };
 }
 
-/// The effort options valid for a given harness **and model**. Only Antigravity
-/// is model-dependent, because only there does a mismatch **fail the dispatch**:
-/// its levels differ per model and a model can have no axis at all. Every
-/// other harness gets its full list, and an invalid level is discovered
-/// reactively at dispatch — Claude silently runs a lower level, Codex fails the
-/// turn with the server's own "Supported values are …" enumeration. That matches
-/// the model picker's own "curated suggestions, not a validated allow-list"
-/// policy, under which account/plan gating is already reactive everywhere.
 export function effortOptionsFor(
   harness: HarnessKind,
   model: string | undefined,
@@ -265,6 +242,7 @@ export function activatableEffortValues(
 /// only the levels some model takes; `max` is here so an agent set to it over
 /// MCP ranks above `xhigh`.
 const ANTIGRAVITY_LEVEL_ORDER: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+const REASONING_EFFORT_ORDER: readonly string[] = [...ANTIGRAVITY_LEVEL_ORDER, "ultra"];
 
 export type ModelChangeResolution =
   | { ok: true; selection: AgentSelection }
@@ -275,34 +253,33 @@ export function resolveModelChange(
   harness: HarnessKind,
   model: string,
 ): ModelChangeResolution {
-  if (harness !== "antigravity") return { ok: true, selection: { ...selection, model } };
   const support = effortSupportFor(harness, model);
   if (support.kind === "none") {
     return { ok: true, selection: { ...selection, model, effort: null } };
   }
   if (support.kind === "unknown") return { ok: true, selection: { ...selection, model } };
+  const effortRequired = effortIsRequired(harness, model);
   const valid = new Set(support.options.map((option) => option.value));
-  if (selection.effort !== null && valid.has(selection.effort)) {
+  if (selection.effort === null ? !effortRequired : valid.has(selection.effort)) {
     return { ok: true, selection: { ...selection, model } };
   }
   // The nearest accepted quick choice at or below the current level, else the
   // lowest: a switch to a model that stops at `high` should not drop an `xhigh`
   // agent to `low`. An unset or unknown level has no rank.
-  const accepted = ANTIGRAVITY_LEVEL_ORDER.filter(
+  const levelOrder = harness === "antigravity" ? ANTIGRAVITY_LEVEL_ORDER : REASONING_EFFORT_ORDER;
+  const accepted = levelOrder.filter(
     (level) => valid.has(level) && selection.effort_choices.includes(level),
   );
-  const current =
-    selection.effort === null ? -1 : ANTIGRAVITY_LEVEL_ORDER.indexOf(selection.effort);
+  const current = selection.effort === null ? -1 : levelOrder.indexOf(selection.effort);
   const effort =
-    accepted.filter((level) => ANTIGRAVITY_LEVEL_ORDER.indexOf(level) <= current).at(-1) ??
-    accepted[0];
-  if (effort === undefined) {
+    accepted.filter((level) => levelOrder.indexOf(level) <= current).at(-1) ?? accepted[0];
+  if (effort === undefined && effortRequired) {
     return {
       ok: false,
       reason: "No configured reasoning effort is compatible with that model.",
     };
   }
-  return { ok: true, selection: { ...selection, model, effort } };
+  return { ok: true, selection: { ...selection, model, effort: effort ?? null } };
 }
 
 function sameChoices(a: string[], b: string[]): boolean {
@@ -330,12 +307,11 @@ export function selectionChanges(
 }
 
 export function selectionIsValid(selection: AgentSelection, harness: HarnessKind): boolean {
-  if (harness !== "antigravity") return true;
   const support = effortSupportFor(harness, selection.model);
   if (support.kind !== "known") return true;
-  return (
-    selection.effort !== null && support.options.some((option) => option.value === selection.effort)
-  );
+  return selection.effort === null
+    ? !effortIsRequired(harness, selection.model ?? undefined)
+    : support.options.some((option) => option.value === selection.effort);
 }
 
 export type NewAgentSelectionResolution =
@@ -355,9 +331,11 @@ export function selectionForNewAgent(
     model_choices: [...defaults.model_choices],
     effort_choices: [...defaults.effort_choices],
   };
-  if (harness !== "antigravity") return { ok: true, selection };
   if (selection.model === null) {
-    return { ok: true, selection: { ...selection, effort: null } };
+    return {
+      ok: true,
+      selection: harness === "antigravity" ? { ...selection, effort: null } : selection,
+    };
   }
   const resolved = resolveModelChange(selection, harness, selection.model);
   if (resolved.ok) return resolved;

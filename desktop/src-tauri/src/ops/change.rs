@@ -11,6 +11,7 @@ use switchboard_core::{
     normalize_selection,
 };
 use switchboard_harness::antigravity::{EFFORT_LEVELS, model_catalog};
+use switchboard_harness::model_list;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -121,7 +122,7 @@ fn set_archived(
 }
 
 /// Create an agent in `project_id`. Omitted or null axes inherit Settings,
-/// while a supplied blank clears the axis. Known Antigravity models can
+/// while a supplied blank clears the axis. Known models can
 /// reject explicit effort or adjust effort inherited from Settings.
 pub fn create_agent(
     state: &AppState,
@@ -347,7 +348,7 @@ impl SelectionChanges {
 }
 
 /// Change an agent's model and/or effort, leaving quick choices to the window.
-/// Validate explicit effort or repair kept effort for known Antigravity models
+/// Validate explicit effort or repair kept effort for known models
 /// under the same registry lock as the merge and write.
 pub fn set_agent_model_and_effort(
     state: &AppState,
@@ -373,28 +374,46 @@ pub fn set_agent_model_and_effort(
     Ok(record)
 }
 
+pub(crate) const REASONING_EFFORT_ORDER: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+const CODEX_MCP_RESTRICTED_EFFORTS: &[&str] = &["persistent"];
+
+pub(crate) fn mcp_effort_is_restricted(harness: HarnessKind, effort: &str) -> bool {
+    harness == HarnessKind::Codex && CODEX_MCP_RESTRICTED_EFFORTS.contains(&effort)
+}
+
+fn provider_efforts(harness: HarnessKind, id: &str) -> Result<Option<&'static [String]>, AppError> {
+    let catalog_error =
+        |error| AppError::Internal(format!("cannot read the {harness} model catalog: {error}"));
+    Ok(match harness {
+        HarnessKind::ClaudeCode => model_list::claude_code()
+            .map_err(catalog_error)?
+            .efforts_for(model_list::claude_base_model_id(id)),
+        HarnessKind::Codex => model_list::codex().map_err(catalog_error)?.efforts_for(id),
+        HarnessKind::Antigravity => model_catalog::catalog()
+            .map_err(catalog_error)?
+            .callable_model(id)
+            .map(|model| model.efforts.as_deref().unwrap_or_default()),
+        _ => None,
+    })
+}
+
 fn resolve_mcp_effort(
     harness: HarnessKind,
     mut selection: AgentSelection,
     explicit: bool,
 ) -> Result<AgentSelection, AppError> {
-    if harness != HarnessKind::Antigravity {
-        return Ok(selection);
-    }
     selection.model = normalize_selection(selection.model);
     selection.effort = normalize_selection(selection.effort);
     let (Some(id), Some(effort)) = (selection.model.as_deref(), selection.effort.as_deref()) else {
         return Ok(selection);
     };
-    let catalog = model_catalog::catalog().map_err(|error| {
-        AppError::Internal(format!(
-            "cannot read the Antigravity model catalog: {error}"
-        ))
-    })?;
-    let Some(model) = catalog.callable_model(id) else {
+    let Some(provider) = provider_efforts(harness, id)? else {
         return Ok(selection);
     };
-    let Some(accepted) = &model.efforts else {
+    if provider.is_empty() {
         if explicit {
             return Err(AppError::InvalidArgument(format!(
                 "Model {id:?} takes no effort level."
@@ -402,25 +421,42 @@ fn resolve_mcp_effort(
         }
         selection.effort = None;
         return Ok(selection);
-    };
-    if accepted.iter().any(|level| level == effort) {
+    }
+    let accepted: Vec<&str> = provider
+        .iter()
+        .map(String::as_str)
+        .filter(|level| !mcp_effort_is_restricted(harness, level))
+        .collect();
+    if accepted.contains(&effort) {
         return Ok(selection);
     }
     if explicit {
+        if provider.iter().any(|level| level == effort) {
+            return Err(AppError::InvalidArgument(format!(
+                "Switchboard restricts effort {effort:?} for model {id:?} over MCP. Accepted levels: {}.",
+                accepted.join(", ")
+            )));
+        }
         return Err(AppError::InvalidArgument(format!(
             "Model {id:?} does not accept effort {effort:?}. Accepted levels: {}.",
             accepted.join(", ")
         )));
     }
-    let prefix_len = EFFORT_LEVELS
+    let order = if harness == HarnessKind::Antigravity {
+        &EFFORT_LEVELS[..]
+    } else {
+        REASONING_EFFORT_ORDER
+    };
+    let prefix_len = order
         .iter()
         .position(|level| *level == effort)
         .map_or(0, |i| i + 1);
-    selection.effort = EFFORT_LEVELS[..prefix_len]
+    selection.effort = order[..prefix_len]
         .iter()
         .rev()
-        .chain(&EFFORT_LEVELS)
-        .find(|&&level| accepted.iter().any(|value| value == level))
+        .chain(order)
+        .find(|level| accepted.contains(level))
+        .or_else(|| accepted.first())
         .map(|&level| level.to_owned());
     Ok(selection)
 }
@@ -515,7 +551,7 @@ mod tests {
         );
     }
 
-    fn antigravity_selection(model: &str, effort: Option<&str>) -> AgentSelection {
+    fn selection_with_model_and_effort(model: &str, effort: Option<&str>) -> AgentSelection {
         AgentSelection {
             model: Some(model.to_owned()),
             effort: effort.map(str::to_owned),
@@ -530,7 +566,7 @@ mod tests {
         for model in catalog.callable_models() {
             let accepted = model.efforts.as_deref().unwrap_or_default();
             for (rank, level) in RANKED.into_iter().enumerate() {
-                let selection = antigravity_selection(&model.value, Some(level));
+                let selection = selection_with_model_and_effort(&model.value, Some(level));
                 let explicit =
                     resolve_mcp_effort(HarnessKind::Antigravity, selection.clone(), true);
                 if accepted.iter().any(|effort| effort == level) {
@@ -585,7 +621,7 @@ mod tests {
             (Some("  "), true, None),
             (None, false, None),
         ] {
-            let selection = antigravity_selection("gemini-4-carbon", input);
+            let selection = selection_with_model_and_effort("gemini-4-carbon", input);
             let resolved =
                 resolve_mcp_effort(HarnessKind::Antigravity, selection, explicit).unwrap();
             assert_eq!(resolved.effort.as_deref(), expected);
@@ -595,7 +631,7 @@ mod tests {
     #[test]
     fn mcp_effort_does_not_validate_against_unknown_or_retired_models() {
         for id in ["custom-model", "gemini-4-argon"] {
-            let selection = antigravity_selection(id, Some("max"));
+            let selection = selection_with_model_and_effort(id, Some("max"));
             for explicit in [false, true] {
                 assert_eq!(
                     resolve_mcp_effort(HarnessKind::Antigravity, selection.clone(), explicit)
@@ -603,6 +639,31 @@ mod tests {
                     selection
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mcp_distinguishes_codex_product_restrictions_from_provider_support() {
+        let model = "gpt-6.3-astra";
+        let selection = selection_with_model_and_effort(model, Some("persistent"));
+        assert!(
+            provider_efforts(HarnessKind::Codex, model)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .any(|effort| effort == "persistent")
+        );
+        let explicit = resolve_mcp_effort(HarnessKind::Codex, selection.clone(), true);
+        if mcp_effort_is_restricted(HarnessKind::Codex, "persistent") {
+            assert!(matches!(
+                explicit,
+                Err(AppError::InvalidArgument(message))
+                    if message == "Switchboard restricts effort \"persistent\" for model \"gpt-6.3-astra\" over MCP. Accepted levels: low, medium, high, xhigh, max, ultra."
+            ));
+            let inherited = resolve_mcp_effort(HarnessKind::Codex, selection, false).unwrap();
+            assert_eq!(inherited.effort.as_deref(), Some("low"));
+        } else {
+            assert_eq!(explicit.unwrap(), selection);
         }
     }
 }

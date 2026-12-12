@@ -2006,6 +2006,19 @@ async fn call_in_process(
     (is_error, tool_reply(&message))
 }
 
+fn in_process_caller<'a>(
+    router: &'a axum::Router,
+    session: &'a str,
+) -> impl AsyncFnMut(&str, Value) -> Value + 'a {
+    let mut id = 1;
+    async move |name: &str, args: Value| {
+        id += 1;
+        let (is_error, body) = call_in_process(router, session, id, name, &args).await;
+        assert!(!is_error, "{name} failed: {body}");
+        body["result"].clone()
+    }
+}
+
 fn selection_project(env: &mut TestEnv) -> Project {
     let id = env.project("p");
     env.state.projects.lock().unwrap()[&id].clone()
@@ -4000,9 +4013,8 @@ async fn live_codex_mcp_send_and_wait() {
     listener.stop().await;
 }
 
-/// The path from a real harness's compaction into M5's figure and the
-/// conversation's marker, driven from the in-process client: two one-word
-/// exchanges, a compaction, and the marker's figure reported by `list_agents`.
+/// The conversation shows the compaction marker, and `list_agents` reports
+/// the compacted size recorded by the harness.
 async fn live_compact_through_the_server(harness: switchboard_core::HarnessKind) {
     let mut env = TestEnv::live();
     let project_id = env.project("p");
@@ -4017,13 +4029,7 @@ async fn live_compact_through_the_server(harness: switchboard_core::HarnessKind)
     .id;
     let (router, _shutdown) = in_process(&env);
     let session = open_session(&router).await;
-    let mut id = 1;
-    let mut call = async |name: &str, args: Value| -> Value {
-        id += 1;
-        let (is_error, body) = call_in_process(&router, &session, id, name, &args).await;
-        assert!(!is_error, "{name} failed: {body}");
-        body["result"].clone()
-    };
+    let mut call = in_process_caller(&router, &session);
     for text in [
         "Reply with only the word ack.",
         "Reply with only the word ok.",
@@ -4033,12 +4039,13 @@ async fn live_compact_through_the_server(harness: switchboard_core::HarnessKind)
             json!({ "project_id": project_id, "recipients": [agent_id], "text": text }),
         )
         .await;
-        let waited = call(
-            "wait_send",
-            json!({ "project_id": project_id, "send_id": receipt["send_id"], "timeout_seconds": 180 }),
+        let waited = live_wait_for_send(
+            &mut call,
+            project_id,
+            &receipt["send_id"],
+            Duration::from_mins(3),
         )
         .await;
-        assert_eq!(waited["done"], true, "{waited}");
         assert_eq!(waited["recipients"][0]["status"], "completed", "{waited}");
     }
 
@@ -4047,12 +4054,13 @@ async fn live_compact_through_the_server(harness: switchboard_core::HarnessKind)
         json!({ "project_id": project_id, "agent_id": agent_id }),
     )
     .await;
-    let waited = call(
-        "wait_send",
-        json!({ "project_id": project_id, "send_id": compacted["send_id"], "timeout_seconds": 300 }),
+    let waited = live_wait_for_send(
+        &mut call,
+        project_id,
+        &compacted["send_id"],
+        Duration::from_mins(5),
     )
     .await;
-    assert_eq!(waited["done"], true, "{waited}");
     assert_eq!(waited["recipients"][0]["status"], "completed", "{waited}");
 
     let conversation = call("read_conversation", json!({ "project_id": project_id })).await;
@@ -4128,13 +4136,7 @@ async fn live_fork_through_the_server(harness: switchboard_core::HarnessKind) {
     .id;
     let (router, _shutdown) = in_process(&env);
     let session = open_session(&router).await;
-    let mut id = 1;
-    let mut call = async |name: &str, args: Value| -> Value {
-        id += 1;
-        let (is_error, body) = call_in_process(&router, &session, id, name, &args).await;
-        assert!(!is_error, "{name} failed: {body}");
-        body["result"].clone()
-    };
+    let mut call = in_process_caller(&router, &session);
     for text in [
         "Reply with only the word ack.",
         "Reply with only the word ok.",
@@ -4144,12 +4146,13 @@ async fn live_fork_through_the_server(harness: switchboard_core::HarnessKind) {
             json!({ "project_id": project_id, "recipients": [source], "text": text }),
         )
         .await;
-        let waited = call(
-            "wait_send",
-            json!({ "project_id": project_id, "send_id": receipt["send_id"], "timeout_seconds": 180 }),
+        let waited = live_wait_for_send(
+            &mut call,
+            project_id,
+            &receipt["send_id"],
+            Duration::from_mins(3),
         )
         .await;
-        assert_eq!(waited["done"], true, "{waited}");
         assert_eq!(waited["recipients"][0]["status"], "completed", "{waited}");
     }
     let turns_of = |conversation: &Value, agent: uuid::Uuid| -> Vec<String> {
@@ -4164,16 +4167,16 @@ async fn live_fork_through_the_server(harness: switchboard_core::HarnessKind) {
     let before = call("read_conversation", json!({ "project_id": project_id })).await;
     let source_turns = turns_of(&before, source);
     assert_eq!(source_turns.len(), 2, "{before}");
-    // A completed reply is not yet an idle source: the dispatcher holds the
-    // agent through its post-reply bookkeeping (Codex reads its rollout for
-    // usage), and a fork of a held source is refused. The tool description
-    // says to wait for idle first.
-    let idle = call(
+    // `fork_agent` refuses a source with a running turn. After the reply, it
+    // waits for the source's session to be released.
+    live_wait_until(
+        &mut call,
         "wait_agent",
-        json!({ "project_id": project_id, "agent_id": source, "timeout_seconds": 60 }),
+        json!({ "project_id": project_id, "agent_id": source }),
+        Duration::from_mins(1),
+        |reply| reply["status"] == "idle",
     )
     .await;
-    assert_eq!(idle["status"], "idle", "{idle}");
 
     let forked = call(
         "fork_agent",
@@ -4182,12 +4185,13 @@ async fn live_fork_through_the_server(harness: switchboard_core::HarnessKind) {
     .await;
     let fork_id = uuid(&forked["fork"]["id"]);
     assert_eq!(forked["fork"]["name"], "worker-fork", "{forked}");
-    let waited = call(
-        "wait_send",
-        json!({ "project_id": project_id, "send_id": forked["send_id"], "timeout_seconds": 300 }),
+    let waited = live_wait_for_send(
+        &mut call,
+        project_id,
+        &forked["send_id"],
+        Duration::from_mins(5),
     )
     .await;
-    assert_eq!(waited["done"], true, "{waited}");
     assert_eq!(waited["recipients"][0]["status"], "completed", "{waited}");
 
     let after = call("read_conversation", json!({ "project_id": project_id })).await;
@@ -4302,25 +4306,75 @@ async fn live_running_in_bash(
     panic!("the turn never ran two seconds with a Bash call open: {reply}");
 }
 
-/// Poll `wait_send` until the send is done, and return that result.
+/// Repeat each bounded tool call until the result is ready or the total wait expires.
+async fn live_wait_until(
+    call: &mut impl AsyncFnMut(&str, Value) -> Value,
+    tool: &str,
+    mut args: Value,
+    limit: Duration,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    args["timeout_seconds"] = json!(30);
+    let mut reply = Value::Null;
+    tokio::time::timeout(limit, async {
+        loop {
+            reply = call(tool, args.clone()).await;
+            if ready(&reply) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("{tool} timed out after {limit:?} for {args}. Last result: {reply}")
+    });
+    reply
+}
+
+async fn live_wait_for_send(
+    call: &mut impl AsyncFnMut(&str, Value) -> Value,
+    project_id: ProjectId,
+    send_id: &Value,
+    limit: Duration,
+) -> Value {
+    live_wait_until(
+        call,
+        "wait_send",
+        json!({ "project_id": project_id, "send_id": send_id }),
+        limit,
+        |reply| reply["done"] == true,
+    )
+    .await
+}
+
 async fn live_done(
     client: &RunningService<RoleClient, Recorder>,
     project_id: ProjectId,
     send_id: &Value,
 ) -> Value {
-    let mut reply = Value::Null;
-    for _ in 0..20 {
-        reply = ok(
-            client,
-            "wait_send",
-            json!({ "project_id": project_id, "send_id": send_id, "timeout_seconds": 30 }),
-        )
-        .await;
-        if reply["done"] == true {
-            return reply;
-        }
-    }
-    panic!("the send never finished: {reply}");
+    let mut call = async |tool: &str, args: Value| ok(client, tool, args).await;
+    live_wait_for_send(&mut call, project_id, send_id, Duration::from_mins(10)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_send_wait_retries_after_an_unfinished_reply() {
+    let (env, project_id, agent_id) = unopened_project(TestEnv::new());
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("ack", &gate));
+    let send_id = send_in_process(&env, project_id, agent_id).await;
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let mut call = in_process_caller(&router, &session);
+    let send_id = json!(send_id);
+    let release = async {
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        gate.notify_one();
+    };
+    let (waited, ()) = tokio::join!(
+        live_wait_for_send(&mut call, project_id, &send_id, Duration::from_mins(3)),
+        release,
+    );
+    assert_eq!(waited["recipients"][0]["status"], "completed", "{waited}");
 }
 
 /// Check every span the result's only recipient carries, and every span it
@@ -4659,29 +4713,20 @@ async fn live_claude_agents_switchboard_starts_never_reach_its_own_server() {
 
     let (router, _shutdown) = in_process(&env);
     let session = open_session(&router).await;
-    let (is_error, receipt) = call_in_process(
-        &router,
-        &session,
-        2,
+    let mut call = in_process_caller(&router, &session);
+    let receipt = call(
         "send",
-        &json!({ "project_id": project_id, "recipients": [worker], "text": "Reply with only the word ack." }),
+        json!({ "project_id": project_id, "recipients": [worker], "text": "Reply with only the word ack." }),
     )
     .await;
-    assert!(!is_error, "{receipt}");
-    let (is_error, waited) = call_in_process(
-        &router,
-        &session,
-        3,
-        "wait_send",
-        &json!({ "project_id": project_id, "send_id": receipt["result"]["send_id"], "timeout_seconds": 180 }),
+    let waited = live_wait_for_send(
+        &mut call,
+        project_id,
+        &receipt["send_id"],
+        Duration::from_mins(3),
     )
     .await;
-    assert!(!is_error, "{waited}");
-    assert_eq!(waited["result"]["done"], true, "{waited}");
-    assert_eq!(
-        waited["result"]["recipients"][0]["status"], "completed",
-        "{waited}"
-    );
+    assert_eq!(waited["recipients"][0]["status"], "completed", "{waited}");
     assert_eq!(own.hosts(), Vec::<String>::new(), "by address");
     assert_eq!(elsewhere.hosts(), Vec::<String>::new(), "by name");
     assert!(!chat_marker.exists(), "by the Claude Desktop entry's name");

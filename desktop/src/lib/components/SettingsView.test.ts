@@ -128,17 +128,17 @@ describe("SettingsView", () => {
     render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
     await fireEvent.click(await screen.findByTestId("agent-defaults-codex-summary"));
     await fireEvent.click(
-      screen.getByTestId("settings-selection-codex-model-choice-gpt-6.2-astra"),
+      screen.getByTestId("settings-selection-codex-model-choice-gpt-6.1-terra"),
     );
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("set_preferences", {
         preferences: expect.objectContaining({
           agent_defaults: expect.objectContaining({
             codex: {
-              model_choices: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"],
-              effort_choices: ["medium", "high"],
+              model_choices: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+              effort_choices: ["xhigh", "medium"],
               default_model: "gpt-6.2-sol",
-              default_effort: "medium",
+              default_effort: "xhigh",
             },
           }),
         }),
@@ -154,10 +154,10 @@ describe("SettingsView", () => {
         preferences: expect.objectContaining({
           agent_defaults: expect.objectContaining({
             codex: {
-              model_choices: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"],
-              effort_choices: ["medium", "high"],
+              model_choices: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+              effort_choices: ["xhigh", "medium"],
               default_model: "gpt-6.1-terra",
-              default_effort: "medium",
+              default_effort: "xhigh",
             },
           }),
         }),
@@ -307,9 +307,9 @@ describe("SettingsView", () => {
       el.textContent?.replace(/\s+/g, " ").trim(),
     );
     expect(labels).toEqual([
-      "Claude Default model: Opus · Default effort: Medium",
-      "Codex Default model: GPT-6.2 Sol · Default effort: Medium",
-      "Antigravity Default model: Gemini 4 Neon · Default effort: Medium",
+      "Claude Default model: Opus · Default effort: XHigh",
+      "Codex Default model: GPT-6.2 Sol · Default effort: XHigh",
+      "Antigravity Default model: Gemini 4 Neon · Default effort: XHigh",
     ]);
   });
 
@@ -333,19 +333,19 @@ describe("SettingsView", () => {
     expect(card?.open).toBe(true);
 
     await fireEvent.change(screen.getByTestId("settings-selection-codex-model-current"), {
-      target: { value: "gpt-6.1-terra" },
+      target: { value: "gpt-6.3-astra" },
     });
     await waitFor(() =>
-      expect(screen.getByTestId("agent-defaults-codex-summary")).toHaveTextContent("GPT-6.1 Terra"),
+      expect(screen.getByTestId("agent-defaults-codex-summary")).toHaveTextContent("GPT-6.3 Astra"),
     );
     expect(screen.getByTestId("agent-defaults-codex-summary").closest("details")).toBe(card);
     expect(card?.open).toBe(true);
 
     await fireEvent.change(screen.getByTestId("settings-selection-codex-effort-current"), {
-      target: { value: "high" },
+      target: { value: "medium" },
     });
     await waitFor(() =>
-      expect(screen.getByTestId("agent-defaults-codex-summary")).toHaveTextContent("High"),
+      expect(screen.getByTestId("agent-defaults-codex-summary")).toHaveTextContent("Medium"),
     );
     expect(card?.open).toBe(true);
   });
@@ -360,15 +360,19 @@ describe("SettingsView", () => {
         .getAllByRole("button")
         .filter((button) => button.getAttribute("aria-pressed") === "true")
         .map((button) => button.textContent?.trim()),
-    ).toEqual(["Gemini 4 Neon", "Gemini 4 Hydrogen"]);
+    ).toEqual(["Gemini 4 Neon", "Gemini 4 Carbon"]);
     expect(screen.getByTestId("settings-selection-antigravity-model-current")).toHaveValue(
       "gemini-4-neon",
     );
     const xhigh = screen.getByTestId("settings-selection-antigravity-effort-choice-xhigh");
     expect(xhigh).toHaveTextContent("XHigh");
-    expect(xhigh).toHaveAttribute("aria-pressed", "false");
+    expect(xhigh).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("settings-selection-antigravity-effort-choice-high")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     expect(screen.getByTestId("settings-selection-antigravity-effort-current")).toHaveValue(
-      "medium",
+      "xhigh",
     );
   });
 
@@ -404,8 +408,8 @@ describe("SettingsView", () => {
     const view = render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
     await fireEvent.click(screen.getByTestId("agent-defaults-antigravity-summary"));
     const effortDefault = screen.getByTestId("settings-selection-antigravity-effort-current");
-    expect(within(effortDefault).getByRole("option", { name: "High" })).toBeDisabled();
-    await fireEvent.change(effortDefault, { target: { value: "high" } });
+    expect(within(effortDefault).getByRole("option", { name: "XHigh" })).toBeDisabled();
+    await fireEvent.change(effortDefault, { target: { value: "xhigh" } });
     expect(invokeMock.mock.calls.filter(([command]) => command === "set_preferences")).toHaveLength(
       0,
     );

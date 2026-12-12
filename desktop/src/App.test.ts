@@ -831,9 +831,9 @@ describe("App", () => {
         harness: "claude_code",
         selection: {
           model: "opus",
-          effort: "medium",
+          effort: "xhigh",
           model_choices: ["fable", "opus"],
-          effort_choices: ["medium", "high"],
+          effort_choices: ["xhigh", "medium"],
         },
       },
       {
@@ -841,9 +841,9 @@ describe("App", () => {
         harness: "codex",
         selection: {
           model: "gpt-6.2-sol",
-          effort: "medium",
-          model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
-          effort_choices: ["medium", "high"],
+          effort: "xhigh",
+          model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
+          effort_choices: ["xhigh", "medium"],
         },
       },
       {
@@ -851,9 +851,9 @@ describe("App", () => {
         harness: "antigravity",
         selection: {
           model: "gemini-4-neon",
-          effort: "medium",
-          model_choices: ["gemini-4-neon", "gemini-4-hydrogen"],
-          effort_choices: ["medium", "high"],
+          effort: "xhigh",
+          model_choices: ["gemini-4-carbon", "gemini-4-neon"],
+          effort_choices: ["xhigh", "medium"],
         },
       },
     ]);
@@ -1596,9 +1596,9 @@ describe("App", () => {
       harness: "claude_code",
       selection: {
         model: "opus",
-        effort: "medium",
+        effort: "xhigh",
         model_choices: ["fable", "opus"],
-        effort_choices: ["medium", "high"],
+        effort_choices: ["xhigh", "medium"],
       },
     });
   });

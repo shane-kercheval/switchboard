@@ -10,6 +10,7 @@ import type {
   WorkflowRunInfo,
 } from "$lib/types";
 import type { Turn } from "$lib/state/types";
+import { DEFAULT_AGENT_SELECTIONS } from "$lib/agentSelection";
 // Static import so the component-tree transform happens at module collection,
 // not inside the first test's timeout (cold CI transforms have no vite cache).
 // `vi.mock` is hoisted above imports, so the mocks below still apply.
@@ -1428,6 +1429,37 @@ describe("Sidebar", () => {
       model: "gemini-4-carbon",
       effort: "high",
     });
+  });
+
+  // The built-in quick choices offer no `high`, so Carbon lands on `medium` and
+  // its only other effort choice, `xhigh`, is one Carbon refuses.
+  it("moves a new Antigravity agent to Carbon at Medium and disables its XHigh switch", async () => {
+    const state = await loadState();
+    const defaults = DEFAULT_AGENT_SELECTIONS.antigravity;
+    const onNeon: AgentRecord = {
+      ...ANTIGRAVITY_AGENT,
+      model: defaults.default_model,
+      effort: defaults.default_effort,
+      model_choices: [...defaults.model_choices],
+      effort_choices: [...defaults.effort_choices],
+    };
+    await state.registerAgent(onNeon);
+    const view = render(Sidebar, { props: { projectId: PROJECT_ID, agents: [onNeon] } });
+
+    const modelChip = screen.getByTestId("agent-model-chip");
+    expect(modelChip).toHaveAccessibleName(/Switch to Gemini 4 Carbon — effort becomes Medium/);
+    await fireEvent.click(modelChip);
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(onNeon.id, {
+      model: "gemini-4-carbon",
+      effort: "medium",
+    });
+
+    const onCarbon: AgentRecord = { ...onNeon, model: "gemini-4-carbon", effort: "medium" };
+    await state.registerAgent(onCarbon);
+    await view.rerender({ projectId: PROJECT_ID, agents: [onCarbon] });
+    const effortChip = screen.getByTestId("agent-effort-chip");
+    expect(effortChip).toHaveTextContent("Medium");
+    expect(effortChip).toBeDisabled();
   });
 
   it("names an agent's left-out Antigravity model and disables levels it lacks", async () => {

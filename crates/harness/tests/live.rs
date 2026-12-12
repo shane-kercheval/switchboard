@@ -2411,12 +2411,15 @@ async fn live_codex_world_state_yields_inventory() {
         "`host_skills` parsed to zero skills — the markdown format has almost certainly moved; \
          the card's Skills section is now empty and nothing offline would notice"
     );
+    // Codex leaves descriptions out by default since 0.176.0
+    // (`omit_skill_descriptions`), so a skill may have none, but none may be
+    // the path marker the reader failed to split off.
     assert!(
-        skills
-            .iter()
-            .all(|s| s.description.as_ref().is_some_and(|d| !d.is_empty())),
-        "every `host_skills` entry must still carry a non-empty description — the `name: \
-         description` separator is what a reword would break: {skills:?}"
+        skills.iter().all(|s| s
+            .description
+            .as_deref()
+            .is_none_or(|d| !d.starts_with("(file: "))),
+        "a `host_skills` path was read as a description — the entry shape moved: {skills:?}"
     );
     assert!(
         skills
@@ -2787,7 +2790,7 @@ async fn live_codex_astra_dispatches_and_hydrates() {
     let agent_id = Uuid::now_v7();
     let mut agent = live_codex_agent();
     agent.id = agent_id;
-    agent.model = Some("gpt-6.2-astra".to_owned());
+    agent.model = Some("gpt-6.3-astra".to_owned());
     agent.effort = Some("low".to_owned());
 
     let events: Vec<AdapterEvent> = adapter
@@ -2804,7 +2807,7 @@ async fn live_codex_astra_dispatches_and_hydrates() {
         .await;
 
     let (model, effort) = turn_end_model_effort(&events).expect("Astra TurnEnd");
-    assert_eq!(model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(effort.as_deref(), Some("low"));
     assert!(
         events.iter().any(|event| matches!(
@@ -2830,7 +2833,7 @@ async fn live_codex_astra_dispatches_and_hydrates() {
         .collect();
     assert_eq!(
         hydrated_model_effort,
-        vec![(Some("gpt-6.2-astra".to_owned()), Some("low".to_owned()))]
+        vec![(Some("gpt-6.3-astra".to_owned()), Some("low".to_owned()))]
     );
 }
 

@@ -217,24 +217,25 @@ export function effortIsRequired(harness: HarnessKind, model: string | undefined
 export const DEFAULT_AGENT_SELECTIONS: Preferences["agent_defaults"] = {
   claude_code: {
     model_choices: ["fable", "opus"],
-    effort_choices: ["medium", "high"],
+    effort_choices: ["xhigh", "medium"],
     default_model: "opus",
-    default_effort: "medium",
+    default_effort: "xhigh",
   },
   codex: {
-    model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
-    effort_choices: ["medium", "high"],
+    model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
+    effort_choices: ["xhigh", "medium"],
     default_model: "gpt-6.2-sol",
-    default_effort: "medium",
+    default_effort: "xhigh",
   },
-  // Both carry explicit effort because the window's pickers always store one
-  // for a model with an effort axis (see `effortIsRequired`). Mirrored by the
-  // Rust built-in in `preferences.rs`.
+  // The window always stores an effort for a model with an effort axis (see
+  // `effortIsRequired`), so the selected model must take the selected effort:
+  // Neon takes `xhigh`, Carbon does not. Mirrored by the Rust built-in in
+  // `preferences.rs`.
   antigravity: {
-    model_choices: ["gemini-4-neon", "gemini-4-hydrogen"],
-    effort_choices: ["medium", "high"],
+    model_choices: ["gemini-4-carbon", "gemini-4-neon"],
+    effort_choices: ["xhigh", "medium"],
     default_model: "gemini-4-neon",
-    default_effort: "medium",
+    default_effort: "xhigh",
   },
 };
 

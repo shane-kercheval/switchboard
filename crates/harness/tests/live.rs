@@ -40,6 +40,7 @@ struct ClaudeCatalog {
 struct ClaudeCatalogModel {
     value: String,
     resolved_model: Option<String>,
+    supports_effort: Option<bool>,
     supported_effort_levels: Option<BTreeSet<String>>,
 }
 
@@ -104,37 +105,200 @@ async fn claude_initial_model_catalog() -> ClaudeCatalog {
     result
 }
 
-#[tokio::test]
-#[ignore = "requires a signed-in Claude CLI with SDK model metadata — run with: make test-live-claude"]
-async fn live_claude_model_table_matches_the_cli_model_list() {
-    let cli = claude_initial_model_catalog().await;
-    let table = model_list::claude_code().expect("claudeCodeModels.json parses");
-    for model in &table.models {
-        let expected_efforts: BTreeSet<_> = table
+fn claude_catalog_differences(table: &model_list::ModelList, cli: &ClaudeCatalog) -> Vec<String> {
+    let mut differences = Vec::new();
+    for model in table.callable_models() {
+        let mut rows = cli
+            .models
+            .iter()
+            .filter(|row| model_list::claude_base_model_id(&row.value) == model.value)
+            .peekable();
+        if rows.peek().is_none() {
+            if let Some(target) = &model.target {
+                differences.push(format!(
+                    "{}: expected target {target:?}, observed no row",
+                    model.value
+                ));
+            }
+            continue;
+        }
+
+        let expected_levels: BTreeSet<_> = table
             .efforts_for(&model.value)
             .unwrap()
             .iter()
             .cloned()
             .collect();
-        let rows: Vec<_> = cli
-            .models
-            .iter()
-            .filter(|row| model_list::claude_base_model_id(&row.value) == model.value)
-            .collect();
-        assert!(
-            !rows.is_empty(),
-            "Claude initialization omitted {}",
-            model.value
-        );
+        let expected_support = !expected_levels.is_empty();
         for row in rows {
-            assert_eq!(row.resolved_model, model.target, "{} target", row.value);
-            assert_eq!(
-                row.supported_effort_levels.as_ref(),
-                Some(&expected_efforts),
-                "{} effort levels",
-                row.value,
-            );
+            let observed_target = row.resolved_model.as_deref();
+            if let Some(target) = model.target.as_deref()
+                && observed_target != Some(target)
+            {
+                differences.push(format!(
+                    "{}: expected target {target:?}, observed target {:?}",
+                    row.value,
+                    observed_target.unwrap_or("<missing>")
+                ));
+                continue;
+            }
+            let levels_match = if expected_support {
+                row.supported_effort_levels.as_ref() == Some(&expected_levels)
+            } else {
+                row.supported_effort_levels
+                    .as_ref()
+                    .is_none_or(BTreeSet::is_empty)
+            };
+            if !levels_match
+                || row
+                    .supports_effort
+                    .is_some_and(|support| support != expected_support)
+            {
+                differences.push(format!(
+                    "{} (resolved to {:?}): expected supportsEffort={expected_support} and levels {expected_levels:?}, observed supportsEffort={:?} and levels {:?}",
+                    row.value,
+                    observed_target.unwrap_or("<missing>"),
+                    row.supports_effort,
+                    row.supported_effort_levels
+                ));
+            }
         }
+    }
+    differences
+}
+
+#[tokio::test]
+#[ignore = "requires signed-in first-party Claude Code with default aliases and SDK model metadata — run with: make test-live-claude"]
+async fn live_claude_model_table_matches_the_cli_model_list() {
+    let cli = claude_initial_model_catalog().await;
+    let table = model_list::claude_code().expect("claudeCodeModels.json parses");
+    let differences = claude_catalog_differences(table, &cli);
+    assert!(
+        differences.is_empty(),
+        "Claude's catalog differs from the first-party defaults in claudeCodeModels.json. Check provider, alias and effort overrides before updating the table:\n{}",
+        differences.join("\n")
+    );
+}
+
+fn recorded_claude_catalog_json() -> serde_json::Value {
+    serde_json::from_str(
+        r#"{"models":[
+            {"value":"opus","resolvedModel":"claude-opus-5-5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"fable[1m]","resolvedModel":"claude-fable-5-2","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"claude-sonnet-4-6","resolvedModel":"claude-sonnet-4-6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","max"]},
+            {"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001"}
+        ]}"#,
+    )
+    .unwrap()
+}
+
+fn recorded_claude_catalog() -> ClaudeCatalog {
+    serde_json::from_value(recorded_claude_catalog_json()).unwrap()
+}
+
+#[test]
+fn claude_catalog_compares_the_fable_alias_with_its_context_suffix() {
+    let table = model_list::claude_code().unwrap();
+    let mut cli = recorded_claude_catalog();
+    assert!(claude_catalog_differences(table, &cli).is_empty());
+    cli.models
+        .iter_mut()
+        .find(|model| model.value == "fable[1m]")
+        .unwrap()
+        .resolved_model = Some("claude-fable-5-1".to_owned());
+    assert_eq!(
+        claude_catalog_differences(table, &cli),
+        ["fable[1m]: expected target \"claude-fable-5-2\", observed target \"claude-fable-5-1\""]
+    );
+}
+
+#[test]
+fn claude_catalog_requires_alias_rows_and_metadata() {
+    let table = model_list::claude_code().unwrap();
+    let mut cli = recorded_claude_catalog();
+    cli.models.retain(|model| model.value != "haiku");
+    cli.models
+        .iter_mut()
+        .find(|model| model.value == "opus")
+        .unwrap()
+        .resolved_model = None;
+    cli.models
+        .iter_mut()
+        .find(|model| model.value == "sonnet")
+        .unwrap()
+        .supported_effort_levels = None;
+
+    let differences = claude_catalog_differences(table, &cli);
+    assert_eq!(differences.len(), 3, "{differences:?}");
+    assert!(
+        differences
+            .iter()
+            .any(|line| line == "haiku: expected target \"claude-haiku-5-5\", observed no row")
+    );
+    assert!(
+        differences.iter().any(|line| line
+            == "opus: expected target \"claude-opus-5-5\", observed target \"<missing>\"")
+    );
+    assert!(
+        differences
+            .iter()
+            .any(|line| line.starts_with("sonnet ") && line.ends_with("levels None"))
+    );
+}
+
+#[test]
+fn claude_catalog_reports_effort_drift_for_returned_pins() {
+    let table = model_list::claude_code().unwrap();
+    let mut cli = recorded_claude_catalog();
+    cli.models
+        .iter_mut()
+        .find(|model| model.value == "claude-sonnet-4-6")
+        .unwrap()
+        .supported_effort_levels
+        .as_mut()
+        .unwrap()
+        .insert("xhigh".to_owned());
+    let differences = claude_catalog_differences(table, &cli);
+    assert_eq!(differences.len(), 1, "{differences:?}");
+    assert!(
+        differences[0].starts_with("claude-sonnet-4-6 ") && differences[0].contains("xhigh"),
+        "{differences:?}"
+    );
+}
+
+#[test]
+fn claude_catalog_rejects_either_haiku_effort_signal_from_json() {
+    let table = model_list::claude_code().unwrap();
+    for (field, value, diagnostic) in [
+        (
+            "supportsEffort",
+            json!(true),
+            "observed supportsEffort=Some(true) and levels None",
+        ),
+        (
+            "supportedEffortLevels",
+            json!(["low"]),
+            "observed supportsEffort=None and levels Some({\"low\"})",
+        ),
+    ] {
+        let mut wire = recorded_claude_catalog_json();
+        let haiku = wire["models"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|model| model["value"] == "claude-haiku-4-5-20251001")
+            .unwrap();
+        haiku[field] = value;
+        let cli = serde_json::from_value(wire).unwrap();
+        let differences = claude_catalog_differences(table, &cli);
+        assert_eq!(differences.len(), 1, "{field}: {differences:?}");
+        assert!(
+            differences[0].starts_with("claude-haiku-4-5-20251001 ")
+                && differences[0].ends_with(diagnostic),
+            "{field}: {differences:?}"
+        );
     }
 }
 

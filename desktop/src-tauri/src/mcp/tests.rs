@@ -508,54 +508,71 @@ async fn tool_list_is_the_catalog_and_declares_the_result_size(lifecycle: Lifecy
     listener.stop().await;
 }
 
-/// `agy --model` takes an id, not a display name, so the tools that set a model
-/// list each offered model by id with its efforts.
 fn assert_lists_the_offered_models(description: &str, tool: &str) {
-    for (harness, list) in [
-        ("claude_code", model_list::claude_code().unwrap()),
-        ("codex", model_list::codex().unwrap()),
+    let claude = model_list::claude_code().unwrap();
+    let codex = model_list::codex().unwrap();
+    let antigravity = model_catalog::catalog().unwrap();
+    for (harness, ids, levels, exceptions) in [
+        (
+            "claude_code",
+            claude
+                .models
+                .iter()
+                .map(|model| model.value.as_str())
+                .collect::<Vec<_>>(),
+            "low, medium, high, xhigh, max",
+            &[
+                "claude-sonnet-4-6 has no xhigh.",
+                "claude-opus-4-6 has no xhigh.",
+                "claude-haiku-4-5-20251001 takes no effort.",
+            ][..],
+        ),
+        (
+            "codex",
+            codex
+                .models
+                .iter()
+                .map(|model| model.value.as_str())
+                .collect(),
+            "low, medium, high, xhigh, max, ultra, persistent",
+            &[
+                "gpt-6-luna has no ultra, persistent.",
+                "gpt-6.2-sol has no persistent.",
+            ][..],
+        ),
+        (
+            "antigravity",
+            antigravity
+                .models
+                .iter()
+                .map(|model| model.value.as_str())
+                .collect(),
+            "low, medium, high, xhigh",
+            &[
+                "gemini-4-carbon has no xhigh.",
+                "claude-opus-5-5 has no xhigh.",
+                "gemini-pro-orchestrator takes no effort.",
+            ][..],
+        ),
     ] {
         let line = line_after(description, &format!("- {harness}: models "), tool);
-        let (models, efforts) = line
-            .rsplit_once("; efforts ")
-            .unwrap_or_else(|| panic!("{tool}: the {harness} line has no efforts: {line}"));
-        let ids: Vec<&str> = list
-            .models
-            .iter()
-            .map(|model| model.value.as_str())
-            .collect();
-        assert_eq!(
-            models.split(", ").collect::<Vec<_>>(),
-            ids,
-            "{tool}: the {harness} line should list exactly the offered model ids"
-        );
-        assert_eq!(
-            efforts,
-            format!("{}.", list.efforts.join(", ")),
-            "{tool}: {harness} efforts"
-        );
+        let body = line
+            .strip_prefix(&format!("{}. Efforts {levels}.", ids.join(", ")))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{tool}: {harness} should list the offered models and provider levels: {line}"
+                )
+            });
+        for exception in exceptions {
+            assert!(
+                body.contains(exception),
+                "{tool}: {harness} should include {exception}"
+            );
+        }
     }
-    let line = line_after(description, "- antigravity, efforts per model: ", tool);
-    let entries: Vec<&str> = line
-        .strip_suffix('.')
-        .unwrap_or_else(|| panic!("{tool}: the antigravity line should end with a period: {line}"))
-        .split("; ")
-        .collect();
-    let offered: Vec<String> = model_catalog::catalog()
-        .unwrap()
-        .models
-        .iter()
-        .map(|model| {
-            let efforts = model
-                .efforts
-                .as_ref()
-                .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
-            format!("{}: {efforts}", model.value)
-        })
-        .collect();
     assert_eq!(
-        entries, offered,
-        "{tool}: the antigravity line should list exactly the offered models"
+        description.contains("Switchboard restricts persistent on gpt-6.3-astra over MCP."),
+        crate::ops::change::mcp_effort_is_restricted(HarnessKind::Codex, "persistent"),
     );
 }
 
@@ -2206,6 +2223,96 @@ async fn mcp_selection_empty_update_leaves_an_incompatible_pair_untouched() {
         "an empty update must not rewrite the file"
     );
     assert!(env.sync.roster_changed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_selection_applies_codex_and_claude_effort_limits() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    {
+        let mut preferences = env.state.preferences.lock().unwrap();
+        preferences
+            .agent_defaults
+            .get_mut(&HarnessKind::Codex)
+            .unwrap()
+            .default_effort = Some("ultra".to_owned());
+        preferences
+            .agent_defaults
+            .get_mut(&HarnessKind::ClaudeCode)
+            .unwrap()
+            .default_effort = Some("xhigh".to_owned());
+    }
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    for (i, (harness, model, unsupported, accepted, expected)) in [
+        (
+            "codex",
+            "gpt-6-luna",
+            "ultra",
+            "low, medium, high, xhigh, max",
+            "max",
+        ),
+        (
+            "claude_code",
+            "claude-sonnet-4-6",
+            "xhigh",
+            "low, medium, high, max",
+            "high",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = registry_snapshot(&project);
+        let mut args = json!({"project_id": project.id, "name": harness, "harness": harness, "model": model, "effort": unsupported});
+        let call_id = 20 + 5 * i as u64;
+        let (is_error, body) =
+            call_in_process(&router, &session, call_id, "create_agent", &args).await;
+        assert!(is_error, "{body}");
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(
+            body["message"],
+            format!(
+                "Model {model:?} does not accept effort {unsupported:?}. Accepted levels: {accepted}."
+            )
+        );
+        assert_eq!(registry_snapshot(&project), before);
+
+        args.as_object_mut().unwrap().remove("effort");
+        let (is_error, body) =
+            call_in_process(&router, &session, call_id + 1, "create_agent", &args).await;
+        assert!(!is_error, "{body}");
+        let agent = assert_saved_selection(&env, &project, &body, Some(model), Some(expected));
+
+        let compatible = if harness == "codex" {
+            "gpt-6.2-sol"
+        } else {
+            "sonnet"
+        };
+        let update = json!({"project_id": project.id, "agent_id": agent.id, "model": compatible, "effort": unsupported});
+        let (is_error, body) = call_in_process(
+            &router,
+            &session,
+            call_id + 2,
+            "set_agent_model_and_effort",
+            &update,
+        )
+        .await;
+        assert!(!is_error, "{body}");
+        assert_saved_selection(&env, &project, &body, Some(compatible), Some(unsupported));
+
+        let update = json!({"project_id": project.id, "agent_id": agent.id, "model": model});
+        let (is_error, body) = call_in_process(
+            &router,
+            &session,
+            call_id + 3,
+            "set_agent_model_and_effort",
+            &update,
+        )
+        .await;
+        assert!(!is_error, "{body}");
+        assert_saved_selection(&env, &project, &body, Some(model), Some(expected));
+    }
 }
 
 #[tokio::test]

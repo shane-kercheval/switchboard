@@ -4,7 +4,6 @@
   import {
     EFFORT_OPTIONS,
     activatableEffortValues,
-    effortSupportFor,
     modelLabel,
     resolveModelChange,
     type SelectionOption,
@@ -27,7 +26,6 @@
 
   const values = $derived(axis === "model" ? selection.model_choices : selection.effort_choices);
   const current = $derived(axis === "model" ? selection.model : selection.effort);
-  const effortSupport = $derived(effortSupportFor(harness, selection.model));
   const activatableEfforts = $derived(activatableEffortValues(selection, harness));
   const axisName = $derived(axis === "model" ? "model" : "reasoning effort");
   // One configured current choice is metadata, two preserve the old one-click
@@ -58,7 +56,7 @@
         ? result
         : { ok: false, reason: `${result.reason} Open Model settings to add one.` };
     }
-    if (effortSupport.kind === "known" && !activatableEfforts.has(value)) {
+    if (!activatableEfforts.has(value)) {
       return { ok: false, reason: "Unavailable for the current model" };
     }
     return { ok: true, selection: { ...selection, effort: value } };

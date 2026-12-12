@@ -133,7 +133,10 @@
         onChange(withAxis(axis, nextChoices, current(axis)));
         return;
       }
-      const fallback = orderedChoices(axis, nextChoices)[0] ?? null;
+      const fallback =
+        orderedChoices(axis, nextChoices).find(
+          (choice) => axis === "model" || effortDefaultIsIndependent || effortCompatible(choice),
+        ) ?? null;
       const next = withAxis(axis, nextChoices, fallback);
       if (axis === "effort" || fallback === null) {
         onChange(next);
@@ -156,7 +159,13 @@
       return;
     }
     if (axis === "model") {
-      onChange({ ...selection, model_choices: nextChoices, model: value });
+      const next = { ...selection, model_choices: nextChoices, model: value };
+      if (context === "default" && effortSupportFor(harness, value).kind === "none") {
+        onChange(next);
+        return;
+      }
+      const resolved = resolveModelChange(next, harness, value);
+      onChange(resolved.ok ? resolved.selection : next);
       return;
     }
     const next = withAxis(

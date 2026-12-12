@@ -1,10 +1,53 @@
 {
-  "$comment": "The Codex models and efforts Switchboard offers. `models` are what the window's pickers show; `efforts` are the levels Switchboard offers for every model (Codex also accepts `none` and `minimal` on some older models, which are not offered). agentSelection.ts reads this file for the pickers, and the MCP server lists it in the create_agent and set_agent_model_and_effort descriptions (crates/harness/src/model_list.rs reads it). Codex has no family aliases: `-m` takes an exact id and an agent stays on it, so each label keeps the generation. Which models an account can use depends on its plan and the CLI version, and a value not listed here still reaches `codex -m` unchecked. Which generations are offered, and why: docs/harness-behavior.md §3.3.",
+  "$comment": "Codex effort support from codex debug models (supported_reasoning_levels). The picker offers models and the levels in efforts. Rows in left_out are public catalog models the picker omits. Model rows include every provider level, even levels the picker omits. See docs/harness-behavior.md \u00a73.4.",
   "models": [
-    { "value": "gpt-6.2-astra", "label": "GPT-6.2 Astra" },
-    { "value": "gpt-6.2-sol", "label": "GPT-6.2 Sol" },
-    { "value": "gpt-6.1-terra", "label": "GPT-6.1 Terra" },
-    { "value": "gpt-6-luna", "label": "GPT-6 Luna" }
+    {
+      "value": "gpt-6.2-astra",
+      "label": "GPT-6.2 Astra",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "value": "gpt-6.2-sol",
+      "label": "GPT-6.2 Sol",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "value": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "value": "gpt-6-luna",
+      "label": "GPT-6 Luna",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    }
   ],
-  "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+  "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+  "left_out": [
+    {
+      "value": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    },
+    {
+      "value": "gpt-6.1-sol",
+      "label": "GPT-6.1 Sol",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "value": "gpt-6-astra",
+      "label": "GPT-6 Astra",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "value": "gpt-6-sol",
+      "label": "GPT-6 Sol",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "value": "gpt-5.6-luna",
+      "label": "GPT-5.6 Luna",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    }
+  ]
 }

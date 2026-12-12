@@ -19,7 +19,7 @@
 //! a result type with no rules of its own is never cut, only refused if it
 //! cannot fit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use switchboard_core::{AgentId, HarnessKind, ProjectId, SendId};
 use switchboard_harness::antigravity::model_catalog;
-use switchboard_harness::model_list::{self, ModelOption};
+use switchboard_harness::model_list;
 use switchboard_workflow::InputValue;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -159,54 +159,95 @@ account. A Claude reading is as old as the newest Claude reply anywhere in the a
 Antigravity readings can predate the turn that just finished. Each window's observed_at says. \
 Call get_usage to refresh Codex and Antigravity when eligible.";
 
-/// The model ids and efforts the window's pickers offer, for the descriptions
-/// of the tools that set them. Read from the files the pickers read, so the two
-/// cannot disagree; a value not listed still reaches the harness.
+/// The picker models and provider effort levels for both selection tools.
 fn known_models() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(known_models_text);
     &TEXT
 }
 
 fn known_models_text() -> String {
-    let mut lines = vec!["Model ids and efforts the window offers:".to_owned()];
-    for (harness, list) in [
-        ("claude_code", model_list::claude_code()),
-        ("codex", model_list::codex()),
+    let mut lines = vec!["Suggested model ids and provider effort levels:".to_owned()];
+    for (harness, label, list) in [
+        (
+            HarnessKind::ClaudeCode,
+            "claude_code",
+            model_list::claude_code(),
+        ),
+        (HarnessKind::Codex, "codex", model_list::codex()),
     ] {
         if let Ok(list) = list {
-            lines.push(format!(
-                "- {harness}: models {}; efforts {}.",
-                model_ids(&list.models),
-                list.efforts.join(", ")
+            lines.push(describe_model_efforts(
+                harness,
+                label,
+                list.models.iter().map(|model| model.value.as_str()),
+                list.callable_models().filter_map(|model| {
+                    let id = model.value.as_str();
+                    list.efforts_for(id).map(|efforts| (id, efforts))
+                }),
             ));
         }
     }
     if let Ok(catalog) = model_catalog::catalog() {
-        let models: Vec<String> = catalog
-            .models
-            .iter()
-            .map(|model| {
-                let efforts = model
-                    .efforts
-                    .as_ref()
-                    .map_or_else(|| "no effort".to_owned(), |levels| levels.join(", "));
-                format!("{}: {efforts}", model.value)
-            })
-            .collect();
-        lines.push(format!(
-            "- antigravity, efforts per model: {}.",
-            models.join("; ")
+        lines.push(describe_model_efforts(
+            HarnessKind::Antigravity,
+            "antigravity",
+            catalog.models.iter().map(|model| model.value.as_str()),
+            catalog.callable_models().map(|model| {
+                (
+                    model.value.as_str(),
+                    model.efforts.as_deref().unwrap_or_default(),
+                )
+            }),
         ));
     }
     lines.join("\n")
 }
 
-fn model_ids(models: &[ModelOption]) -> String {
-    models
+fn describe_model_efforts<'a>(
+    harness: HarnessKind,
+    label: &str,
+    offered: impl Iterator<Item = &'a str>,
+    known: impl Iterator<Item = (&'a str, &'a [String])>,
+) -> String {
+    let models: Vec<_> = known.collect();
+    let levels: BTreeSet<&str> = models
         .iter()
-        .map(|model| model.value.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+        .flat_map(|(_, efforts)| *efforts)
+        .map(String::as_str)
+        .collect();
+    let mut levels: Vec<_> = levels.into_iter().collect();
+    levels.sort_by_key(|level| {
+        change::REASONING_EFFORT_ORDER
+            .iter()
+            .position(|ranked| ranked == level)
+            .unwrap_or(usize::MAX)
+    });
+    let mut sentences = vec![format!(
+        "- {label}: models {}. Efforts {}.",
+        offered.collect::<Vec<_>>().join(", "),
+        levels.join(", ")
+    )];
+    for (id, efforts) in models {
+        if efforts.is_empty() {
+            sentences.push(format!("{id} takes no effort."));
+            continue;
+        }
+        let missing: Vec<_> = levels
+            .iter()
+            .copied()
+            .filter(|level| !efforts.iter().any(|effort| effort.as_str() == *level))
+            .collect();
+        if !missing.is_empty() {
+            sentences.push(format!("{id} has no {}.", missing.join(", ")));
+        }
+        for effort in efforts
+            .iter()
+            .filter(|effort| change::mcp_effort_is_restricted(harness, effort))
+        {
+            sentences.push(format!("Switchboard restricts {effort} on {id} over MCP."));
+        }
+    }
+    sentences.join(" ")
 }
 
 // --- the catalog ---------------------------------------------------------------
@@ -452,14 +493,12 @@ tools! {
         format!("Add an agent to a project. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
          inherit Settings. A blank string clears a field, which leaves that choice to the harness. \
          For Antigravity, clearing the model while effort remains returns invalid_argument. \
-         Pass a blank effort too, since null \
-         inherits Settings. For a current Antigravity model that Switchboard knows, the tool refuses \
+         Pass a blank effort too, since null inherits Settings. For a known model, the tool refuses \
          incompatible explicit effort with invalid_argument and lists accepted levels or says \
          the model takes no effort. Switchboard replaces an incompatible inherited effort \
          with the highest accepted level at or below it, or the lowest accepted level if none \
-         qualifies. It clears inherited effort for a model that takes none. After trimming, Switchboard passes \
-         model and effort values for Claude Code, Codex, and unknown or retired Antigravity \
-         models to the harness as given, without checking those values. The next turn can fail \
+         qualifies. It clears inherited effort for a model that takes none. Switchboard passes \
+         unknown model ids and retired Antigravity ids through without checking effort. The next turn can fail \
          with the harness's error. The returned record shows what was saved. list_agents shows \
          the quick choices, which do not restrict MCP. To change the selection later, use \
          set_agent_model_and_effort.\n{}", known_models());
@@ -470,14 +509,13 @@ tools! {
          or pass null or a blank string to clear it, which leaves that choice to the harness. \
          With neither field, it returns the current record and leaves the saved selection as it is. \
          For Antigravity, clearing the model while effort remains \
-         returns invalid_argument. Clear the effort too with null or a blank string. For a current \
-         Antigravity model that Switchboard knows, the tool refuses incompatible explicit effort with \
+         returns invalid_argument. Clear the effort too with null or a blank string. For a known model, \
+         the tool refuses incompatible explicit effort with \
          invalid_argument and lists accepted levels or says the model takes no effort. On a \
          model-only update, Switchboard replaces an incompatible kept effort with the highest \
          accepted level at or below it, or the lowest accepted level if none qualifies. It clears \
-         kept effort for a model that takes none. After trimming, Switchboard passes model and effort values for \
-         Claude Code, Codex, and unknown or retired Antigravity models to the harness as given, \
-         without checking those values. The next turn can fail with the harness's error. The \
+         kept effort for a model that takes none. Switchboard passes unknown model ids and retired \
+         Antigravity ids through without checking effort. The next turn can fail with the harness's error. The \
          returned record shows what was saved. list_agents shows the quick choices, which do \
          not restrict MCP.\n{}", known_models());
     RemoveAgent = "remove_agent" (AgentArgs) [Acts, SetUp]

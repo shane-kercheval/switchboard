@@ -5,15 +5,19 @@
 /// Requires `claude`, `codex`, and/or `agy` installed and authenticated.
 /// Developer-local only — not run in CI. See `AGENTS.md` "Live testing
 /// against real harnesses" for the policy.
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use futures::StreamExt;
+use serde::Deserialize;
 use serde_json::json;
 use switchboard_core::{AgentRecord, HarnessKind, SessionLocator};
 use switchboard_harness::antigravity::model_catalog;
 use switchboard_harness::antigravity::parser::MISSING_TOOL_RESULT_OUTPUT;
 use switchboard_harness::antigravity::paths as agy_paths;
+use switchboard_harness::model_list;
 use switchboard_harness::{
     AdapterEvent, AntigravityAdapter, CODEX_FORK_TIMEOUT, ClaudeCodeAdapter, CodexAdapter,
     CodexRunFlags, ContentKind, ContextWindowSource, DispatchOptions, EditChange, EditPair,
@@ -23,6 +27,86 @@ use switchboard_harness::{
     load_claude_transcript, load_codex_transcript,
 };
 use uuid::Uuid;
+
+#[derive(Deserialize)]
+struct CodexCatalog {
+    models: Vec<CodexCatalogModel>,
+}
+
+#[derive(Deserialize)]
+struct CodexCatalogModel {
+    slug: String,
+    visibility: String,
+    supported_reasoning_levels: Vec<CodexCatalogEffort>,
+}
+
+#[derive(Deserialize)]
+struct CodexCatalogEffort {
+    effort: String,
+}
+
+#[test]
+#[ignore = "requires codex signed in and network for catalog refresh — run with: make test-live-codex"]
+fn live_codex_model_table_matches_the_cli_model_list() {
+    let output = Command::new("codex")
+        .args(["debug", "models"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("codex must be on PATH");
+    assert!(
+        output.status.success(),
+        "codex debug models failed ({}). Confirm Codex is signed in.",
+        output.status
+    );
+    let catalog: CodexCatalog = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "codex debug models returned unexpected JSON ({:?}, line {}, column {}).",
+            error.classify(),
+            error.line(),
+            error.column()
+        )
+    });
+    let cli: BTreeMap<_, BTreeSet<_>> = catalog
+        .models
+        .iter()
+        .filter(|model| model.visibility == "list")
+        .map(|model| {
+            let levels = model
+                .supported_reasoning_levels
+                .iter()
+                .map(|level| level.effort.as_str())
+                .collect();
+            (model.slug.as_str(), levels)
+        })
+        .collect();
+    let table: BTreeMap<_, BTreeSet<_>> = model_list::codex()
+        .expect("codexModels.json parses")
+        .callable_models()
+        .map(|model| {
+            let efforts = model
+                .efforts
+                .as_deref()
+                .expect("Codex model has effort levels");
+            (
+                model.value.as_str(),
+                efforts.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let models: BTreeSet<_> = cli.keys().chain(table.keys()).copied().collect();
+    let differences: Vec<_> = models
+        .into_iter()
+        .filter_map(|id| {
+            let (expected, listed) = (table.get(id), cli.get(id));
+            (expected != listed).then(|| format!("{id}: table {expected:?}, Codex {listed:?}"))
+        })
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "codexModels.json differs from the public catalog (None means the model is missing). Check the CLI version and signed-in account before updating §3.4 of harness-behavior.md:\n{}",
+        differences.join("\n")
+    );
+}
 
 /// The per-turn `(model, effort)` from the (single) `TurnEnd` in an event stream.
 fn turn_end_model_effort(events: &[AdapterEvent]) -> Option<(Option<String>, Option<String>)> {

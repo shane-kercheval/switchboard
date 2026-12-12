@@ -4,7 +4,7 @@
 //! **This is a scraped format, like the Claude context report.** Codex writes
 //! its loaded skills as a *markdown block* meant for the model to read
 //! (`world_state.state.host_skills.body`), not as structured data — name,
-//! description and a root-relative path per line, with the roots in a
+//! an optional description and a root-relative path per line, with the roots in a
 //! separate table above. There is no other source: neither Codex's `--json`
 //! stream nor its config files name the skills it actually loaded. So the
 //! parser is fixture-driven and fails soft: an unrecognized line is counted
@@ -230,6 +230,10 @@ const SKILLS_HEADING: &str = "### Available skills";
 const NAME_SEPARATOR: &str = ": ";
 /// Opens the root-relative path suffix, e.g. ` (file: r3/x/SKILL.md)`.
 const PATH_PREFIX: &str = " (file: ";
+/// Opens the path when the entry has no description, e.g.
+/// `imagegen: (file: r1/imagegen/SKILL.md)`. Codex omits descriptions by
+/// default since 0.176.0 (its `omit_skill_descriptions` feature).
+const BARE_PATH_PREFIX: &str = "(file: ";
 
 /// Parse the `host_skills` body:
 ///
@@ -316,13 +320,17 @@ fn parse_skill(entry: &str, roots: &[(String, String)]) -> Option<SkillEntry> {
     // Taken from the **last** occurrence: a description is free text and may
     // legitimately contain the literal `(file: `.
     let (description, path) = match rest.rfind(PATH_PREFIX) {
-        Some(at) => {
-            let path = rest[at + PATH_PREFIX.len()..].strip_suffix(')')?;
-            (&rest[..at], Some(expand_root(path, roots)))
-        }
-        // A skill with no path suffix still has a name and a description,
-        // which is most of what the card shows — keep it.
-        None => (rest, None),
+        Some(at) => (&rest[..at], Some(&rest[at + PATH_PREFIX.len()..])),
+        None => match rest.strip_prefix(BARE_PATH_PREFIX) {
+            Some(path) => ("", Some(path)),
+            // A skill with no path suffix still has a name and a description,
+            // which is most of what the card shows, so keep it.
+            None => (rest, None),
+        },
+    };
+    let path = match path {
+        Some(path) => Some(expand_root(path.strip_suffix(')')?, roots)),
+        None => None,
     };
     Some(SkillEntry {
         name: name.to_owned(),
@@ -383,6 +391,30 @@ mod tests {
             skills[2].path.as_deref(),
             Some("/home/me/.codex/plugins/cache/data-analytics/1.0.9/skills/build-report/SKILL.md"),
             "each entry expands against its own root, not the first"
+        );
+    }
+
+    #[test]
+    fn an_entry_without_a_description_yields_no_description_and_an_absolute_path() {
+        // The `host_skills` shape codex 0.177.3 writes by default, which
+        // leaves descriptions out (`omit_skill_descriptions`).
+        let body = "\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.\n### Skill roots\n- `r0` = `/home/me/.agents/skills`\n- `r1` = `/home/me/.codex/skills/.system`\n### Available skills\n- imagegen: (file: r1/imagegen/SKILL.md)\n- my-tdd: (file: r0/my-tdd/SKILL.md)\n";
+        let parsed = parse_host_skills(body);
+        assert_eq!(parsed.unparsed_lines, 0);
+        assert_eq!(
+            parsed.skills,
+            vec![
+                SkillEntry {
+                    name: "imagegen".to_owned(),
+                    description: None,
+                    path: Some("/home/me/.codex/skills/.system/imagegen/SKILL.md".to_owned()),
+                },
+                SkillEntry {
+                    name: "my-tdd".to_owned(),
+                    description: None,
+                    path: Some("/home/me/.agents/skills/my-tdd/SKILL.md".to_owned()),
+                },
+            ]
         );
     }
 

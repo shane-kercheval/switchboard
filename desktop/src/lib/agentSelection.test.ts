@@ -60,35 +60,45 @@ describe("agent selection catalogs", () => {
     });
   }
 
-  it("ships two independent choices for Claude and Codex", () => {
+  it("ships the top and middle models at XHigh and Medium, starting on the middle model at XHigh", () => {
     expect(DEFAULT_AGENT_SELECTIONS.claude_code).toEqual({
       model_choices: ["fable", "opus"],
-      effort_choices: ["medium", "high"],
+      effort_choices: ["xhigh", "medium"],
       default_model: "opus",
-      default_effort: "medium",
+      default_effort: "xhigh",
     });
     expect(DEFAULT_AGENT_SELECTIONS.codex).toEqual({
-      model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
-      effort_choices: ["medium", "high"],
+      model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
+      effort_choices: ["xhigh", "medium"],
       default_model: "gpt-6.2-sol",
-      default_effort: "medium",
+      default_effort: "xhigh",
     });
     expect(DEFAULT_AGENT_SELECTIONS.antigravity).toEqual({
-      model_choices: ["gemini-4-neon", "gemini-4-hydrogen"],
-      effort_choices: ["medium", "high"],
+      model_choices: ["gemini-4-carbon", "gemini-4-neon"],
+      effort_choices: ["xhigh", "medium"],
       default_model: "gemini-4-neon",
-      default_effort: "medium",
+      default_effort: "xhigh",
     });
   });
 
-  it("offers XHigh for the built-in Antigravity models", () => {
-    const { model_choices } = DEFAULT_AGENT_SELECTIONS.antigravity;
-    for (const model of model_choices) {
-      expect(
-        effortOptionsFor("antigravity", model).map(({ value }) => value),
-        model,
-      ).toEqual(["low", "medium", "high", "xhigh"]);
-    }
+  it("starts a new Antigravity agent on XHigh and moves it to Medium when switched to Carbon", () => {
+    const defaults = DEFAULT_AGENT_SELECTIONS.antigravity;
+    const created = selectionForNewAgent(defaults, "antigravity");
+    expect(created).toMatchObject({
+      ok: true,
+      selection: { model: "gemini-4-neon", effort: "xhigh" },
+    });
+    if (!created.ok) return;
+
+    expect(effortOptionsFor("antigravity", "gemini-4-carbon").map(({ value }) => value)).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(resolveModelChange(created.selection, "antigravity", "gemini-4-carbon")).toMatchObject({
+      ok: true,
+      selection: { model: "gemini-4-carbon", effort: "medium" },
+    });
   });
 
   it("offers only reasoning-bearing Codex effort levels", () => {
@@ -104,7 +114,7 @@ describe("agent selection catalogs", () => {
 
   it("offers the current GPT-6 family", () => {
     expect(MODEL_OPTIONS.codex).toEqual([
-      { label: "GPT-6.2 Astra", value: "gpt-6.2-astra" },
+      { label: "GPT-6.3 Astra", value: "gpt-6.3-astra" },
       { label: "GPT-6.2 Sol", value: "gpt-6.2-sol" },
       { label: "GPT-6.1 Terra", value: "gpt-6.1-terra" },
       { label: "GPT-6 Luna", value: "gpt-6-luna" },

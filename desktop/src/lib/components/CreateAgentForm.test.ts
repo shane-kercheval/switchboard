@@ -140,9 +140,9 @@ describe("CreateAgentForm", () => {
       harness: "claude_code",
       selection: {
         model: "opus",
-        effort: "medium",
+        effort: "xhigh",
         model_choices: ["fable", "opus"],
-        effort_choices: ["medium", "high"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -242,9 +242,9 @@ describe("CreateAgentForm", () => {
       harness: "claude_code",
       selection: {
         model: "opus",
-        effort: "medium",
+        effort: "xhigh",
         model_choices: ["fable", "opus"],
-        effort_choices: ["medium", "high"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -268,9 +268,9 @@ describe("CreateAgentForm", () => {
       harness: "codex",
       selection: {
         model: "gpt-6.2-sol",
-        effort: "medium",
-        model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
-        effort_choices: ["medium", "high"],
+        effort: "xhigh",
+        model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -434,9 +434,9 @@ describe("CreateAgentForm", () => {
       harness: "claude_code",
       selection: {
         model: "opus",
-        effort: "medium",
+        effort: "xhigh",
         model_choices: ["fable", "opus"],
-        effort_choices: ["medium", "high"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -587,9 +587,9 @@ describe("CreateAgentForm", () => {
       harness: "claude_code",
       selection: {
         model: "opus",
-        effort: "medium",
+        effort: "xhigh",
         model_choices: ["fable", "opus"],
-        effort_choices: ["medium", "high"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -613,7 +613,7 @@ describe("CreateAgentForm", () => {
   it("create + Claude: model and effort pickers preselect the harness defaults", () => {
     renderForm();
     expect(pickerValue("model-select")).toBe("opus");
-    expect(pickerValue("effort-select")).toBe("medium");
+    expect(pickerValue("effort-select")).toBe("xhigh");
     // No unsupported-capability notes for a fully-capable harness.
     expect(screen.queryByTestId("model-note")).not.toBeInTheDocument();
     expect(screen.queryByTestId("effort-note")).not.toBeInTheDocument();
@@ -623,7 +623,7 @@ describe("CreateAgentForm", () => {
     renderForm();
     await fireEvent.click(screen.getByTestId("harness-codex"));
     expect(pickerValue("model-select")).toBe("gpt-6.2-sol");
-    expect(pickerValue("effort-select")).toBe("medium");
+    expect(pickerValue("effort-select")).toBe("xhigh");
   });
 
   it("create + Antigravity: model and effort are selectable, and submit carries them", async () => {
@@ -641,9 +641,9 @@ describe("CreateAgentForm", () => {
       harness: "antigravity",
       selection: {
         model: "gemini-4-neon",
-        effort: "medium",
-        model_choices: ["gemini-4-neon", "gemini-4-hydrogen"],
-        effort_choices: ["medium", "high"],
+        effort: "xhigh",
+        model_choices: ["gemini-4-carbon", "gemini-4-neon"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -696,7 +696,7 @@ describe("CreateAgentForm", () => {
     expect(screen.getByTestId("create-selection-effort-choice-high")).toBeEnabled();
     expect(screen.getByTestId("create-selection-effort-choice-medium")).toBeEnabled();
     const effortCurrent = screen.getByTestId("create-selection-effort-current");
-    expect(within(effortCurrent).getByRole("option", { name: "High" })).toBeDisabled();
+    expect(within(effortCurrent).getByRole("option", { name: "XHigh" })).toBeDisabled();
     expect(within(effortCurrent).getByRole("option", { name: "Medium" })).toBeEnabled();
   });
 
@@ -742,15 +742,14 @@ describe("CreateAgentForm", () => {
   it("create + Antigravity: switching to a narrower model clamps the effort", async () => {
     // `agy` fails the turn when the level isn't in the model's own set, so an
     // effort left over from the previous model has to be brought back into
-    // range at selection time rather than discovered at dispatch. The
-    // three-level model takes low/medium/high; the medium-only one, medium.
+    // range at selection time rather than discovered at dispatch. The default
+    // starts at xhigh; the three-level model stops at high, which is not a
+    // quick choice, so the effort lands on medium.
     const { onSubmit } = renderForm();
     await fireEvent.click(screen.getByTestId("harness-antigravity"));
-    await choosePicker("model-select", "three-level-model");
-    await choosePicker("effort-select", "high");
-    expect(pickerValue("effort-select")).toBe("high");
+    expect(pickerValue("effort-select")).toBe("xhigh");
 
-    await choosePicker("model-select", "medium-only-model");
+    await choosePicker("model-select", "three-level-model");
 
     expect(pickerValue("effort-select")).toBe("medium");
     // Pinned at the wire too: a clamp the picker shows but the payload drops
@@ -761,14 +760,10 @@ describe("CreateAgentForm", () => {
       name: "antigravity",
       harness: "antigravity",
       selection: {
-        model: "medium-only-model",
+        model: "three-level-model",
         effort: "medium",
-        model_choices: [
-          ...DEFAULT_AGENT_SELECTIONS.antigravity.model_choices,
-          "three-level-model",
-          "medium-only-model",
-        ],
-        effort_choices: ["medium", "high"],
+        model_choices: [...DEFAULT_AGENT_SELECTIONS.antigravity.model_choices, "three-level-model"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -786,7 +781,7 @@ describe("CreateAgentForm", () => {
         model: "sonnet",
         effort: "max",
         model_choices: ["fable", "opus", "sonnet"],
-        effort_choices: ["medium", "high", "max"],
+        effort_choices: ["xhigh", "medium", "max"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -805,9 +800,9 @@ describe("CreateAgentForm", () => {
       harness: "codex",
       selection: {
         model: "gpt-6.2-sol",
-        effort: "medium",
-        model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
-        effort_choices: ["medium", "high"],
+        effort: "xhigh",
+        model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -839,7 +834,7 @@ describe("CreateAgentForm", () => {
     // Untouched, so they're at the harness default — this is re-render, not reset
     // (see the draft-preservation test below).
     expect(pickerValue("model-select")).toBe("opus");
-    expect(pickerValue("effort-select")).toBe("medium");
+    expect(pickerValue("effort-select")).toBe("xhigh");
   });
 
   it("create model/effort selections survive a create → attach → create toggle (draft preservation)", async () => {
@@ -860,7 +855,7 @@ describe("CreateAgentForm", () => {
         model: "haiku",
         effort: "low",
         model_choices: ["fable", "opus", "haiku"],
-        effort_choices: ["medium", "high", "low"],
+        effort_choices: ["xhigh", "medium", "low"],
       },
     } satisfies AgentFormSubmit);
   });
@@ -870,8 +865,8 @@ describe("CreateAgentForm", () => {
     const nameInput = screen.getByTestId("agent-name") as HTMLInputElement;
     expect(nameInput.value).toBe("claude");
     await fireEvent.click(screen.getByTestId("create-selection-model-choice-fable"));
-    await fireEvent.click(screen.getByTestId("create-selection-effort-choice-high"));
-    expect(nameInput.value).toBe("opus-medium");
+    await fireEvent.click(screen.getByTestId("create-selection-effort-choice-medium"));
+    expect(nameInput.value).toBe("opus-xhigh");
   });
 
   it("create: adding another choice switches the untouched auto-name to the harness", async () => {
@@ -880,8 +875,8 @@ describe("CreateAgentForm", () => {
     expect(nameInput.value).toBe("claude");
 
     await fireEvent.click(screen.getByTestId("create-selection-model-choice-fable"));
-    await fireEvent.click(screen.getByTestId("create-selection-effort-choice-high"));
-    expect(nameInput.value).toBe("opus-medium");
+    await fireEvent.click(screen.getByTestId("create-selection-effort-choice-medium"));
+    expect(nameInput.value).toBe("opus-xhigh");
 
     await fireEvent.click(screen.getByTestId("create-selection-model-choice-haiku"));
     expect(nameInput.value).toBe("claude");
@@ -914,9 +909,9 @@ describe("CreateAgentForm", () => {
       harness: "codex",
       selection: {
         model: "gpt-6.2-sol",
-        effort: "medium",
-        model_choices: ["gpt-6.2-sol", "gpt-6.1-terra"],
-        effort_choices: ["medium", "high"],
+        effort: "xhigh",
+        model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
+        effort_choices: ["xhigh", "medium"],
       },
     } satisfies AgentFormSubmit);
   });

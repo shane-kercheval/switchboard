@@ -2,9 +2,9 @@
   "$comment": "Codex effort support from codex debug models (supported_reasoning_levels). The picker offers models and the levels in efforts. Rows in left_out are public catalog models the picker omits. Model rows include every provider level, even levels the picker omits. See docs/harness-behavior.md \u00a73.4.",
   "models": [
     {
-      "value": "gpt-6.2-astra",
-      "label": "GPT-6.2 Astra",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "value": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     },
     {
       "value": "gpt-6.2-sol",
@@ -25,9 +25,9 @@
   "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "left_out": [
     {
-      "value": "gpt-6.3-astra",
-      "label": "GPT-6.3 Astra",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+      "value": "gpt-6.2-astra",
+      "label": "GPT-6.2 Astra",
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
     },
     {
       "value": "gpt-6.1-sol",

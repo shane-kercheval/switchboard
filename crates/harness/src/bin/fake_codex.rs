@@ -35,6 +35,8 @@
 //! Special comment lines in the fixture (processed, never forwarded to stdout):
 //!   `// exit:<N>` — exit with code N instead of 0; stops line processing.
 //!   `// stderr:<message>` — write message to stderr before streaming begins.
+//!   `// stderr_raw:<message>` — write message to stderr exactly as given, with
+//!     no `fake_codex: ` prefix, for a matcher that reads a line from its start.
 //!   `// stderr_partial:<message>` — same, but with NO trailing newline, so a
 //!     line-oriented reader cannot surface it until the pipe reaches EOF.
 //!   `// read_stdin` — read stdin to EOF before streaming. The adapter must
@@ -118,6 +120,11 @@ fn main() {
 
         if let Some(msg) = line.strip_prefix("// stderr:") {
             writeln!(err, "fake_codex: {}", msg.trim()).ok();
+            continue;
+        }
+
+        if let Some(msg) = line.strip_prefix("// stderr_raw:") {
+            writeln!(err, "{msg}").ok();
             continue;
         }
 

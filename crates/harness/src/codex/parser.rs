@@ -481,8 +481,11 @@ pub fn is_codex_auth_failure(message: &str) -> bool {
 /// before starting a session because no login is available (0.176.0 and
 /// later): ``Error: Not logged in. Run `codex login` or set CODEX_API_KEY.``
 /// That exit writes nothing to stdout, so this line is the only sign-in signal.
+/// Matched from the line's start because Codex's config errors quote the
+/// offending `config.toml` line, which could hold the same sentence.
 pub fn is_codex_signed_out_line(line: &str) -> bool {
-    line.contains("Not logged in. Run `codex login`")
+    line.trim_start()
+        .starts_with("Error: Not logged in. Run `codex login`")
 }
 
 #[cfg(test)]
@@ -1110,6 +1113,20 @@ mod tests {
         ));
         assert!(!is_codex_signed_out_line(
             "Error: thread/resume: thread/resume failed: missing source rollout (code -32600)"
+        ));
+        // The variant Codex prints when it also fails to remove a `--worktree`
+        // checkout (exec/src/lib.rs at rust-v0.177.3).
+        assert!(is_codex_signed_out_line(
+            "Error: Not logged in. Run `codex login` or set CODEX_API_KEY. Could not remove unused checkout at /tmp/x: busy. Remove it manually with `git worktree remove` when safe."
+        ));
+    }
+
+    #[test]
+    fn is_codex_signed_out_line_ignores_a_quoted_config_line_holding_the_sentence() {
+        // Codex's config errors quote the offending line as `<n> | <line>`
+        // (config/src/diagnostics.rs at rust-v0.177.3).
+        assert!(!is_codex_signed_out_line(
+            "3 | note = \"Error: Not logged in. Run `codex login` or set CODEX_API_KEY.\""
         ));
     }
 

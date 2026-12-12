@@ -491,7 +491,7 @@ async fn a_signed_out_exit_fails_as_auth_failure() {
     let fixture_path = tmp.path().join("signed-out.jsonl");
     std::fs::write(
         &fixture_path,
-        format!("// stderr:Reading additional input from stdin...\n// stderr:{CODEX_SIGNED_OUT_LINE}\n// exit:1\n"),
+        format!("// stderr_raw:Reading additional input from stdin...\n// stderr_raw:{CODEX_SIGNED_OUT_LINE}\n// exit:1\n"),
     )
     .unwrap();
 
@@ -519,6 +519,39 @@ async fn a_signed_out_exit_fails_as_auth_failure() {
 }
 
 #[tokio::test]
+async fn a_config_error_quoting_the_signed_out_sentence_stays_an_adapter_failure() {
+    // Codex's config errors quote the offending config.toml line as
+    // `<n> | <line>` and exit 1 (config/src/diagnostics.rs at rust-v0.177.3).
+    let quoted = format!("3 | note = \"{CODEX_SIGNED_OUT_LINE}\"");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture_path = tmp.path().join("quoted-config-line.jsonl");
+    std::fs::write(
+        &fixture_path,
+        format!("// stderr_raw:/home/me/.codex/config.toml:3:8: invalid type\n// stderr_raw:  |\n// stderr_raw:{quoted}\n// exit:1\n"),
+    )
+    .unwrap();
+
+    let events = dispatch_fixture(&codex_agent(), tmp.path(), fixture_path.to_str().unwrap()).await;
+
+    let terminals: Vec<&AdapterEvent> = events
+        .iter()
+        .filter(|e| matches!(e, AdapterEvent::TurnEnd { .. }))
+        .collect();
+    assert_eq!(terminals.len(), 1, "exactly one terminal event: {events:?}");
+    match terminals[0] {
+        AdapterEvent::TurnEnd {
+            outcome:
+                TurnOutcome::Failed {
+                    kind: FailureKind::AdapterFailure,
+                    message,
+                },
+            ..
+        } => assert!(message.contains(&quoted), "got {message}"),
+        other => panic!("expected TurnEnd(AdapterFailure), got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn a_completed_turn_keeps_its_outcome_when_stderr_has_the_signed_out_line() {
     // The signed-out line counts only when no terminal stream event arrived.
     let tmp = tempfile::TempDir::new().unwrap();
@@ -526,7 +559,7 @@ async fn a_completed_turn_keeps_its_outcome_when_stderr_has_the_signed_out_line(
     let turn = std::fs::read_to_string(fixture("text-only")).unwrap();
     std::fs::write(
         &fixture_path,
-        format!("// stderr:{CODEX_SIGNED_OUT_LINE}\n{turn}"),
+        format!("// stderr_raw:{CODEX_SIGNED_OUT_LINE}\n{turn}"),
     )
     .unwrap();
 

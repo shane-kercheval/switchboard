@@ -234,9 +234,11 @@ If no usable reply model appears, both paths use the last `USER_SETTINGS_CHANGE`
 
 ### 3.4 Reasoning effort — can we set the thinking level on a turn?
 
-Switchboard sends the selected effort on each turn. The window and the Model Context Protocol (MCP) tools use the same model tables to determine which levels each known model supports. Window quick choices remain per harness, so you can keep an effort configured for one model while it is unavailable on another. On a model change, the window chooses the highest compatible quick choice at or below the previous effort, or the lowest compatible quick choice if none qualifies. Claude Code and Codex can use the harness default when no configured effort qualifies. The Antigravity picker requires a choice for models with an effort axis.
+Switchboard sends the selected effort on each turn. The window and the Model Context Protocol (MCP) tools use the same model tables to determine which levels each known model supports. Window quick choices remain per harness, so you can keep an effort configured for one model while it is unavailable on another. When you change an agent's active model, the window chooses the highest compatible quick choice at or below the previous effort, or the lowest compatible quick choice if none qualifies. Claude Code and Codex keep the effort preference independent of the default model in Settings. The window resolves the pair at creation and can use the harness default when no configured effort qualifies. The Antigravity picker requires a choice for models with an effort axis.
 
 `create_agent` inherits omitted or null fields from Settings. `set_agent_model_and_effort` keeps omitted fields, clears fields set to null, and returns the saved selection as-is when both fields are omitted. A blank string clears a field in either tool. For a known model, an explicit unsupported effort returns `invalid_argument` with the accepted levels, or says the model takes no effort. A model-only change or an inherited Settings effort uses the highest accepted level at or below the previous one. If none qualifies or the effort is unranked, it uses the lowest accepted level. A model with no effort axis clears an inherited or kept effort. An unset effort stays unset. The tools pass through unknown IDs and retired Antigravity IDs. They return the saved selection. Agents already saved with an unsupported effort keep dispatching with that selection until edited.
+
+For Claude Code, Codex, and Antigravity, a concurrent window save can retain an incompatible effort that MCP saved after the window read the agent. If the window calculated an effort adjustment from its older selection, saving it can overwrite the newer MCP effort.
 
 | Harness | Argument | Per-turn readback |
 | --- | --- | --- |
@@ -247,7 +249,7 @@ Switchboard sends the selected effort on each turn. The window and the Model Con
 
 #### Claude Code model effort table
 
-[Anthropic's Claude Code Model configuration, Adjust effort level](https://code.claude.com/docs/en/model-config#adjust-effort-level) is the source for `desktop/src/lib/claudeCodeModels.json`. The picker uses family aliases and the table points each one to the documented first-party default. Provider, CLI version, and organization settings can change the alias target or cap the effective effort. The table lists pinned IDs where support is documented or verified. Opus 4.5 is outside the table because the Claude Code effort table omits it and [Anthropic's API docs document effort for it](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-and-effort). Claude Code has no CLI catalog command to compare with the table.
+[Anthropic's Claude Code Model configuration, Adjust effort level](https://code.claude.com/docs/en/model-config#adjust-effort-level) is the source for `desktop/src/lib/claudeCodeModels.json`. The picker uses family aliases and the table points each one to the documented first-party default. Provider, CLI version, and organization settings can change the alias target or cap the effective effort. The table lists pinned IDs where support is documented or verified. Opus 4.5 is outside the table because the Claude Code effort table omits it and [Anthropic's API docs document effort for it](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-and-effort). The window and MCP ignore a trailing `[1m]` when looking up effort support. The saved model ID and dispatch keep the suffix.
 
 | Model IDs | Supported effort |
 | --- | --- |
@@ -256,6 +258,16 @@ Switchboard sends the selected effort on each turn. The window and the Model Con
 | `claude-sonnet-5-5` (`sonnet`), `claude-sonnet-5`, `claude-haiku-5-5` (`haiku`) | `low`, `medium`, `high`, `xhigh`, `max` |
 | `claude-opus-4-6`, `claude-sonnet-4-6` | `low`, `medium`, `high`, `max` |
 | `claude-haiku-4-5`, `claude-haiku-4-5-20251001` | No effort axis. |
+
+On 2026-12-12, Claude Code **2.1.337** returned 14 model rows in its [Agent SDK initialization response](https://code.claude.com/docs/en/agent-sdk/typescript#sdkcontrolinitializeresponse). Switchboard sent only the `initialize` control request in stream-JSON mode, with safe mode enabled and session persistence disabled. Every row included `resolvedModel`. The following rows reported `supportsEffort: true` and the levels in `supportedEffortLevels`.
+
+| Initialization model IDs | Effort levels |
+| --- | --- |
+| `default`, `opus`, `fable[1m]`, `sonnet`, `haiku` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `claude-fable-5-1`, `claude-fable-5`, `claude-sonnet-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | `low`, `medium`, `high`, `max` |
+
+The remaining row, `claude-haiku-4-5-20251001`, omitted both effort fields. The four picker aliases resolved to the IDs in the table above, and `default` resolved to `claude-opus-5-5`. `live_claude_model_table_matches_the_cli_model_list` compares the four picker aliases' targets and effort sets with the installed CLI and treats `fable[1m]` as the Fable alias. The test sends no prompt.
 
 Claude Code falls back to the highest supported level at or below an unsupported request. On 2026-12-12, Claude Code **2.1.337** completed `--model claude-sonnet-4-6 --effort xhigh` with the prompt "Reply with the single word ack." Its session-file assistant record named `claude-sonnet-4-6` and contained `effort: "high"` and `perTurnEffort: null`. The verbose JSON stream, including partial events, reported no effort level. Neither the file nor the stream echoed `xhigh`. Switchboard already reads `effort` on reopen. The live readback allowlist excludes Sonnet 4.6, so there is no live effort label for this turn.
 
@@ -272,6 +284,8 @@ Claude Code uses `medium` by default for Fable 5.2, Opus 5.5, Sonnet 5.5, and Ha
 | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` (picker), `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
 | `gpt-6-luna` (picker), `gpt-5.6-luna` | `low`, `medium`, `high`, `xhigh`, `max` |
 | `gpt-6.3-astra` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` |
+
+Hidden Codex catalog models, including `gpt-reserve`, pass through MCP without an effort check.
 
 The picker omits `persistent`, and Switchboard currently refuses it over MCP on GPT-6.3 Astra. The catalog comparison still requires it. `persistent` is a long-running Codex mode outside the effort order used for inherited choices. Some older Codex models support `none` and `minimal`. Neither appeared in these public catalog rows. `none` explicitly disables reasoning, while an unset effort lets Codex choose its default.
 

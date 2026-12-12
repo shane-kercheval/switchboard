@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use futures::StreamExt;
 use serde::Deserialize;
@@ -26,7 +27,116 @@ use switchboard_harness::{
     find_codex_session_file_for_attach, fork_codex_session, load_antigravity_transcript,
     load_claude_transcript, load_codex_transcript,
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
+
+#[derive(Deserialize)]
+struct ClaudeCatalog {
+    models: Vec<ClaudeCatalogModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeCatalogModel {
+    value: String,
+    resolved_model: Option<String>,
+    supported_effort_levels: Option<BTreeSet<String>>,
+}
+
+async fn claude_initial_model_catalog() -> ClaudeCatalog {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new("claude")
+        .args([
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--safe-mode",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--tools",
+            "",
+        ])
+        .current_dir(scratch.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("claude must be on PATH");
+    let request = json!({
+        "type": "control_request",
+        "request_id": "model-catalog",
+        "request": {"subtype": "initialize", "hooks": null},
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let result = tokio::time::timeout(Duration::from_secs(25), async {
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: serde_json::Value =
+                serde_json::from_str(&line).expect("Claude emits stream JSON");
+            let reply = &frame["response"];
+            if frame["type"] == "control_response" && reply["request_id"] == "model-catalog" {
+                assert_eq!(reply["subtype"], "success", "Claude initialization failed");
+                return serde_json::from_value(reply["response"].clone())
+                    .expect("Claude initialization lists models");
+            }
+        }
+        panic!("Claude exited before replying to initialize");
+    })
+    .await
+    .expect("Claude initialization timed out");
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(6), child.wait())
+        .await
+        .expect("Claude did not exit after closing stdin")
+        .unwrap();
+    assert!(
+        status.success(),
+        "Claude initialization exited with {status}"
+    );
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires a signed-in Claude CLI with SDK model metadata — run with: make test-live-claude"]
+async fn live_claude_model_table_matches_the_cli_model_list() {
+    let cli = claude_initial_model_catalog().await;
+    let table = model_list::claude_code().expect("claudeCodeModels.json parses");
+    for model in &table.models {
+        let expected_efforts: BTreeSet<_> = table
+            .efforts_for(&model.value)
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        let rows: Vec<_> = cli
+            .models
+            .iter()
+            .filter(|row| model_list::claude_base_model_id(&row.value) == model.value)
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "Claude initialization omitted {}",
+            model.value
+        );
+        for row in rows {
+            assert_eq!(row.resolved_model, model.target, "{} target", row.value);
+            assert_eq!(
+                row.supported_effort_levels.as_ref(),
+                Some(&expected_efforts),
+                "{} effort levels",
+                row.value,
+            );
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct CodexCatalog {

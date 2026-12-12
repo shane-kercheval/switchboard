@@ -69,8 +69,11 @@
   }
 
   function directTarget(): string | null {
-    if (values.length === 0) return null;
-    return values.find((value) => value !== current) ?? values[0] ?? null;
+    const alternatives = values.filter((value) => value !== current);
+    // An unavailable alternative supplies the disabled control's explanation.
+    return (
+      alternatives.find((value) => resultFor(value).ok) ?? alternatives[0] ?? values[0] ?? null
+    );
   }
 
   function activationLabel(value: string): string {

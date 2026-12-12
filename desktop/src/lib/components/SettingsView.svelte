@@ -197,7 +197,7 @@
   ): Promise<void> {
     const draft = copySelection(selection);
     agentDefaultDrafts[harness] = draft;
-    if (!selectionIsValid(draft, harness)) return;
+    if (harness === "antigravity" && !selectionIsValid(draft, harness)) return;
 
     await loadPreferences();
     const agentDefaults = structuredClone($state.snapshot(preferences.agent_defaults));

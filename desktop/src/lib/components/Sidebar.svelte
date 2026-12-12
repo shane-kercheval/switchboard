@@ -213,12 +213,12 @@
     effort_choices: [],
   });
   /// The selection the editor opened with: what a save is measured against.
-  let editBaseline: AgentSelection = {
+  let editBaseline = $state.raw<AgentSelection>({
     model: null,
     effort: null,
     model_choices: [],
     effort_choices: [],
-  };
+  });
   let editBusy = $state<boolean>(false);
   let editError = $state<string | null>(null);
   let selectionSaving = $state<Record<AgentId, boolean>>({});
@@ -228,6 +228,14 @@
     selectionEditingAgentId === null
       ? null
       : (agents.find((a) => a.id === selectionEditingAgentId) ?? null),
+  );
+  const selectionPatch = $derived(selectionChanges(editBaseline, editSelection));
+  const activePairChanged = $derived(
+    selectionPatch.model !== undefined || selectionPatch.effort !== undefined,
+  );
+  const canSaveSelection = $derived(
+    editingAgent !== null &&
+      (!activePairChanged || selectionIsValid(editSelection, editingAgent.harness)),
   );
   function canConfigureSelection(agent: AgentRecord): boolean {
     return SUPPORTS_MODEL_SELECTION[agent.harness] || SUPPORTS_EFFORT_SELECTION[agent.harness];
@@ -263,15 +271,12 @@
   async function submitChange(): Promise<void> {
     if (selectionEditingAgentId === null || editingAgent === null) return;
     const agentId = selectionEditingAgentId;
-    if (!selectionIsValid(editSelection, editingAgent.harness)) return;
+    if (!canSaveSelection) return;
     editBusy = true;
     selectionSaving[agentId] = true;
     editError = null;
     try {
-      await setAgentSelection(
-        agentId,
-        selectionChanges(editBaseline, $state.snapshot(editSelection)),
-      );
+      await setAgentSelection(agentId, $state.snapshot(selectionPatch));
       delete selectionSaveErrors[agentId];
       if (selectionEditingAgentId === agentId) closeChange();
     } catch (err) {
@@ -2130,6 +2135,7 @@
         harness={editingAgent.harness}
         selection={editSelection}
         context="current"
+        validateActivePair={activePairChanged}
         onChange={(selection) => (editSelection = selection)}
         disabled={editBusy}
         testidPrefix="change-selection"
@@ -2157,8 +2163,7 @@
         size="sm"
         class="w-24"
         data-testid="change-save"
-        disabled={editBusy ||
-          (editingAgent !== null && !selectionIsValid(editSelection, editingAgent.harness))}
+        disabled={editBusy || !canSaveSelection}
         onclick={() => void submitChange()}
       >
         {editBusy ? "Saving…" : "Save"}

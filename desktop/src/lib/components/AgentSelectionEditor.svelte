@@ -33,6 +33,7 @@
     context: Context;
     onChange: (selection: AgentSelection) => void;
     disabled?: boolean;
+    validateActivePair?: boolean;
     testidPrefix?: string;
   };
 
@@ -42,6 +43,7 @@
     context,
     onChange,
     disabled = false,
+    validateActivePair = true,
     testidPrefix = "agent-selection",
   }: Props = $props();
   let interactionMessage = $state<InteractionMessage | null>(null);
@@ -58,11 +60,11 @@
   const modelSupported = $derived(SUPPORTS_MODEL_SELECTION[harness]);
   const effortSupported = $derived(SUPPORTS_EFFORT_SELECTION[harness]);
   const effortSupport = $derived(effortSupportFor(harness, selection.model));
-  const effortDefaultIsIndependent = $derived(
-    context === "default" && effortSupport.kind === "none",
-  );
+  const effortDefaultIsIndependent = $derived(preservesEffortPreference(selection.model));
   const validEfforts = $derived(activatableEffortValues(selection, harness));
-  const pairValid = $derived(selectionIsValid(selection, harness));
+  const pairValid = $derived(
+    !validateActivePair || effortDefaultIsIndependent || selectionIsValid(selection, harness),
+  );
   const interactionResetKey = $derived(
     JSON.stringify([
       harness,
@@ -116,6 +118,13 @@
       : { ...selection, effort_choices: values, effort: value };
   }
 
+  function preservesEffortPreference(model: string | null): boolean {
+    return (
+      context === "default" &&
+      (harness !== "antigravity" || effortSupportFor(harness, model).kind === "none")
+    );
+  }
+
   function toggleChoice(axis: Axis, value: string): void {
     if (disabled) return;
     interactionMessage = null;
@@ -142,9 +151,7 @@
         onChange(next);
         return;
       }
-      // Settings defaults are independent axes. Inspect the fallback model so
-      // removing a no-effort default preserves the separate effort default.
-      if (context === "default" && effortSupportFor(harness, fallback).kind === "none") {
+      if (preservesEffortPreference(fallback)) {
         onChange(next);
         return;
       }
@@ -160,7 +167,7 @@
     }
     if (axis === "model") {
       const next = { ...selection, model_choices: nextChoices, model: value };
-      if (context === "default" && effortSupportFor(harness, value).kind === "none") {
+      if (preservesEffortPreference(value)) {
         onChange(next);
         return;
       }
@@ -190,9 +197,7 @@
       onChange({ ...selection, effort: value });
       return;
     }
-    // Settings defaults are independent axes. Inspect the target model here so
-    // switching to a no-effort default preserves the separate effort default.
-    if (context === "default" && effortSupportFor(harness, value).kind === "none") {
+    if (preservesEffortPreference(value)) {
       onChange({ ...selection, model: value });
       return;
     }

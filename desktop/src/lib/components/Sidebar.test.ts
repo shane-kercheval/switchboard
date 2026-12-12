@@ -1290,6 +1290,30 @@ describe("Sidebar", () => {
     });
   });
 
+  it("saves quick choices without changing a legacy unsupported effort", async () => {
+    const state = await loadState();
+    const agent: AgentRecord = {
+      ...CODEX_AGENT,
+      model: "gpt-6-luna",
+      effort: "ultra",
+      model_choices: ["gpt-6-luna"],
+      effort_choices: ["ultra"],
+    };
+    await state.registerAgent(agent);
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-selection-settings"));
+    await fireEvent.click(await screen.findByTestId("change-selection-effort-choice-max"));
+    expect(screen.queryByTestId("change-selection-invalid")).toBeNull();
+    const save = screen.getByTestId("change-save");
+    expect(save).toBeEnabled();
+    await fireEvent.click(save);
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(agent.id, {
+      effort_choices: ["ultra", "max"],
+    });
+  });
+
   it("quick-switches model and effort independently when each has two choices", async () => {
     const state = await loadState();
     const agent: AgentRecord = {
@@ -1599,6 +1623,28 @@ describe("Sidebar", () => {
     expect(effortChip).not.toHaveAttribute("title");
     expect(effortChip).toHaveAttribute("data-tooltip-trigger");
   });
+
+  it.each([[["ultra", "max"]], [["max", "ultra"]]])(
+    "selects the eligible effort from %j when MCP has cleared the effort",
+    async (effortChoices) => {
+      const state = await loadState();
+      const agent: AgentRecord = {
+        ...CODEX_AGENT,
+        model: "gpt-6-luna",
+        effort: null,
+        model_choices: ["gpt-6-luna"],
+        effort_choices: effortChoices,
+      };
+      await state.registerAgent(agent);
+      render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+
+      const chip = screen.getByTestId("agent-effort-chip");
+      expect(chip).toBeEnabled();
+      expect(chip).toHaveAccessibleName(/Harness default.*Switch to Max/);
+      await fireEvent.click(chip);
+      expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(agent.id, { effort: "max" });
+    },
+  );
 
   it("a sole choice can be adopted when the current value is null", async () => {
     const state = await loadState();

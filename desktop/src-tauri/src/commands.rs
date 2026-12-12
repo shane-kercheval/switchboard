@@ -26587,6 +26587,32 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
     }
 
     #[test]
+    fn settings_model_change_keeps_the_independent_codex_effort_after_reload() {
+        let cfg = TempDir::new().unwrap();
+        let path = cfg.path().join("config.yaml");
+        let state = mock_app_state().with_preferences(path.clone());
+        let submitted: preferences::AgentDefaults = serde_json::from_str(include_str!(
+            "../../tests/fixtures/codex-luna-effort-default.json"
+        ))
+        .unwrap();
+        let mut prefs = get_preferences_impl(&state);
+        prefs
+            .agent_defaults
+            .insert(HarnessKind::Codex, submitted.clone());
+
+        set_preferences_impl(&state, &prefs).unwrap();
+
+        assert_eq!(
+            get_preferences_impl(&state).agent_defaults[&HarnessKind::Codex],
+            submitted
+        );
+        assert_eq!(
+            preferences::load(&path).agent_defaults[&HarnessKind::Codex],
+            submitted
+        );
+    }
+
+    #[test]
     fn set_preferences_normalizes_blank_values_at_the_boundary() {
         // A client (or a future caller) sending blank strings must be normalized
         // by the backend, not stored verbatim — the open-actions consume this.

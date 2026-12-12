@@ -11,6 +11,7 @@ import { WORKFLOW_AUTHORING_GUIDE_URL } from "$lib/workflowAuthoring";
 import { DATA_SCIENCE_ORCHESTRATOR_PROMPT, ORCHESTRATOR_PROMPT } from "$lib/orchestratorPrompt";
 import { DEFAULT_AGENT_SELECTIONS } from "$lib/agentSelection";
 import type { Preferences } from "$lib/types";
+import codexLunaEffortDefault from "../../../tests/fixtures/codex-luna-effort-default.json";
 
 // No model agy offers today lacks an effort axis, but the pickers still handle
 // one (agy 1.1.19 offered two), so these tests add one to the model table.
@@ -166,6 +167,27 @@ describe("SettingsView", () => {
     await waitFor(() =>
       expect(screen.getByTestId("agent-defaults-codex-summary")).toHaveTextContent("GPT-6.1 Terra"),
     );
+  });
+
+  it("keeps the preferred effort when the default model does not support it", async () => {
+    preferences.agent_defaults.codex = {
+      ...codexLunaEffortDefault,
+      default_model: "gpt-6.2-sol",
+    };
+    render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
+    const summary = await screen.findByTestId("agent-defaults-codex-summary");
+    await fireEvent.click(summary);
+    await fireEvent.change(screen.getByTestId("settings-selection-codex-model-current"), {
+      target: { value: "gpt-6-luna" },
+    });
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("set_preferences", {
+        preferences: expect.objectContaining({
+          agent_defaults: expect.objectContaining({ codex: codexLunaEffortDefault }),
+        }),
+      }),
+    );
+    expect(summary).toHaveTextContent(/GPT-6 Luna.*Ultra/);
   });
 
   it("keeps a saved model the picker no longer lists, labelled by its raw id", async () => {

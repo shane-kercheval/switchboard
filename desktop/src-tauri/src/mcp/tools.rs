@@ -1414,7 +1414,9 @@ impl CallContext {
     /// without a session needs before 60 seconds. Without a token there is no
     /// progress to send, and a deadline would fail a listing that Claude
     /// Desktop's Chat mode still accepts after 72 seconds, so the listing runs
-    /// to its end.
+    /// to its end. The budget exists only for that HTTP status:
+    /// <https://github.com/modelcontextprotocol/rust-sdk/pull/1421> fixes `rmcp`,
+    /// and `docs/backlog.md` lists what to remove once a release ships it.
     async fn listing<T>(
         &self,
         tool: &'static str,

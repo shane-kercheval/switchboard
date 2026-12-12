@@ -45,6 +45,8 @@ pub const MAX_WAIT_WITH_KEEPALIVE: Duration = Duration::from_hours(1);
 /// sends a sessionless call's HTTP status only with its first message and
 /// Claude Code drops a request still without one after 60 seconds; not at
 /// once, so a call that finishes in a few seconds sends no notification.
+/// <https://github.com/modelcontextprotocol/rust-sdk/pull/1421> fixes `rmcp`;
+/// `docs/backlog.md` lists what to remove once a release ships it.
 pub const FIRST_PROGRESS_AFTER: Duration = Duration::from_secs(5);
 /// How often a kept-alive wait fires its progress hook after the first.
 pub const PROGRESS_INTERVAL: Duration = Duration::from_mins(1);

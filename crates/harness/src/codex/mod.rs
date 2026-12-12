@@ -1426,10 +1426,13 @@ mod tests {
         "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
     ];
 
-    /// Runs the real `codex` with `args` in `cwd`, with `home` as its
-    /// `CODEX_HOME` and no credential in its environment, and returns its exit
-    /// status, stdout and stderr as one log.
-    async fn run_codex_in_home(home: &Path, cwd: &Path, args: &[String]) -> (String, String) {
+    /// A key the model API refuses with a 401. Since 0.176.0 `codex exec` exits
+    /// before starting a session when it has no credential at all.
+    const DUMMY_CODEX_API_KEY: &str = "sk-switchboard-live-test-not-a-key";
+
+    /// The real `codex` with `args` in `cwd`, with `home` as its `CODEX_HOME`
+    /// and none of the developer's credentials in its environment.
+    fn codex_command_in_home(home: &Path, cwd: &Path, args: &[String]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("codex");
         command
             .args(args)
@@ -1440,6 +1443,14 @@ mod tests {
         for name in CODEX_CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command
+    }
+
+    /// Runs [`codex_command_in_home`] with [`DUMMY_CODEX_API_KEY`] set and
+    /// returns its exit status, stdout and stderr as one log.
+    async fn run_codex_in_home(home: &Path, cwd: &Path, args: &[String]) -> (String, String) {
+        let mut command = codex_command_in_home(home, cwd, args);
+        command.env("CODEX_API_KEY", DUMMY_CODEX_API_KEY);
         let output = tokio::time::timeout(Duration::from_mins(3), command.output())
             .await
             .expect("codex finished within three minutes")
@@ -1500,13 +1511,13 @@ mod tests {
         )
     }
 
-    // These run against an empty CODEX_HOME with no credential variables: Codex
+    // These run against an empty CODEX_HOME with only the dummy API key: Codex
     // decides and saves trust and starts MCP servers before it calls the model,
     // and none writes the developer's own config. With the default OpenAI
     // provider, a turn that starts is refused by OpenAI's API with 401 and uses
     // no quota. Codex still reads /etc/codex/config.toml, so a provider chosen
-    // there that takes its key from its own `env_key` variable could reach a
-    // model.
+    // there could receive the dummy key, or take a real one from its own
+    // `env_key` variable and reach a model.
 
     #[tokio::test]
     #[ignore = "requires codex installed — run with: make test-live"]

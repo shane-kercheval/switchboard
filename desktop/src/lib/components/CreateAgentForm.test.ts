@@ -6,6 +6,7 @@ import type { AgentFormSubmit } from "./CreateAgentForm.types";
 import type { AgentRecord, HarnessAvailability, Preferences } from "$lib/types";
 import { preferences, _testing as preferencesTesting } from "$lib/preferences.svelte";
 import { DEFAULT_AGENT_SELECTIONS } from "$lib/agentSelection";
+import codexLunaEffortDefault from "../../../tests/fixtures/codex-luna-effort-default.json";
 
 // No model agy offers today lacks an effort axis, but the pickers still handle
 // one (agy 1.1.19 offered two), so these tests add one to the model table.
@@ -187,6 +188,46 @@ describe("CreateAgentForm", () => {
         effort_choices: ["medium", "low"],
       },
     } satisfies AgentFormSubmit);
+  });
+
+  it("shows the harness default and lets a sole effort be selected after changing models", async () => {
+    preferences.agent_defaults.codex = structuredClone(codexLunaEffortDefault);
+    const { onSubmit } = renderForm();
+    await fireEvent.click(screen.getByTestId("harness-codex"));
+
+    const lunaEffort = screen.getByTestId("create-selection-effort-current");
+    expect(lunaEffort).toHaveDisplayValue("Harness default");
+    expect(within(lunaEffort).getByRole("option", { name: "Ultra" })).toBeDisabled();
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        selection: {
+          model: "gpt-6-luna",
+          effort: null,
+          model_choices: codexLunaEffortDefault.model_choices,
+          effort_choices: ["ultra"],
+        },
+      }),
+    );
+
+    await choosePicker("model-select", "gpt-6.2-sol");
+    const solEffort = screen.getByTestId("create-selection-effort-current");
+    expect(solEffort).toHaveValue("");
+    expect(within(solEffort).getByRole("option", { name: "Ultra" })).toBeEnabled();
+    await choosePicker("effort-select", "ultra");
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        selection: {
+          model: "gpt-6.2-sol",
+          effort: "ultra",
+          model_choices: codexLunaEffortDefault.model_choices,
+          effort_choices: ["ultra"],
+        },
+      }),
+    );
   });
 
   it("submits create mode when Enter is pressed in the agent name field", async () => {

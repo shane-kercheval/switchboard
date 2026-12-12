@@ -4,6 +4,7 @@
     EFFORT_OPTIONS,
     MODEL_OPTIONS,
     activatableEffortValues,
+    effortIsRequired,
     effortSupportFor,
     modelLabel,
     resolveModelChange,
@@ -243,6 +244,11 @@
   {@const axisChoices = choices(axis)}
   {@const axisCurrent = current(axis)}
   {@const unavailableMessage = assignmentUnavailableMessage(axis)}
+  {@const showHarnessDefault =
+    context === "start" &&
+    axis === "effort" &&
+    axisCurrent === null &&
+    !effortIsRequired(harness, selection.model ?? undefined)}
   {@const compact = options.length > 5}
   <fieldset class="space-y-2" {disabled} data-testid={`${testidPrefix}-${axis}`}>
     <legend class="text-fg text-sm font-medium">{label}</legend>
@@ -281,7 +287,7 @@
       <p class="text-muted text-xs" data-testid={`${testidPrefix}-${axis}-unavailable`}>
         {unavailableMessage}
       </p>
-    {:else if context !== "current" && axisChoices.length > 1}
+    {:else if context !== "current" && (axisChoices.length > 1 || (showHarnessDefault && axisChoices.length === 1))}
       <label class="block space-y-1">
         <span class="text-muted text-xs">{roleLabel}</span>
         <Select
@@ -292,7 +298,11 @@
             label: optionLabel(options, value),
             disabled: axis === "effort" && effortDisabled(value),
           }))}
-          placeholder={axisCurrent === null ? "Select a value" : undefined}
+          placeholder={showHarnessDefault
+            ? "Harness default"
+            : axisCurrent === null
+              ? "Select a value"
+              : undefined}
           aria-label={`${roleLabel} ${label.toLowerCase()}`}
           data-testid={`${testidPrefix}-${axis}-current`}
           onchange={(event) => chooseCurrent(axis, event.currentTarget.value)}

@@ -302,9 +302,9 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 
 **What we know.**
 
-- Since Codex 0.176.0 (openai/codex#65812), the `omit_skill_descriptions` feature is on by default; `codex features list` shows `omit_skill_descriptions stable true` at 0.177.3. Each `host_skills` entry in the session file's `world_state` record then carries a name and a path only, such as `- imagegen: (file: r1/imagegen/SKILL.md)`. A 0.174.0 session file from 2026-12-11 on the reviewing machine has `- imagegen: Generate or edit raster images... (file: r1/imagegen/SKILL.md)`.
+- Since Codex 0.176.0 (openai/codex#65812), the `omit_skill_descriptions` feature is on by default; `codex features list` shows `omit_skill_descriptions stable true` at 0.177.3. Each `host_skills` entry in the session file's `world_state` record then carries a name and a path only, such as `- imagegen: (file: r1/imagegen/SKILL.md)`. A session file written by 0.174.0 has `- imagegen: Generate or edit raster images... (file: r1/imagegen/SKILL.md)`. Both examples are Codex's own bundled system skills.
 - The reader records no description for such an entry and expands its path to an absolute one (`crates/harness/src/codex/world_state.rs`, gap G59 in `docs/harness-behavior.md` §4). The card shows a description only when one is set (`desktop/src/lib/components/AgentEnvironment.svelte`), so a Codex card lists skill names only. A user who turns the feature off in their Codex config gets descriptions again, because Codex then writes them.
-- Each skill's `SKILL.md` starts with YAML front matter holding `name` and `description` (checked on 2026-12-12 in `~/.codex/skills/.system/create-statusline/SKILL.md`).
+- Each skill's `SKILL.md` starts with YAML front matter holding `name` and `description` (checked on 2026-12-12 in `$CODEX_HOME/skills/.system/create-statusline/SKILL.md`, one of Codex's bundled system skills).
 
 **Why it waits.** It is a new behavior rather than a fix: Switchboard would read files that Codex and plugins own, for a display-only list.
 

@@ -69,8 +69,9 @@ pub struct McpServerStatus {
 }
 
 /// One skill the harness has loaded. Claude's `system/init` supplies names
-/// only; Codex's rollout supplies all three. `description` and `path` are
-/// therefore per-harness, not per-skill, optional.
+/// only. Codex's rollout supplies names and paths, and descriptions only when
+/// its `omit_skill_descriptions` feature is turned off (on by default since
+/// 0.176.0).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkillEntry {
     pub name: String,

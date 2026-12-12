@@ -128,14 +128,14 @@ describe("SettingsView", () => {
     render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
     await fireEvent.click(await screen.findByTestId("agent-defaults-codex-summary"));
     await fireEvent.click(
-      screen.getByTestId("settings-selection-codex-model-choice-gpt-6.2-astra"),
+      screen.getByTestId("settings-selection-codex-model-choice-gpt-6.3-astra"),
     );
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("set_preferences", {
         preferences: expect.objectContaining({
           agent_defaults: expect.objectContaining({
             codex: {
-              model_choices: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"],
+              model_choices: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"],
               effort_choices: ["medium", "high"],
               default_model: "gpt-6.2-sol",
               default_effort: "medium",
@@ -154,7 +154,7 @@ describe("SettingsView", () => {
         preferences: expect.objectContaining({
           agent_defaults: expect.objectContaining({
             codex: {
-              model_choices: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"],
+              model_choices: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"],
               effort_choices: ["medium", "high"],
               default_model: "gpt-6.1-terra",
               default_effort: "medium",

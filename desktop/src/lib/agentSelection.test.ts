@@ -104,7 +104,7 @@ describe("agent selection catalogs", () => {
 
   it("offers the current GPT-6 family", () => {
     expect(MODEL_OPTIONS.codex).toEqual([
-      { label: "GPT-6.2 Astra", value: "gpt-6.2-astra" },
+      { label: "GPT-6.3 Astra", value: "gpt-6.3-astra" },
       { label: "GPT-6.2 Sol", value: "gpt-6.2-sol" },
       { label: "GPT-6.1 Terra", value: "gpt-6.1-terra" },
       { label: "GPT-6 Luna", value: "gpt-6-luna" },

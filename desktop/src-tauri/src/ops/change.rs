@@ -390,7 +390,7 @@ fn provider_efforts(harness: HarnessKind, id: &str) -> Result<Option<&'static [S
     Ok(match harness {
         HarnessKind::ClaudeCode => model_list::claude_code()
             .map_err(catalog_error)?
-            .efforts_for(id),
+            .efforts_for(model_list::claude_base_model_id(id)),
         HarnessKind::Codex => model_list::codex().map_err(catalog_error)?.efforts_for(id),
         HarnessKind::Antigravity => model_catalog::catalog()
             .map_err(catalog_error)?

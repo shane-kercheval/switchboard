@@ -102,6 +102,16 @@ describe("agent selection catalogs", () => {
     ]);
   });
 
+  it("looks up Claude extended-context effort by the base ID", () => {
+    for (const id of ["claude-opus-4-6", "claude-sonnet-4-6", "opus", "sonnet"]) {
+      const base = effortSupportFor("claude_code", id);
+      expect(base.kind).toBe("known");
+      expect(effortSupportFor("claude_code", `${id}[1m]`)).toEqual(base);
+    }
+    expect(effortSupportFor("claude_code", "custom-claude[1m]").kind).toBe("unknown");
+    expect(effortSupportFor("codex", "gpt-6-luna[1m]").kind).toBe("unknown");
+  });
+
   it("offers the current GPT-6 family", () => {
     expect(MODEL_OPTIONS.codex).toEqual([
       { label: "GPT-6.2 Astra", value: "gpt-6.2-astra" },

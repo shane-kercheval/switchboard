@@ -49,6 +49,12 @@ pub fn claude_code() -> Result<&'static ModelList, &'static serde_json::Error> {
     LIST.as_ref()
 }
 
+/// Claude Code uses `[1m]` to select the context window of the same model.
+#[must_use]
+pub fn claude_base_model_id(id: &str) -> &str {
+    id.strip_suffix("[1m]").unwrap_or(id)
+}
+
 pub fn codex() -> Result<&'static ModelList, &'static serde_json::Error> {
     static LIST: LazyLock<Result<ModelList, serde_json::Error>> =
         LazyLock::new(|| serde_json::from_str(CODEX));
@@ -57,6 +63,8 @@ pub fn codex() -> Result<&'static ModelList, &'static serde_json::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -65,7 +73,13 @@ mod tests {
             let list = list.unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(!list.models.is_empty(), "{name} lists no model");
             assert!(!list.efforts.is_empty(), "{name} lists no effort");
+            let mut ids = BTreeSet::new();
             for model in list.callable_models() {
+                assert!(
+                    ids.insert(model.value.as_str()),
+                    "{name} lists {} more than once",
+                    model.value
+                );
                 assert!(
                     !model.value.trim().is_empty() && !model.label.trim().is_empty(),
                     "{name} has a blank model value or label"

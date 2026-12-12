@@ -156,7 +156,9 @@ export function effortSupportFor(harness: HarnessKind, model: string | null): Ef
       ? { kind: "none" }
       : { kind: "unknown", options: EFFORT_OPTIONS[harness] };
   }
-  const levels = MODEL_EFFORTS[harness].get(model);
+  const id =
+    harness === "claude_code" && model.endsWith("[1m]") ? model.slice(0, -"[1m]".length) : model;
+  const levels = MODEL_EFFORTS[harness].get(id);
   if (levels === undefined) return { kind: "unknown", options: EFFORT_OPTIONS[harness] };
   if (levels === null) return { kind: "none" };
   return {

@@ -238,7 +238,7 @@ fn describe_model_efforts<'a>(
             .filter(|level| !efforts.iter().any(|effort| effort.as_str() == *level))
             .collect();
         if !missing.is_empty() {
-            sentences.push(format!("{id} has no {}.", missing.join(", ")));
+            sentences.push(format!("{id} does not support {}.", missing.join(" or ")));
         }
         for effort in efforts
             .iter()
@@ -952,9 +952,9 @@ pub struct CreateAgentArgs {
     /// to clear it.
     #[serde(default)]
     model: Option<String>,
-    /// An effort from this tool's description, or another the harness
-    /// accepts. Omit or pass null to inherit Settings, or pass a blank string
-    /// to clear it.
+    /// An effort Switchboard allows for the selected model. For unknown model
+    /// IDs, Switchboard passes it through. Omit or pass null to inherit
+    /// Settings, or pass a blank string to clear it.
     #[serde(default)]
     effort: Option<String>,
 }
@@ -984,8 +984,9 @@ pub struct SetAgentModelAndEffortArgs {
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     model: SelectionChange,
-    /// An effort from this tool's description, or another the harness
-    /// accepts. Omit to keep it, or pass null or a blank string to clear it.
+    /// An effort Switchboard allows for the selected model. For unknown model
+    /// IDs, Switchboard passes it through. Omit to keep it, or pass null or a
+    /// blank string to clear it.
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     effort: SelectionChange,

@@ -501,14 +501,30 @@ async fn tool_list_is_the_catalog_and_declares_the_result_size(lifecycle: Lifecy
     assert!(description.contains("Claude Code") && description.contains("Codex"));
     for name in ["create_agent", "set_agent_model_and_effort"] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
-        assert_lists_the_offered_models(tool.description.as_deref().unwrap(), name);
+        assert_selection_tool_documentation(tool);
     }
 
     client.cancel().await.unwrap();
     listener.stop().await;
 }
 
-fn assert_lists_the_offered_models(description: &str, tool: &str) {
+fn assert_selection_tool_documentation(metadata: &rmcp::model::Tool) {
+    let tool: &str = metadata.name.as_ref();
+    let description = metadata.description.as_deref().unwrap();
+    let effort = metadata.input_schema["properties"]["effort"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        effort.contains("Switchboard allows for the selected model"),
+        "{tool}: {effort}"
+    );
+    let effort_default = if tool == "create_agent" {
+        "Omit or pass null to inherit"
+    } else {
+        "Omit to keep it"
+    };
+    assert!(effort.contains(effort_default), "{tool}: {effort}");
+
     let claude = model_list::claude_code().unwrap();
     let codex = model_list::codex().unwrap();
     let antigravity = model_catalog::catalog().unwrap();
@@ -522,8 +538,8 @@ fn assert_lists_the_offered_models(description: &str, tool: &str) {
                 .collect::<Vec<_>>(),
             "low, medium, high, xhigh, max",
             &[
-                "claude-sonnet-4-6 has no xhigh.",
-                "claude-opus-4-6 has no xhigh.",
+                "claude-sonnet-4-6 does not support xhigh.",
+                "claude-opus-4-6 does not support xhigh.",
                 "claude-haiku-4-5-20251001 takes no effort.",
             ][..],
         ),
@@ -536,8 +552,8 @@ fn assert_lists_the_offered_models(description: &str, tool: &str) {
                 .collect(),
             "low, medium, high, xhigh, max, ultra, persistent",
             &[
-                "gpt-6-luna has no ultra, persistent.",
-                "gpt-6.2-sol has no persistent.",
+                "gpt-6-luna does not support ultra or persistent.",
+                "gpt-6.2-sol does not support persistent.",
             ][..],
         ),
         (
@@ -549,8 +565,8 @@ fn assert_lists_the_offered_models(description: &str, tool: &str) {
                 .collect(),
             "low, medium, high, xhigh",
             &[
-                "gemini-4-carbon has no xhigh.",
-                "claude-opus-5-5 has no xhigh.",
+                "gemini-4-carbon does not support xhigh.",
+                "claude-opus-5-5 does not support xhigh.",
                 "gemini-pro-orchestrator takes no effort.",
             ][..],
         ),
@@ -2313,6 +2329,103 @@ async fn mcp_selection_applies_codex_and_claude_effort_limits() {
         assert!(!is_error, "{body}");
         assert_saved_selection(&env, &project, &body, Some(model), Some(expected));
     }
+}
+
+#[tokio::test]
+async fn mcp_validates_claude_extended_context_models_without_rewriting_the_id() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    for (index, (model, unsupported)) in [
+        ("claude-opus-4-6[1m]", "xhigh"),
+        ("claude-sonnet-4-6[1m]", "xhigh"),
+        ("opus[1m]", "ultra"),
+        ("sonnet[1m]", "ultra"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = json!({"project_id": project.id, "name": format!("worker-{index}"), "harness": "claude_code", "model": model, "effort": unsupported});
+        let id = 10 + 2 * index as u64;
+        let (is_error, body) = call_in_process(&router, &session, id, "create_agent", &args).await;
+        assert!(is_error, "{body}");
+        assert_eq!(body["code"], "invalid_argument");
+        let accepted = if unsupported == "xhigh" {
+            "low, medium, high, max"
+        } else {
+            "low, medium, high, xhigh, max"
+        };
+        assert_eq!(
+            body["message"],
+            format!(
+                "Model {model:?} does not accept effort {unsupported:?}. Accepted levels: {accepted}."
+            )
+        );
+        args["effort"] = json!("max");
+        let (is_error, body) =
+            call_in_process(&router, &session, id + 1, "create_agent", &args).await;
+        assert!(!is_error, "{body}");
+        assert_saved_selection(&env, &project, &body, Some(model), Some("max"));
+    }
+
+    let (is_error, body) = call_in_process(
+        &router,
+        &session,
+        20,
+        "create_agent",
+        &json!({"project_id": project.id, "name": "custom", "harness": "claude_code", "model": "custom-claude[1m]", "effort": "ultra"}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_saved_selection(
+        &env,
+        &project,
+        &body,
+        Some("custom-claude[1m]"),
+        Some("ultra"),
+    );
+}
+
+#[tokio::test]
+async fn mcp_refuses_an_effort_only_change_to_persistent_on_astra() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    let original = crate::commands::create_agent_in_project_impl(
+        &env.state,
+        project.id,
+        "worker",
+        HarnessKind::Codex,
+        AgentSelection {
+            model: Some("gpt-6.3-astra".to_owned()),
+            effort: Some("max".to_owned()),
+            ..AgentSelection::default()
+        },
+    )
+    .unwrap();
+    backdate_registry(&project);
+    let before = registry_snapshot(&project);
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let (is_error, body) = call_in_process(
+        &router,
+        &session,
+        2,
+        "set_agent_model_and_effort",
+        &json!({"project_id": project.id, "agent_id": original.id, "effort": "persistent"}),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["code"], "invalid_argument");
+    assert_eq!(
+        body["message"],
+        "Switchboard restricts effort \"persistent\" for model \"gpt-6.3-astra\" over MCP. Accepted levels: low, medium, high, xhigh, max, ultra."
+    );
+    assert_eq!(registry_snapshot(&project), before);
+    assert_eq!(
+        env.state.agents_by_id.lock().unwrap()[&original.id],
+        original
+    );
 }
 
 #[tokio::test]

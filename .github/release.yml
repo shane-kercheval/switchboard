@@ -1,0 +1,5 @@
+# GitHub reads this file when it generates a release's notes, which `scripts/publish-release.sh` asks it to do.
+changelog:
+  exclude:
+    labels:
+      - skip-release-notes

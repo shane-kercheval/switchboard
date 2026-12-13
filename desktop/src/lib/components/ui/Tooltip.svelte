@@ -76,12 +76,23 @@
 
   type ReopenProps =
     | {
+        /// Actionable state controls close on activation and stay quiet until
+        /// the pointer genuinely leaves and re-enters. They also use the full
+        /// hover delay on every entry instead of the recent-tooltip grace period.
         reopen: "fresh-hover";
         /// Caller-owned active suppression. Releasing it keeps pointer opening
         /// latched until the trigger receives a native pointerenter.
         suppressed?: boolean;
+        closeOnTriggerClick?: never;
       }
-    | { reopen?: "default"; suppressed?: never };
+    | {
+        reopen?: "default";
+        suppressed?: never;
+        /// Set false to keep the tooltip open when the trigger is pressed, for
+        /// a tooltip that explains why the control is disabled or whose text
+        /// answers the click.
+        closeOnTriggerClick?: boolean;
+      };
 
   type Common = {
     side?: "top" | "bottom" | "left" | "right";
@@ -105,9 +116,6 @@
     /// the DOM, especially when it sits inside another interactive control.
     /// This prevents the delegated trigger props from adding a new Tab stop.
     focusable?: boolean;
-    /// Actionable state controls close on activation and stay quiet until the
-    /// pointer genuinely leaves and re-enters. They also use the full hover
-    /// delay on every entry instead of the recent-tooltip grace period.
     open?: boolean;
     /// Receives the bits-ui trigger props — spread them onto your element.
     /// Attributes declared afterward replace matching delegated handlers,
@@ -140,6 +148,7 @@
     focusable = true,
     reopen = "default",
     suppressed = false,
+    closeOnTriggerClick = true,
     open = $bindable(false),
     trigger,
     ...rest
@@ -273,7 +282,14 @@
 </script>
 
 <Bits.Provider {delayDuration} skipDelayDuration={reopen === "fresh-hover" ? 0 : skipDelayDuration}>
-  <Bits.Root bind:open {tether} {disableHoverableContent} {disabled} {ignoreNonKeyboardFocus}>
+  <Bits.Root
+    bind:open
+    {tether}
+    {disableHoverableContent}
+    {disabled}
+    {ignoreNonKeyboardFocus}
+    disableCloseOnTriggerClick={!closeOnTriggerClick}
+  >
     <Bits.Trigger {tether}>
       {#snippet child({ props })}
         {@render trigger(tooltipTriggerProps(props))}

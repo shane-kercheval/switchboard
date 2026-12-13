@@ -23,17 +23,16 @@
   let { look, disabled = false, tooltip, testid, onclick, class: className }: Props = $props();
 </script>
 
-<!-- Children mode, so that a long text such as an install error wraps. -->
-<Tooltip side="bottom">
+<!-- Children mode, so that a long text such as an install error wraps. The
+     tooltip stays open when the button is clicked, so a disabled button keeps
+     saying why and a refusal's text replaces the old text in place. -->
+<Tooltip side="bottom" closeOnTriggerClick={false}>
   <div class="max-w-72 text-[13px] font-medium whitespace-pre-line">{tooltip}</div>
   {#snippet trigger(props)}
     <button
       {...props}
       type="button"
       onclick={() => {
-        // Replaces the trigger's own click handler, which would close the
-        // tooltip. Keep it, and don't add `reopen="fresh-hover"`, so a
-        // refusal's text replaces the old text in place.
         if (!disabled) onclick();
       }}
       aria-label={tooltip}

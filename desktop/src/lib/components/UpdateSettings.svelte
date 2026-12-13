@@ -10,13 +10,16 @@
   const copy = UPDATE_COPY.settings;
 
   const state = $derived(updates.state);
-  /// The offered release, for the "What's new" link.
-  const offered = $derived(
-    state !== null &&
-      (state.type === "downloading" || state.type === "ready" || state.type === "installing")
-      ? state.version
-      : null,
-  );
+  /// The offered release's page, or else the newest published one's. Absent
+  /// in `reinstall_needed`, whose "Download the latest release" link opens
+  /// that same page.
+  const whatsNewUrl = $derived.by(() => {
+    if (state === null || state.type === "reinstall_needed") return null;
+    if (state.type === "downloading" || state.type === "ready" || state.type === "installing") {
+      return UPDATE_LINKS.release(state.version);
+    }
+    return UPDATE_LINKS.latest;
+  });
   const canCheck = $derived(
     state !== null &&
       (state.type === "idle" ||
@@ -113,12 +116,12 @@
       {#if state.type === "ready" || state.type === "installing"}
         <UpdateControl testid="update-settings-button" onOpenSettings={() => {}} />
       {/if}
-      {#if offered !== null}
+      {#if whatsNewUrl !== null}
         <button
           type="button"
           class="text-accent text-sm hover:underline"
           data-testid="update-whats-new"
-          onclick={() => open(UPDATE_LINKS.release(offered))}
+          onclick={() => open(whatsNewUrl)}
         >
           {copy.whatsNew}
         </button>

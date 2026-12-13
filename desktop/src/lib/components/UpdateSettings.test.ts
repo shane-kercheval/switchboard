@@ -66,20 +66,20 @@ describe("UpdateSettings", () => {
   it.each<[UpdateState, { check: boolean; whatsNew: boolean; update: boolean }]>([
     [
       { type: "idle", last_checked: null },
-      { check: true, whatsNew: false, update: false },
+      { check: true, whatsNew: true, update: false },
     ],
     [
       { type: "idle", last_checked: "2026-12-09T12:00:00Z" },
-      { check: true, whatsNew: false, update: false },
+      { check: true, whatsNew: true, update: false },
     ],
-    [{ type: "checking" }, { check: true, whatsNew: false, update: false }],
+    [{ type: "checking" }, { check: true, whatsNew: true, update: false }],
     [
       { type: "downloading", version: "1.2.0" },
       { check: true, whatsNew: true, update: false },
     ],
     [
       { type: "failed", stage: "check", message: "offline" },
-      { check: true, whatsNew: false, update: false },
+      { check: true, whatsNew: true, update: false },
     ],
     [
       { type: "ready", version: "1.2.0", install_error: null },
@@ -93,7 +93,7 @@ describe("UpdateSettings", () => {
       { type: "reinstall_needed", message: "moved" },
       { check: false, whatsNew: false, update: false },
     ],
-    [{ type: "unavailable" }, { check: false, whatsNew: false, update: false }],
+    [{ type: "unavailable" }, { check: false, whatsNew: true, update: false }],
   ])("renders %o with its actions", async (state, expected) => {
     await mount(state);
 
@@ -191,6 +191,18 @@ describe("UpdateSettings", () => {
       "The previous app is in /tmp/old.",
     );
     await fireEvent.click(screen.getByTestId("update-download-latest"));
+    await waitFor(() => expect(calls("open_external_url")).toEqual([{ url: UPDATE_LINKS.latest }]));
+  });
+
+  it.each<UpdateState>([
+    { type: "idle", last_checked: "2026-12-09T12:00:00Z" },
+    { type: "failed", stage: "download", message: "offline" },
+    { type: "unavailable" },
+  ])("links What's new to the newest release's page in $type", async (state) => {
+    await mount(state);
+
+    await fireEvent.click(screen.getByTestId("update-whats-new"));
+
     await waitFor(() => expect(calls("open_external_url")).toEqual([{ url: UPDATE_LINKS.latest }]));
   });
 

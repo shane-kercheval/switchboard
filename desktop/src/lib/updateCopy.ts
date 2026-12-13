@@ -3,7 +3,7 @@
 
 const RELEASES_URL = "https://github.com/shane-kercheval/switchboard/releases";
 
-const WAITING_FOR_WORK = "Switchboard can update once no agent or workflow is running.";
+const WAITING_FOR_WORK = "Switchboard can update once all agents and workflows are finished.";
 const CHECKS_LATER = "It tries again later on its own.";
 
 export const UPDATE_LINKS = {

@@ -29,7 +29,7 @@ const CHECK_INTERVAL: Duration = Duration::from_hours(1);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(10);
 
-const ACTIVE_WORK: &str = "Switchboard can update once no agent or workflow is running.";
+const ACTIVE_WORK: &str = "Switchboard can update once all agents and workflows are finished.";
 const NOTHING_TO_INSTALL: &str = "No downloaded update is ready to install.";
 const QUIT_IN_PROGRESS: &str = "Switchboard is quitting or already installing an update.";
 const DID_NOT_FINISH: &str = "The update did not finish installing.";

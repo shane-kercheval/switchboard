@@ -12,9 +12,7 @@
 //! nothing. The pass runs at most once per project per process, before the
 //! window lists the project's agents, and `ensure_ready` returns only after the
 //! window has loaded the project, so a copy made after it cannot be reclaimed.
-//! A send refused after the copy (a recipient turned busy, the message grew
-//! too large) leaves its copies unreferenced; the next start's pass reclaims
-//! them, as it does a file dropped into the compose bar and never sent.
+//! Each send owns its copies until a recipient reaches the dispatcher.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +20,7 @@ use switchboard_core::{Attachment, AttachmentKind, ProjectId};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::{stage_attachment_impl, wait_at_blocking_seam};
+use crate::commands::{StagedCopy, stage_attachment_owned, wait_at_blocking_seam};
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -124,31 +122,49 @@ fn check_source(source: &Path) -> Result<(), AppError> {
 /// refuse an ordinary forward with nothing sent; and a large file takes as
 /// long as it takes, as it does when dropped into the window. A drive can
 /// still stall mid-copy, so a cancel or the server stopping ends the send
-/// without waiting for it: the copy finishes on its own thread and its file,
-/// unreferenced, goes with the next start's reclaim.
+/// without waiting for it. If the join handle is dropped, its result removes
+/// the copy when the blocking thread finishes.
 pub(super) async fn stage(
     state: &AppState,
     project_id: ProjectId,
     sources: &[PathBuf],
     cancel: &CancellationToken,
-) -> Result<Vec<Attachment>, AppError> {
+) -> Result<SendAttachments, AppError> {
     let mut attachments: Vec<Attachment> = Vec::with_capacity(sources.len());
+    let mut copies = Vec::with_capacity(sources.len());
     for source in sources {
         let staged = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(AppError::Interrupted),
-            staged = stage_attachment_impl(state, project_id, source) => staged?,
+            staged = stage_attachment_owned(state, project_id, source) => staged?,
         };
         let kind = kind_of(source);
         attachments.push(Attachment {
             label: next_label(kind, &attachments),
             kind,
-            path: staged.path,
+            path: staged.file.path.clone(),
             dispatched_path: None,
-            original_name: staged.original_name,
+            original_name: staged.file.original_name.clone(),
         });
+        copies.push(staged);
     }
-    Ok(attachments)
+    Ok(SendAttachments {
+        attachments,
+        copies,
+    })
+}
+
+pub(super) struct SendAttachments {
+    pub(super) attachments: Vec<Attachment>,
+    copies: Vec<StagedCopy>,
+}
+
+impl SendAttachments {
+    pub(super) fn keep(self) {
+        for copy in self.copies {
+            copy.keep();
+        }
+    }
 }
 
 /// The window's classification of a file by its extension.

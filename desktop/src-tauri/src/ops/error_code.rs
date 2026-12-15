@@ -14,6 +14,7 @@ use switchboard_prompts::PromptError;
 use crate::error::AppError;
 
 pub const PROJECT_NOT_FOUND: &str = "project_not_found";
+pub const PROJECT_ARCHIVED: &str = "project_archived";
 pub const PROJECT_NOT_LOADED: &str = "project_not_loaded";
 pub const AGENT_NOT_FOUND: &str = "agent_not_found";
 pub const UNKNOWN_RECIPIENT: &str = "unknown_recipient";
@@ -55,6 +56,9 @@ pub fn error_code(error: &AppError) -> &'static str {
         | AppError::ProjectUnderMaintenance(_)
         | AppError::ProjectViewStale(_) => PROJECT_NOT_LOADED,
         AppError::ProjectLocked(_) => PROJECT_LOCKED,
+        AppError::ProjectArchived { .. } | AppError::ArchiveChangedDuringPreparation { .. } => {
+            PROJECT_ARCHIVED
+        }
         AppError::AgentNotFound(_)
         | AppError::AgentNotInProject { .. }
         | AppError::ForwardSourceMoved { .. } => AGENT_NOT_FOUND,

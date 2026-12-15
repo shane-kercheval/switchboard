@@ -804,13 +804,14 @@ pub enum AppError {
     )]
     RemoveAgentWorkflowRunning { name: String },
 
-    /// A caller other than the window asked to archive a project that is busy
-    /// as `list_projects` reports it, which would take that work out of the
-    /// user's project list.
-    #[error(
-        "project {name} is busy: an agent has a turn running or queued, or a workflow is running. Wait for it with wait_agent or wait_workflow, then archive the project, or ask the user"
-    )]
+    #[error("Project {name} is busy. Wait for its work to finish or stop it before archiving.")]
     ArchiveProjectBusy { name: String },
+
+    #[error("Project {name} is archived. Use Unarchive before starting work.")]
+    ProjectArchived { project_id: ProjectId, name: String },
+
+    #[error("Project {name} was archived while this request was being prepared. Submit it again.")]
+    ArchiveChangedDuringPreparation { name: String },
 
     /// Writing the copied built-in prompt into the user's folder failed.
     #[error("failed to copy prompt to {path}: {source}")]

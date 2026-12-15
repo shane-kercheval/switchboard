@@ -1,3 +1,4 @@
+import { placeRegisteredFork } from "../../../tests/forkPlacementFixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
@@ -6318,7 +6319,7 @@ describe("UnifiedTranscript render windowing", () => {
 });
 
 // The branch cue's whole claim is "this state is reachable and looks empty," so
-// the state is built the way the app builds it: `forkAgentIntoOwnPane` arms the
+// the state is built the way the app builds it: fork readiness arms the
 // pending flag, `dispatchUserTurn` appends the optimistic user turn, and a real
 // `turn_start` event appends the agent turn. Assigning `transcripts[id]` here
 // would let the cue pass against a shape the dispatch path never produces —
@@ -6361,7 +6362,7 @@ describe("pending-branch notice", () => {
     });
     await ws.hydrateProject(PROJECT_ID);
     ws.installForkHistoryRefresh();
-    await ws.forkAgentIntoOwnPane(PARENT.id);
+    await placeRegisteredFork(PARENT.id);
     ws.agentsByProject[PROJECT_ID] = [PARENT, FORK];
     await state.registerAgent(FORK);
     state.dispatchUserTurn(

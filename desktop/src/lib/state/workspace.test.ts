@@ -1,3 +1,4 @@
+import { placeRegisteredFork } from "../../../tests/forkPlacementFixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tick } from "svelte";
 import type {
@@ -1196,7 +1197,7 @@ describe("agent reorder", () => {
   });
 });
 
-describe("forkAgentIntoOwnPane", () => {
+describe("placing a registered fork", () => {
   const FORK_ID = "00000000-0000-7000-8000-00000000000f";
 
   // The file's shared `afterEach` doesn't reset pane layout, and these cases
@@ -1219,7 +1220,7 @@ describe("forkAgentIntoOwnPane", () => {
     const fork = forkRecord(PROJECT_1);
     invokeMock.mockImplementation(async (cmd) => (cmd === "fork_agent" ? fork : undefined));
 
-    const created = await ws.forkAgentIntoOwnPane(parent.id);
+    const created = await placeRegisteredFork(parent.id);
 
     expect(created.id).toBe(FORK_ID);
     expect(invokeMock).toHaveBeenCalledWith("fork_agent", { agentId: parent.id });
@@ -1255,7 +1256,7 @@ describe("forkAgentIntoOwnPane", () => {
 
     const fork = forkRecord(PROJECT_1);
     invokeMock.mockImplementation(async (cmd) => (cmd === "fork_agent" ? fork : undefined));
-    await ws.forkAgentIntoOwnPane(parent.id);
+    await placeRegisteredFork(parent.id);
 
     const rosterIds = [...originalRoster, FORK_ID];
     const parentPane = panes.paneOfAgent(PROJECT_1, rosterIds, parent.id);
@@ -1279,7 +1280,7 @@ describe("forkAgentIntoOwnPane", () => {
 
     const fork = forkRecord(PROJECT_1);
     invokeMock.mockImplementation(async (cmd) => (cmd === "fork_agent" ? fork : undefined));
-    await ws.forkAgentIntoOwnPane(parent.id);
+    await placeRegisteredFork(parent.id);
 
     const rosterIds = [parent.id, FORK_ID];
     const forkPane = panes.paneOfAgent(PROJECT_1, rosterIds, FORK_ID);
@@ -1300,7 +1301,7 @@ describe("forkAgentIntoOwnPane", () => {
       return undefined;
     });
 
-    await expect(ws.forkAgentIntoOwnPane(parent.id)).rejects.toThrow("alice is working");
+    await expect(placeRegisteredFork(parent.id)).rejects.toThrow("alice is working");
 
     expect(ws.agentsByProject[PROJECT_1]?.map((a) => a.id)).toEqual([parent.id]);
   });
@@ -1424,7 +1425,7 @@ describe("forked-agent inherited-history refresh", () => {
         return { items: [], agents: [] } satisfies ProjectConversation;
       return undefined;
     });
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
     expect(ws.isAwaitingForkHistory(FORK_ID)).toBe(true);
 
     // A failed first turn leaves the history still missing — the cue stays.
@@ -1628,7 +1629,7 @@ describe("forked-agent inherited-history refresh", () => {
       return undefined;
     });
 
-    const fork = await ws.forkAgentIntoOwnPane(AGENT_1);
+    const fork = await placeRegisteredFork(AGENT_1);
 
     // Committed means visible: rostered, with the failure attached rather than
     // reported as "fork failed".
@@ -1780,7 +1781,7 @@ describe("eager (Codex) fork inherited history", () => {
       return undefined;
     });
 
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
 
     expect(calls).toContain("load_project_conversation");
     expect(ws.isAwaitingForkHistory(FORK_A)).toBe(false);
@@ -1799,7 +1800,7 @@ describe("eager (Codex) fork inherited history", () => {
       return undefined;
     });
 
-    await Promise.all([ws.forkAgentIntoOwnPane(AGENT_1), ws.forkAgentIntoOwnPane(AGENT_1)]);
+    await Promise.all([placeRegisteredFork(AGENT_1), placeRegisteredFork(AGENT_1)]);
     await ws.retryProjectHydration(PROJECT_1);
 
     expect(importedTexts(ws).sort()).toEqual(
@@ -1823,7 +1824,7 @@ describe("eager (Codex) fork inherited history", () => {
       return undefined;
     });
 
-    const fork = await ws.forkAgentIntoOwnPane(AGENT_1);
+    const fork = await placeRegisteredFork(AGENT_1);
 
     expect(fork.id).toBe(FORK_A);
     expect(ws.agentsByProject[PROJECT_1]?.map((a) => a.id)).toContain(FORK_A);
@@ -1874,7 +1875,7 @@ describe("eager (Codex) fork inherited history", () => {
       return undefined;
     });
     ws.installForkHistoryRefresh();
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
     expect(state.runtimes[FORK_A]?.hydration_error).toContain("disk went away");
     failing = false;
 
@@ -1934,7 +1935,7 @@ describe("eager (Codex) fork inherited history", () => {
       return undefined;
     });
     project.ws.installForkHistoryRefresh();
-    await project.ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
     expect(project.state.runtimes[FORK_A]?.hydration_status).toBe("failed");
     failing = false;
     return project;
@@ -2001,7 +2002,7 @@ describe("eager (Codex) fork inherited history", () => {
       }
       return undefined;
     });
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
     failing = false;
     state.runtimes[FORK_A] = { ...state.runtimes[FORK_A]!, run_status: "processing" };
     calls.length = 0;
@@ -2101,7 +2102,7 @@ describe("eager (Codex) fork inherited history", () => {
       }
       return undefined;
     });
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
     reload = "fork-broken";
     await ws.retryProjectHydration(PROJECT_1);
     expect(state.runtimes[FORK_A]?.hydration_error).toBe("fork session unreadable");
@@ -2130,7 +2131,7 @@ describe("eager (Codex) fork inherited history", () => {
       return undefined;
     });
 
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
 
     expect(calls).not.toContain("load_project_conversation");
     expect(state.runtimes[FORK_A]?.hydration_status).toBe("complete");
@@ -2147,7 +2148,7 @@ describe("eager (Codex) fork inherited history", () => {
       }
       return undefined;
     });
-    await ws.forkAgentIntoOwnPane(AGENT_1);
+    await placeRegisteredFork(AGENT_1);
     expect(state.runtimes[FORK_A]?.hydration_status).toBe("failed");
     failing = false;
     calls.length = 0;
@@ -2955,7 +2956,7 @@ describe("reading mode fallback", () => {
 describe("workspace registry reads", () => {
   /// `list_projects` answers in order from a queue of deferred reads, so a test
   /// can release each read when it chooses and count how many were issued.
-  function deferredListReads(): {
+  function deferredListReads(reply?: (cmd: string) => Promise<unknown>): {
     release: (rows: ProjectListing[]) => void;
     fail: (message: string) => void;
     reads: () => number;
@@ -2966,13 +2967,13 @@ describe("workspace registry reads", () => {
       if (cmd === "list_projects") {
         return new Promise((resolve, reject) => pending.push({ resolve, reject }));
       }
-      if (cmd === "rename_project") {
+      if (cmd === "rename_project" && reply === undefined) {
         return {
           ...project(args?.projectId as string, "2026-05-16T00:00:00Z"),
           name: args?.newName as string,
         };
       }
-      return undefined;
+      return cmd === "desktop_pending_syncs" ? [] : reply?.(cmd);
     });
     const take = () => {
       const next = pending.shift();
@@ -3020,6 +3021,144 @@ describe("workspace registry reads", () => {
 
     await expect(read).rejects.toThrow("kept changing");
     expect(ws.projects.list[0]?.name).toBe("renamed-2");
+  });
+
+  it("applies the final archive revision after three events overtake consecutive reads", async () => {
+    const ws = await loadWorkspaceState();
+    const before = project(PROJECT_1, "2026-05-16T00:00:00Z");
+    ws.projects.list = [before];
+    const backend = deferredListReads();
+    await ws.installDesktopSync();
+
+    fireTo("projects_changed", null);
+    for (let revision = 0; revision < 3; revision += 1) {
+      await vi.waitFor(() => expect(backend.reads()).toBe(1));
+      fireTo("projects_changed", null);
+      backend.release([{ ...before, archived: revision % 2 === 1, archive_revision: revision }]);
+    }
+    await vi.waitFor(() => expect(backend.reads()).toBe(1));
+    backend.release([{ ...before, archived: true, archive_revision: 3 }]);
+    await vi.waitFor(() =>
+      expect(ws.projects.list[0]).toMatchObject({ archived: true, archive_revision: 3 }),
+    );
+  });
+
+  it.each([true, false])(
+    "discards a pre-write archive list when the event arrives before the reply: %s",
+    async (eventFirst) => {
+      const ws = await loadWorkspaceState();
+      const before = project(PROJECT_1, "2026-05-16T00:00:00Z");
+      ws.projects.list = [before];
+      const write = deferred<void>();
+      const backend = deferredListReads(async (cmd) =>
+        cmd === "set_project_archived" ? write.promise : undefined,
+      );
+      await ws.installDesktopSync();
+      const reading = ws.loadWorkspace();
+      const updating = ws.setProjectArchived(PROJECT_1, true);
+      if (eventFirst) fireTo("projects_changed", null);
+      write.resolve();
+      await flushAsync();
+      backend.release([{ ...before, name: "stale" }]);
+      await vi.waitFor(() => expect(backend.reads()).toBe(1));
+      expect(ws.projects.list[0]?.name).toBe(before.name);
+      if (!eventFirst) fireTo("projects_changed", null);
+      const restored = { ...before, archived: false, archive_revision: 2 };
+      backend.release([{ ...before, archived: true, archive_revision: 1 }]);
+      if (!eventFirst) {
+        await vi.waitFor(() => expect(backend.reads()).toBe(1));
+        backend.release([restored]);
+      }
+      await Promise.all([reading, updating]);
+      expect(ws.projects.list[0]).toMatchObject(
+        eventFirst ? { archived: true, archive_revision: 1 } : restored,
+      );
+    },
+  );
+
+  it("retries a list read without reporting an archive failure after a successful write", async () => {
+    const ws = await loadWorkspaceState();
+    const before = project(PROJECT_1, "2026-05-16T00:00:00Z");
+    ws.projects.list = [before];
+    const backend = deferredListReads();
+    const updating = ws.setProjectArchived(PROJECT_1, true);
+    const outcome = expect(updating).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(backend.reads()).toBe(1));
+    backend.fail("list unavailable");
+    await outcome;
+    expect(ws.projectArchiveUpdates[PROJECT_1]).toBeUndefined();
+    await vi.waitFor(() => expect(backend.reads()).toBe(1));
+    backend.release([{ ...before, archived: true, archive_revision: 1 }]);
+    await vi.waitFor(() => expect(ws.projects.list[0]?.archived).toBe(true));
+  });
+
+  it("preserves authoritative archive state when an older rename reply arrives", async () => {
+    const ws = await loadWorkspaceState();
+    const before = project(PROJECT_1, "2026-05-16T00:00:00Z");
+    ws.projects.list = [before];
+    const reply = deferred<ProjectListing>();
+    const backend = deferredListReads(async (cmd) =>
+      cmd === "rename_project" ? reply.promise : undefined,
+    );
+    const renaming = ws.renameProject(PROJECT_1, "renamed");
+    const reading = ws.loadWorkspace();
+    backend.release([{ ...before, archived: true, archive_revision: 1 }]);
+    await reading;
+    reply.resolve({ ...before, name: "renamed" });
+    await renaming;
+    expect(ws.projects.list[0]).toMatchObject({
+      name: "renamed",
+      archived: true,
+      archive_revision: 1,
+    });
+  });
+
+  it("discards a late archive refusal after a newer archive state arrives", async () => {
+    const ws = await loadWorkspaceState();
+    const before = project(PROJECT_1, "2026-05-16T00:00:00Z");
+    ws.projects.list = [before];
+    const write = deferred<void>();
+    const backend = deferredListReads(async (cmd) => {
+      if (cmd === "set_project_archived") {
+        await write.promise;
+        throw new Error("project is busy");
+      }
+    });
+    const updating = ws.setProjectArchived(PROJECT_1, true);
+    const outcome = expect(updating).rejects.toThrow("project is busy");
+    const reading = ws.loadWorkspace();
+    backend.release([{ ...before, archived: true, archive_revision: 1 }]);
+    await reading;
+    write.resolve();
+    await outcome;
+    expect(ws.projectArchiveUpdates[PROJECT_1]).toBeUndefined();
+  });
+
+  it("does not poll again after deleting an archive with an activity read in flight", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const ws = await loadWorkspaceState();
+      const archived = { ...project(PROJECT_1, "2026-05-16T00:00:00Z"), archived: true };
+      const activity = deferred<{ busy_agents: string[]; run_id: null }>();
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === "list_projects") return [archived];
+        if (cmd === "workspace_status") return { persistable: true };
+        if (cmd === "archived_project_activity") {
+          reads += 1;
+          return activity.promise;
+        }
+      });
+      await ws.loadWorkspace();
+      expect(reads).toBe(1);
+      await ws.deleteProject(PROJECT_1);
+      activity.resolve({ busy_agents: [AGENT_1], run_id: null });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(reads).toBe(1);
+      expect(ws.projects.list).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("gives a caller that arrives mid-read one more read, then resolves everyone", async () => {

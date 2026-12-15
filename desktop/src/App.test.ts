@@ -1,3 +1,4 @@
+import { mockGroupedSend, SendResultChannel } from "../tests/desktopSendMock";
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
@@ -70,6 +71,7 @@ const openDialogMock = vi.fn(async (_options: unknown): Promise<string | null> =
 // --- stateful fake backend ---
 type Backend = {
   persistable: boolean;
+  restoreError: string | null;
   projects: ProjectListing[];
   rosters: Map<string, AgentRecord[]>;
   conversations: Map<string, ProjectConversation>;
@@ -134,6 +136,7 @@ let agentSeq = 0;
 function freshBackend(): Backend {
   return {
     persistable: true,
+    restoreError: null,
     projects: [],
     rosters: new Map(),
     conversations: new Map(),
@@ -212,6 +215,20 @@ const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>): Pr
     case "list_projects":
       if (backend.listProjectsGate !== null) await backend.listProjectsGate;
       return backend.projects;
+    case "archived_project_activity":
+      return { busy_agents: [], run_id: null };
+    case "set_project_archived":
+      if (backend.restoreError !== null) throw new Error(backend.restoreError);
+      backend.projects = backend.projects.map((row) =>
+        row.id === args?.projectId
+          ? {
+              ...row,
+              archived: args.archived === true,
+              archive_revision: (row.archive_revision ?? 0) + 1,
+            }
+          : row,
+      );
+      return null;
     case "pick_directory": {
       // Read-only probe: lists the projects the store holds for the chosen
       // folder. Mirrors the real `pick_directory_impl` the new-project form
@@ -438,7 +455,12 @@ const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>): Pr
 });
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args?: Record<string, unknown>) => invokeMock(cmd, args),
+  Channel: SendResultChannel,
+  invoke: (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
+    if (cmd === "send_message" && args?.request !== undefined)
+      return mockGroupedSend(invokeMock, args);
+    return invokeMock(cmd, args);
+  },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (event: string, handler: unknown) => listenMock(event, handler),
@@ -5470,6 +5492,66 @@ describe("App", () => {
       expect(
         within(screen.getAllByTestId("sidebar-agent")[1]!).getByText("helper"),
       ).toBeInTheDocument();
+    });
+  });
+
+  describe("Archived projects", () => {
+    it.each([false, true])(
+      "requires a separate restore even for an empty roster (%s)",
+      async (empty): Promise<void> => {
+        seedProject({
+          projectId: "p-a",
+          agents: empty ? [] : [agent({ project_id: "p-a", id: "a-a" })],
+        });
+        backend.projects[0]!.archived = true;
+        mountApp();
+        await fireEvent.click(await screen.findByTestId("project-view-archived"));
+        await fireEvent.click(within(projectRowByName("alpha")).getByTestId("project-select"));
+        expect(await screen.findByTestId("archived-project-panel")).toBeInTheDocument();
+        expect(screen.queryByTestId("compose-textarea")).toBeNull();
+        expect(screen.queryByTestId("confirm-create-agent")).toBeNull();
+
+        backend.restoreError = "Could not restore this project.";
+        await fireEvent.click(screen.getByRole("button", { name: /^Unarchive$/ }));
+        expect(
+          await screen.findByText("Could not restore this project.", { exact: true }),
+        ).toBeInTheDocument();
+        expect(screen.getByTestId("archived-project-panel")).toBeInTheDocument();
+
+        backend.restoreError = null;
+        await fireEvent.click(screen.getByRole("button", { name: /^Unarchive$/ }));
+        const input = empty ? "confirm-create-agent" : "compose-textarea";
+        expect(await screen.findByTestId(input)).toBeInTheDocument();
+        expect(backend.activeProjectId).toBe("p-a");
+        expect(
+          invokeMock.mock.calls.filter(([cmd]) =>
+            ["send_message", "create_agent", "fork_and_send", "invoke_workflow"].includes(cmd),
+          ),
+        ).toEqual([]);
+      },
+    );
+    it("closes Add agent and blocks its shortcut when MCP archives the selected project", async (): Promise<void> => {
+      seedProject({ projectId: "p-a", agents: [agent({ project_id: "p-a", id: "a-a" })] });
+      mountApp();
+      await fireEvent.click(await screen.findByTestId("project-select"));
+      await fireEvent.click(await screen.findByTestId("sidebar-add-agent"));
+      expect(await screen.findByTestId("confirm-create-agent")).toBeInTheDocument();
+
+      backend.projects[0] = { ...backend.projects[0]!, archived: true, archive_revision: 1 };
+      fireTo("projects_changed", undefined as unknown as NormalizedEvent);
+      expect(await screen.findByTestId("archived-project-panel")).toBeInTheDocument();
+      expect(screen.queryByTestId("confirm-create-agent")).toBeNull();
+      await fireEvent.click(screen.getByTestId("command-palette-button"));
+      const add = await screen.findByTestId("command-option-project.add-agent");
+      expect(add).toHaveAttribute("aria-disabled", "true");
+      await fireEvent.click(add);
+      expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+      await fireEvent.keyDown(screen.getByTestId("command-palette-search"), { key: "Escape" });
+      await fireEvent.keyDown(window, { key: "N", metaKey: true, shiftKey: true });
+      expect(screen.queryByTestId("confirm-create-agent")).toBeNull();
+      expect(
+        invokeMock.mock.calls.some(([cmd]) => cmd === "create_agent" || cmd === "attach_agent"),
+      ).toBe(false);
     });
   });
 });

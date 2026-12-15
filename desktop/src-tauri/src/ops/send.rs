@@ -515,6 +515,7 @@ async fn run_inner(
     budget: &WaitBudget,
 ) -> Result<SendReceipt, AppError> {
     let project_id = plan.project_id;
+    crate::admission::check(state, project_id, None)?;
     attach::check_within(state, budget, &plan.attachments).await?;
     open_project_impl(state, project_id)?;
     let project = lock(&state.projects)
@@ -544,6 +545,7 @@ async fn run_inner(
     // its source above. Both checks are quick, so they share the call's
     // finishing allowance; a source that finishes at the deadline must not
     // fail an otherwise ready send.
+    let admission = crate::admission::reserve(state, project_id, None)?;
     let report = match budget
         .run_with_grace(state.desktop_sync.ensure_ready(project_id, None))
         .await
@@ -557,14 +559,15 @@ async fn run_inner(
         refuse_if_busy(state, budget, &plan.recipients, &unheard, &roster).await?;
     }
     // After the window has the project open, never before: see `attach`.
-    let attachments =
-        attach::stage(state, project_id, &plan.attachments, budget.cancel_token()).await?;
+    let staged = attach::stage(state, project_id, &plan.attachments, budget.cancel_token()).await?;
+    let attachments = &staged.attachments;
     if !attachments.is_empty() {
-        check_prompt_size(&render_prompt_with_attachments(&body, &attachments))
+        check_prompt_size(&render_prompt_with_attachments(&body, attachments))
             .map_err(AppError::PromptTooLarge)?;
     }
-    dispatch_recipients(
+    let result = dispatch_recipients(
         state,
+        &admission,
         home_dir,
         send_id,
         &plan.recipients,
@@ -572,9 +575,13 @@ async fn run_inner(
         &unheard,
         &roster,
         &body,
-        &attachments,
+        attachments,
     )
-    .await
+    .await;
+    if state.ledger.dispatched_any(send_id) {
+        staged.keep();
+    }
+    result
 }
 
 /// The message as it goes out: text as given, a saved prompt rendered under
@@ -684,6 +691,7 @@ pub(super) async fn refuse_if_busy(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_recipients(
     state: &AppState,
+    admission: &crate::admission::Reservation<'_>,
     home_dir: &Path,
     send_id: SendId,
     recipients: &[AgentId],
@@ -730,6 +738,7 @@ pub(super) async fn dispatch_recipients(
         crate::commands::wait_at_ops_dispatch_seam(state).await;
         let outcome = dispatch_message_impl(
             state,
+            admission,
             agent_id,
             body,
             attachments.to_vec(),

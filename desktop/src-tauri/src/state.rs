@@ -151,6 +151,10 @@ pub enum TestSeam {
     /// prove the partial-dispatch rule; and holds a send task mid-fan-out so a
     /// test can drop the caller and prove the task finishes anyway.
     OpsDispatch,
+    /// Archive has observed an idle project and is about to commit.
+    ArchiveIdle,
+    /// Pauses a workflow while reading its forwarded input.
+    WorkflowForwards,
     /// Inside `update_agent_selection_impl`, between its read of the record
     /// and its write, **while it holds `registry_write`**. Holds the first of
     /// two concurrent selection changes open so a test can prove the second
@@ -209,8 +213,9 @@ pub struct MaintenanceBarrier {
 /// **Lock-order convention** (when more than one of these mutexes is held
 /// at the same time): `registry_write` → `git_registry` → `maintenance` →
 /// `project_generation` → `projects` → `active_project_id` →
-/// `needs_session_meta` → `project_locks` → `agents_by_id`, with
-/// `workspace_save` → `workspace` last. Always acquire in this order.
+/// `needs_session_meta` → `project_locks` → `agents_by_id` → `admissions`, with
+/// `workspace_save` → `workspace` last. Dropping an admission reservation
+/// acquires `admissions`.
 ///
 /// `workspace_save` and `workspace` are taken last: project deletion and rename
 /// take them while holding `registry_write`, and nothing takes another lock
@@ -405,10 +410,11 @@ pub struct AppState {
     /// live-reads the agent record from it at the next turn's start.
     pub agents_by_id: Arc<Mutex<HashMap<AgentId, AgentRecord>>>,
 
-    /// User-global view-state: which projects the user has archived (see
-    /// `crate::workspace`). Convenience state, not load-bearing. Defaults to
-    /// empty; production hydrates it from `workspace.yaml` via
-    /// [`AppState::with_workspace`].
+    /// Admissions and archive transitions take this before `workspace`, and
+    /// take `registry_write` first when validating store membership.
+    pub(crate) admissions: crate::admission::Admissions,
+
+    /// The archived flags loaded from `workspace.yaml`.
     pub workspace: Mutex<Workspace>,
 
     /// Serializes saves of `workspace.yaml`, held from the snapshot of
@@ -764,6 +770,7 @@ impl AppState {
             attachment_reclaims: Mutex::new(HashMap::new()),
             project_locks: Mutex::new(HashMap::new()),
             agents_by_id: Arc::new(Mutex::new(HashMap::new())),
+            admissions: Mutex::default(),
             workspace: Mutex::new(Workspace::default()),
             workspace_save: Mutex::new(()),
             workspace_path: None,

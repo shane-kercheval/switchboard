@@ -18,7 +18,8 @@ use crate::workflow::ResolvedRecipient;
 use crate::workflow_commands::step_label;
 use crate::workflow_commands::{
     InvokeOptions, WorkflowFormDescriptor, WorkflowRunInfo, cancel_workflow_run_impl,
-    classify_run_file, describe_workflow_form_fresh_impl, invoke_workflow_with, read_run_files,
+    classify_run_file, describe_workflow_form_fresh_impl, invoke_admitted_workflow,
+    invoke_workflow_with, read_run_files,
 };
 
 use super::budget::BudgetSpec;
@@ -81,6 +82,35 @@ pub struct RunWorkflowRequest {
     pub forward_sources: BTreeMap<String, Vec<ForwardSourceRef>>,
 }
 
+pub(crate) async fn run_desktop_workflow(
+    state: &AppState,
+    request: RunWorkflowRequest,
+    archive_revision: u64,
+    home_dir: &Path,
+) -> Result<Uuid, AppError> {
+    crate::admission::check(state, request.project_id, Some(archive_revision))?;
+    let effective = merge_workflow_forwards(
+        state,
+        &request.inputs,
+        &request.forward_sources,
+        request.project_id,
+        home_dir,
+    )
+    .await?;
+    invoke_workflow_with(
+        state,
+        request.project_id,
+        &request.name,
+        request.is_builtin,
+        &effective,
+        home_dir,
+        &InvokeOptions {
+            archive_revision: Some(archive_revision),
+            ..Default::default()
+        },
+    )
+}
+
 /// Start a workflow run and return its id. The run reports its status; the
 /// caller reads output with `read_latest_reply` or `read_reply`.
 ///
@@ -101,6 +131,7 @@ pub async fn run_workflow(
     budget: &WaitBudget,
 ) -> Result<Uuid, AppError> {
     let project_id = request.project_id;
+    crate::admission::check(state, project_id, None)?;
     open_project_impl(state, project_id)?;
     let effective = match budget
         .run(merge_workflow_forwards(
@@ -122,6 +153,7 @@ pub async fn run_workflow(
     };
     // After the forwards are read, as a send checks just before dispatch, and
     // reported the way a send reports it.
+    let admission = crate::admission::reserve(state, project_id, None)?;
     let report = match budget
         .run_with_grace(state.desktop_sync.ensure_ready(project_id, None))
         .await
@@ -133,14 +165,15 @@ pub async fn run_workflow(
     if budget.cancel_token().is_cancelled() {
         return Err(AppError::Interrupted);
     }
-    let run_id = invoke_workflow_with(
+    let run_id = invoke_admitted_workflow(
         state,
-        project_id,
+        &admission,
         &request.name,
         request.is_builtin,
         &effective,
         home_dir,
         &InvokeOptions {
+            archive_revision: None,
             agent_inputs_are_ids: true,
             hearing: report.hearing,
             through_agent_access: true,

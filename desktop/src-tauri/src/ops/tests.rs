@@ -266,7 +266,9 @@ async fn list_projects_leaves_out_archived_projects_unless_asked() {
     let mut env = TestEnv::new();
     let active = env.project("active");
     let archived = env.project("shelved");
-    crate::commands::set_project_archived_impl(&env.state, archived, true).unwrap();
+    crate::commands::set_project_archived_impl(&env.state, archived, true)
+        .await
+        .unwrap();
     let ids = |listed: &[ProjectStatusListing]| -> Vec<ProjectId> {
         listed.iter().map(|p| p.listing.id).collect()
     };
@@ -366,9 +368,7 @@ async fn archiving_a_busy_project_is_refused_until_its_work_ends() {
     assert_eq!(error_code(&err), error_code::AGENT_BUSY);
     let message = err.to_string();
     assert!(
-        message.contains("wait_agent")
-            && message.contains("wait_workflow")
-            && message.contains("ask the user"),
+        message.contains("proj") && message.contains("finish or stop it"),
         "{message}"
     );
     let default = list_projects(&env.state, false, &cancel).await.unwrap();
@@ -511,15 +511,10 @@ async fn archiving_is_refused_while_a_run_is_registered_even_with_every_agent_id
     assert!(archived.changed && archived.listing.archived);
 }
 
-/// An archived project that has since become busy archives again without a
-/// refusal, so a caller retrying a successful archive never sees it as busy.
 #[tokio::test]
-async fn a_busy_project_that_is_already_archived_archives_again_without_change() {
+async fn a_busy_project_that_is_already_archived_refuses_archive() {
     let (env, project_id, agents) = project_with_agents(&["a"]);
     let cancel = CancellationToken::new();
-    archive_project(&env.state, project_id, &cancel)
-        .await
-        .unwrap();
     let gate = Arc::new(Notify::new());
     env.adapter.push(Script::parked("working", &gate));
     send_now(
@@ -530,12 +525,15 @@ async fn a_busy_project_that_is_already_archived_archives_again_without_change()
     .await
     .unwrap();
     await_turn_running(&env.state, agents[0]).await;
+    lock(&env.state.workspace).set_archived(project_id, true);
 
-    let again = archive_project(&env.state, project_id, &cancel)
+    let refusal = archive_project(&env.state, project_id, &cancel)
         .await
-        .unwrap();
-    assert!(!again.changed);
-    assert!(again.listing.archived);
+        .unwrap_err();
+    assert_eq!(error_code(&refusal), error_code::AGENT_BUSY);
+    let listed = list_projects(&env.state, true, &cancel).await.unwrap();
+    assert!(listed[0].listing.archived);
+    assert_eq!(listed[0].status, ProjectStatus::Busy);
     gate.notify_one();
 }
 
@@ -543,9 +541,6 @@ async fn a_busy_project_that_is_already_archived_archives_again_without_change()
 async fn unarchiving_a_busy_project_is_not_refused() {
     let (env, project_id, agents) = project_with_agents(&["a"]);
     let cancel = CancellationToken::new();
-    archive_project(&env.state, project_id, &cancel)
-        .await
-        .unwrap();
     let gate = Arc::new(Notify::new());
     env.adapter.push(Script::parked("working", &gate));
     send_now(
@@ -556,6 +551,7 @@ async fn unarchiving_a_busy_project_is_not_refused() {
     .await
     .unwrap();
     await_turn_running(&env.state, agents[0]).await;
+    lock(&env.state.workspace).set_archived(project_id, true);
 
     let restored = unarchive_project(&env.state, project_id).unwrap();
     assert!(restored.changed);
@@ -582,26 +578,27 @@ async fn archiving_or_unarchiving_an_unknown_project_is_project_not_found() {
     );
 }
 
-/// An archived project's agents work as before, and the work does not bring
-/// the project back to the default list.
 #[tokio::test]
-async fn a_send_to_an_archived_projects_agent_runs_and_leaves_it_archived() {
+async fn archived_send_is_refused_until_an_explicit_restore() {
     let (env, project_id, agents) = project_with_agents(&["a"]);
     let cancel = CancellationToken::new();
     archive_project(&env.state, project_id, &cancel)
         .await
         .unwrap();
 
-    let receipt = send_now(
+    let err = send_now(
         env.handle(),
         env.home(),
         text_send(project_id, agents.clone(), "hi"),
     )
     .await
-    .unwrap();
-    let done = wait_done(&env, project_id, receipt.send_id).await;
-    assert_eq!(done.recipients[0].status, SendStatus::Completed);
-    assert_eq!(done.recipients[0].text.as_deref(), Some("ack: hi"));
+    .expect_err("an archived project must refuse a new send");
+    assert_eq!(error_code(&err), "project_archived");
+    assert!(
+        switchboard_core::journal::read_records(&env.journal_path(project_id))
+            .unwrap()
+            .is_empty()
+    );
 
     let all = list_projects(&env.state, true, &cancel).await.unwrap();
     assert!(all[0].listing.archived, "still archived");
@@ -611,6 +608,128 @@ async fn a_send_to_an_archived_projects_agent_runs_and_leaves_it_archived() {
             .unwrap()
             .is_empty()
     );
+    unarchive_project(&env.state, project_id).unwrap();
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, agents, "hi"),
+    )
+    .await
+    .unwrap();
+    let done = wait_done(&env, project_id, receipt.send_id).await;
+    assert_eq!(done.recipients[0].status, SendStatus::Completed);
+    assert_eq!(done.recipients[0].text.as_deref(), Some("ack: hi"));
+}
+
+#[tokio::test]
+async fn archive_refuses_while_a_send_is_between_readiness_and_the_dispatcher() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let barrier = env.seam(TestSeam::OpsDispatch);
+    let send = tokio::spawn(send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, agents, "hi"),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), barrier.entered.notified())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let refused = archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&refused), error_code::AGENT_BUSY);
+    let listed = list_projects(&env.state, true, &cancel).await.unwrap();
+    assert!(!listed[0].listing.archived);
+    assert_eq!(listed[0].status, ProjectStatus::Busy);
+    env.clear_seam(TestSeam::OpsDispatch);
+    barrier.release.notify_one();
+    let receipt = send.await.unwrap().unwrap();
+    assert!(wait_done(&env, project_id, receipt.send_id).await.done);
+    assert!(
+        archive_project(&env.state, project_id, &cancel)
+            .await
+            .unwrap()
+            .changed
+    );
+}
+
+#[tokio::test]
+async fn archive_rechecks_idle_after_send_reservation_hands_off() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let archive_idle = env.seam(TestSeam::ArchiveIdle);
+    let state = Arc::clone(&env.state);
+    let archive = tokio::spawn(async move {
+        archive_project(&state, project_id, &CancellationToken::new()).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), archive_idle.entered.notified())
+        .await
+        .unwrap();
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("running", &gate));
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, agents.clone(), "hi"),
+    )
+    .await
+    .unwrap();
+    await_turn_running(&env.state, agents[0]).await;
+    assert!(!crate::admission::has_reservations(&env.state, project_id));
+    env.clear_seam(TestSeam::ArchiveIdle);
+    archive_idle.release.notify_one();
+    assert_eq!(
+        error_code(&archive.await.unwrap().unwrap_err()),
+        error_code::AGENT_BUSY
+    );
+    assert!(!lock(&env.state.workspace).is_archived(project_id));
+    gate.notify_one();
+    assert!(wait_done(&env, project_id, receipt.send_id).await.done);
+}
+
+#[tokio::test]
+async fn desktop_send_checks_the_archive_revision_and_each_recipient_project() {
+    let (mut env, project_id, agents) = project_with_agents(&["a"]);
+    let other = env.project("other");
+    let foreign = env.agent(other, "b");
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    let cancel = CancellationToken::new();
+    let mut request = crate::commands::DesktopSend {
+        project_id,
+        archive_revision: 0,
+        send_id: Uuid::now_v7(),
+        recipients: vec![foreign, agents[0]],
+        prompt: "hi".to_owned(),
+        attachments: Vec::new(),
+    };
+    archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap();
+    unarchive_project(&env.state, project_id).unwrap();
+    let refused = crate::commands::submit_desktop_send(&env.state, &request, &env.home(), |_| {
+        panic!("sent with a stale revision")
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        refused,
+        AppError::ArchiveChangedDuringPreparation { .. }
+    ));
+    request.archive_revision = 2;
+    for foreign_archived in [false, true] {
+        if foreign_archived {
+            archive_project(&env.state, other, &cancel).await.unwrap();
+        }
+        request.send_id = Uuid::now_v7();
+        let mut results = BTreeMap::new();
+        crate::commands::submit_desktop_send(&env.state, &request, &env.home(), |result| {
+            results.insert(result.agent_id, result.outcome);
+        })
+        .await
+        .unwrap();
+        assert!(results[&foreign].is_err());
+        assert!(results[&agents[0]].is_ok());
+        assert!(!env.state.dispatcher.has_pending_work(foreign).await);
+    }
 }
 
 // --- sends -------------------------------------------------------------------
@@ -1875,6 +1994,120 @@ fn pair_request(project_id: ProjectId, agents: &[AgentId]) -> RunWorkflowRequest
         ]),
         forward_sources: BTreeMap::new(),
     }
+}
+
+#[tokio::test]
+async fn archive_rechecks_idle_when_a_workflow_is_published_after_its_query() {
+    let (env, project_id, agents) = workflow_env().await;
+    let (env, sync, _window, mut requests) = env.with_window(Duration::from_secs(5));
+    let idle = env.seam(TestSeam::ArchiveIdle);
+    let state = Arc::clone(&env.state);
+    let archive = tokio::spawn(async move {
+        archive_project(&state, project_id, &CancellationToken::new()).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), idle.entered.notified())
+        .await
+        .unwrap();
+    let state = Arc::clone(&env.state);
+    let home = env.home();
+    let request = pair_request(project_id, &agents);
+    let gate = Arc::new(Notify::new());
+    env.adapter.push(Script::parked("working", &gate));
+    let workflow = tokio::spawn(async move {
+        run_workflow(&state, &home, request, &WaitBudget::default_wait()).await
+    });
+    let ready_request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lock(&env.state.workflow_runs).is_empty());
+    let blocked = archive_project(&env.state, project_id, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&blocked), error_code::AGENT_BUSY);
+    assert!(sync.acknowledge(ready_request.request_id, ready(agents)));
+    let run_id = workflow.await.unwrap().unwrap();
+    assert!(lock(&env.state.workflow_runs).contains_key(&run_id));
+    assert!(!crate::admission::has_reservations(&env.state, project_id));
+    env.clear_seam(TestSeam::ArchiveIdle);
+    idle.release.notify_one();
+    assert_eq!(
+        error_code(&archive.await.unwrap().unwrap_err()),
+        error_code::AGENT_BUSY
+    );
+    assert!(!lock(&env.state.workspace).is_archived(project_id));
+    crate::workflow_commands::cancel_workflow_run_impl(&env.state, run_id);
+    gate.notify_one();
+}
+
+#[tokio::test]
+async fn desktop_workflow_does_not_launch_after_archive_and_restore_during_forward_resolution() {
+    let (mut env, project_id, _) = workflow_env().await;
+    let source_project = env.project("source");
+    let source = env.agent(source_project, "reporter");
+    answered(&env, source_project, source, "earlier output").await;
+    let cancel = CancellationToken::new();
+    archive_project(&env.state, source_project, &cancel)
+        .await
+        .unwrap();
+
+    let request = RunWorkflowRequest {
+        project_id,
+        name: "pair".to_owned(),
+        is_builtin: false,
+        inputs: BTreeMap::from([
+            ("coder".to_owned(), InputValue::Text("coder".to_owned())),
+            (
+                "reviewers".to_owned(),
+                InputValue::List(vec!["r1".to_owned(), "r2".to_owned()]),
+            ),
+        ]),
+        forward_sources: BTreeMap::from([(
+            "who".to_owned(),
+            vec![ForwardSourceRef {
+                agent_id: source,
+                project_id: source_project,
+            }],
+        )]),
+    };
+    let hold = env.seam(TestSeam::WorkflowForwards);
+    let state = Arc::clone(&env.state);
+    let home = env.home();
+    let captured = request.clone();
+    let invoke = tokio::spawn(async move {
+        super::workflow::run_desktop_workflow(&state, captured, 0, &home).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        archive_project(&env.state, project_id, &cancel)
+            .await
+            .unwrap()
+            .changed
+    );
+    assert!(unarchive_project(&env.state, project_id).unwrap().changed);
+    env.clear_seam(TestSeam::WorkflowForwards);
+    hold.release.notify_one();
+    assert!(matches!(
+        invoke.await.unwrap(),
+        Err(AppError::ArchiveChangedDuringPreparation { .. })
+    ));
+    assert!(lock(&env.state.workflow_runs).is_empty());
+    assert!(
+        switchboard_core::journal::read_records(&env.journal_path(project_id))
+            .unwrap()
+            .is_empty()
+    );
+
+    let run_id = super::workflow::run_desktop_workflow(&env.state, request, 2, &env.home())
+        .await
+        .unwrap();
+    let result = wait_workflow(&env.state, project_id, run_id, &WaitBudget::default_wait())
+        .await
+        .unwrap();
+    assert_eq!(result.status, WorkflowRunStatus::Completed);
+    assert!(lock(&env.state.workspace).is_archived(source_project));
 }
 
 #[tokio::test]
@@ -6082,6 +6315,62 @@ fn compact_request(project_id: ProjectId, agent_id: AgentId, key: Option<&str>) 
     }
 }
 
+#[tokio::test]
+async fn archive_refuses_while_detached_compaction_prepares_and_accepts_after_failure() {
+    let (env, project_id, agent_id) = compactable_agent();
+    let cancel = CancellationToken::new();
+    archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap();
+    let refusal = compact(
+        env.handle(),
+        env.home(),
+        compact_request(project_id, agent_id, Some("compact")),
+        WaitBudget::default_wait(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error_code(&refusal), error_code::PROJECT_ARCHIVED);
+    assert!(lock(&env.sync.ready_calls).is_empty());
+    unarchive_project(&env.state, project_id).unwrap();
+
+    let hold = hold_window(&env);
+    *lock(&env.sync.times_out) = true;
+    let caller = tokio::spawn(compact(
+        env.handle(),
+        env.home(),
+        compact_request(project_id, agent_id, Some("compact")),
+        WaitBudget::default_wait(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    let refusal = archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&refusal), error_code::AGENT_BUSY);
+    assert!(!env.state.dispatcher.has_pending_work(agent_id).await);
+    *lock(&env.sync.hold) = None;
+    hold.release.notify_one();
+    let result = compact(
+        env.handle(),
+        env.home(),
+        compact_request(project_id, agent_id, Some("compact")),
+        WaitBudget::default_wait(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error_code(&result), error_code::PROJECT_LOAD_TIMEOUT);
+    assert!(
+        archive_project(&env.state, project_id, &cancel)
+            .await
+            .unwrap()
+            .changed
+    );
+}
+
 async fn compact_now(
     env: &TestEnv,
     request: CompactRequest,
@@ -6615,6 +6904,273 @@ fn forkable_source() -> (TestEnv, ProjectId, AgentId) {
     compactable_agent()
 }
 
+#[tokio::test]
+async fn desktop_fork_needs_an_acknowledgement_for_its_own_send_and_project() {
+    let (env, project_id, source) = forkable_source();
+    let (env, sync, _window, mut requests) = env.with_window(Duration::from_secs(5));
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    let cancel = CancellationToken::new();
+    archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap();
+    unarchive_project(&env.state, project_id).unwrap();
+    let refused = crate::commands::fork_and_send_impl(
+        &env.state,
+        crate::commands::DesktopForkSend {
+            project_id,
+            archive_revision: 0,
+            source_agent_id: source,
+            send_id: Uuid::now_v7(),
+            prompt: "stale fork".to_owned(),
+            attachments: Vec::new(),
+        },
+        &env.home(),
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(AppError::ArchiveChangedDuringPreparation { .. })
+    ));
+    assert_eq!(roster(&env, project_id).len(), 1);
+    let send_id = Uuid::now_v7();
+    let state = Arc::clone(&env.state);
+    let home = env.home();
+    let task = tokio::spawn(async move {
+        crate::commands::fork_and_send_impl(
+            &state,
+            crate::commands::DesktopForkSend {
+                project_id,
+                archive_revision: 2,
+                source_agent_id: source,
+                send_id,
+                prompt: "first fork message".to_owned(),
+                attachments: Vec::new(),
+            },
+            &home,
+        )
+        .await
+    });
+    let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let fork = request.fork.unwrap();
+    assert_eq!(fork.local_send_id, Some(send_id));
+    assert!(!sync.acknowledge(request.request_id, ready(vec![fork.fork_id])));
+    assert!(!sync.acknowledge(
+        request.request_id,
+        SyncAck::LocalForkReady {
+            project_id: Uuid::now_v7(),
+            fork_id: fork.fork_id,
+            send_id,
+            listening_agents: vec![fork.fork_id],
+        }
+    ));
+    assert!(!sync.acknowledge(
+        request.request_id,
+        SyncAck::LocalForkReady {
+            project_id,
+            fork_id: source,
+            send_id,
+            listening_agents: vec![source],
+        }
+    ));
+    assert!(!env.state.dispatcher.has_pending_work(fork.fork_id).await);
+    let blocked = archive_project(&env.state, project_id, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&blocked), error_code::AGENT_BUSY);
+    assert!(sync.acknowledge(
+        request.request_id,
+        SyncAck::LocalForkReady {
+            project_id,
+            fork_id: fork.fork_id,
+            send_id,
+            listening_agents: vec![fork.fork_id],
+        }
+    ));
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(result.fork.id, fork.fork_id);
+    assert!(result.outcome.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn desktop_fork_readiness_failure_keeps_the_fork_and_releases_admission() {
+    for times_out in [false, true] {
+        let (env, project_id, source) = forkable_source();
+        let deadline = Duration::from_secs(5);
+        let (env, sync, window, mut requests) = env.with_window(deadline);
+        crate::commands::open_project_impl(&env.state, project_id).unwrap();
+        let send_id = Uuid::now_v7();
+        let state = Arc::clone(&env.state);
+        let home = env.home();
+        let task = tokio::spawn(async move {
+            crate::commands::fork_and_send_impl(
+                &state,
+                crate::commands::DesktopForkSend {
+                    project_id,
+                    archive_revision: 0,
+                    source_agent_id: source,
+                    send_id,
+                    prompt: "first fork message".to_owned(),
+                    attachments: Vec::new(),
+                },
+                &home,
+            )
+            .await
+        });
+        let request = requests.recv().await.unwrap();
+        let fork = request.fork.unwrap();
+        if times_out {
+            tokio::time::advance(deadline).await;
+        } else {
+            assert!(sync.acknowledge(
+                request.request_id,
+                SyncAck::Failed {
+                    message: "fixture could not subscribe".to_owned(),
+                }
+            ));
+        }
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result.fork.id, fork.fork_id);
+        let error = result.outcome.unwrap_err();
+        assert!(
+            error.contains(if times_out {
+                "did not finish loading"
+            } else {
+                "fixture could not subscribe"
+            }),
+            "{error}"
+        );
+        assert!(
+            window
+                .names()
+                .iter()
+                .any(|event| event == "desktop_roster_changed")
+        );
+        assert!(
+            roster(&env, project_id)
+                .iter()
+                .any(|agent| agent.id == fork.fork_id)
+        );
+        assert!(!env.state.dispatcher.has_pending_work(fork.fork_id).await);
+        assert!(
+            archive_project(&env.state, project_id, &CancellationToken::new())
+                .await
+                .unwrap()
+                .changed
+        );
+    }
+}
+
+#[tokio::test]
+async fn archived_desktop_project_refuses_attach_compaction_and_fresh_context_report() {
+    let (env, project_id, agent_id) = compactable_agent();
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    let home = env.home();
+    let session = roster(&env, project_id)[0]
+        .session_locator
+        .as_ref()
+        .unwrap()
+        .as_uuid()
+        .unwrap();
+    let journal = std::fs::read(env.journal_path(project_id)).ok();
+    archive_project(&env.state, project_id, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let attach = crate::commands::attach_agent_in_project_impl(
+        &env.state,
+        project_id,
+        "attached",
+        switchboard_core::HarnessKind::ClaudeCode,
+        &session.to_string(),
+        &home,
+    )
+    .unwrap_err();
+    let compact = crate::commands::compact_agent_impl(&env.state, agent_id, Uuid::now_v7(), &home)
+        .await
+        .unwrap_err();
+    let report =
+        crate::commands::context_report_agent_impl(&env.state, agent_id, Uuid::now_v7(), &home)
+            .await
+            .unwrap_err();
+    for error in [&attach, &compact, &report] {
+        assert_eq!(error_code(error), error_code::PROJECT_ARCHIVED);
+    }
+    assert_eq!(roster(&env, project_id).len(), 1);
+    assert_eq!(std::fs::read(env.journal_path(project_id)).ok(), journal);
+    assert!(!env.state.dispatcher.has_pending_work(agent_id).await);
+}
+
+#[tokio::test]
+async fn desktop_batch_reports_and_stops_an_idle_sibling_while_a_fork_waits() {
+    let (env, project_id, source) = forkable_source();
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    let sibling = env.agent(project_id, "sibling");
+    let fork =
+        crate::commands::fork_agent_impl(&env.state, source, &env.home(), &env.state.codex_binary)
+            .await
+            .unwrap();
+    let parent_gate = Arc::new(Notify::new());
+    let parent_send = send_from_the_window(
+        &env,
+        project_id,
+        source,
+        "parent",
+        Script::reply("parent done").holding_dispatch(&parent_gate),
+    )
+    .await;
+    await_journaled(&env, project_id, parent_send, source).await;
+    let sibling_gate = Arc::new(Notify::new());
+    env.adapter
+        .push_for(sibling, Script::parked("sibling running", &sibling_gate));
+    let send_id = Uuid::now_v7();
+    let (results, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let state = Arc::clone(&env.state);
+    let home = env.home();
+    let submit = tokio::spawn(async move {
+        crate::commands::submit_desktop_send(
+            &state,
+            &crate::commands::DesktopSend {
+                project_id,
+                archive_revision: 0,
+                send_id,
+                recipients: vec![fork.id, sibling],
+                prompt: "batch".to_owned(),
+                attachments: Vec::new(),
+            },
+            &home,
+            |result| {
+                let _ = results.send(result);
+            },
+        )
+        .await
+    });
+    let receipt = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.agent_id, sibling);
+    assert!(receipt.outcome.is_ok());
+    assert!(!submit.is_finished());
+    await_turn_running(&env.state, sibling).await;
+    crate::commands::cancel_send_impl(&env.state, send_id, &[sibling]);
+    let reply = wait_done(&env, project_id, send_id).await;
+    assert_eq!(reply.recipients[0].status, SendStatus::Cancelled);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        archive_project(&env.state, project_id, &CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error_code(&refused), error_code::AGENT_BUSY);
+    parent_gate.notify_one();
+    submit.await.unwrap().unwrap();
+    assert_eq!(received.recv().await.unwrap().agent_id, fork.id);
+}
+
 fn fork_request(
     project_id: ProjectId,
     agent_id: AgentId,
@@ -6675,7 +7231,8 @@ async fn a_fork_of_an_idle_source_sends_and_holds_the_sources_turns_and_the_repl
         *lock(&env.sync.forks_carried),
         vec![SyncFork {
             fork_id: fork.id,
-            source_agent_id: source
+            source_agent_id: source,
+            local_send_id: None,
         }],
         "the readiness request carried the fork"
     );
@@ -6830,6 +7387,18 @@ async fn a_message_refused_after_creation_and_repeated_with_the_same_key_sends_o
     );
     assert_eq!(roster(&env, project_id).len(), 2);
 
+    let cancel = CancellationToken::new();
+    archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap();
+    let archived = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&archived), error_code::PROJECT_ARCHIVED);
+    assert_eq!(roster(&env, project_id).len(), 2);
+    assert!(lock(&env.adapter.prompts).is_empty());
+    unarchive_project(&env.state, project_id).unwrap();
+
     *lock(&env.sync.hearing) = Hearing::Everyone;
     let resent = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
         .await
@@ -6842,6 +7411,9 @@ async fn a_message_refused_after_creation_and_repeated_with_the_same_key_sends_o
     assert_eq!(lock(&env.adapter.prompts).len(), 1);
 
     // The message went out: a further repeat returns its receipt.
+    archive_project(&env.state, project_id, &cancel)
+        .await
+        .unwrap();
     let again = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
         .await
         .unwrap();

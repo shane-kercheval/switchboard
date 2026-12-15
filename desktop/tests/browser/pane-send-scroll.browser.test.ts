@@ -1,11 +1,14 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { page } from "vitest/browser";
 
+import { mockGroupedSend, SendResultChannel } from "../desktopSendMock";
+
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => vi.fn()) }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string) => {
+  Channel: SendResultChannel,
+  invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     if (cmd === "list_prompts" || cmd === "list_workflows") return [];
-    if (cmd === "send_message") return "message-id";
+    if (cmd === "send_message") return await mockGroupedSend(async () => "message-id", args);
     return null;
   }),
   convertFileSrc: (p: string) => `asset://localhost/${p}`,

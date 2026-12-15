@@ -1,14 +1,8 @@
-//! User-global workspace **view-state** — which projects the user has
-//! archived.
+//! The archived project flags for this install.
 //!
-//! That is the only thing that lives here. It is a presentation choice with no
-//! on-disk counterpart in the project itself, which is why it is user-global
-//! rather than stored beside the data.
-//!
-//! **Nothing here is load-bearing, and that is what makes best-effort loading
-//! safe.** The store's `projects.jsonl` is the record of what exists; a missing
-//! or corrupt `workspace.yaml` costs the user their archived choices, never a
-//! project.
+//! The host uses the flags to decide which projects can start work. The store's
+//! `projects.jsonl` records what exists, so a missing or corrupt `workspace.yaml`
+//! costs the user their archived choices.
 //!
 //! This file used to also carry the ordered list of working directories (and,
 //! before that, a cached copy of each directory's projects). Both are gone: the
@@ -27,12 +21,9 @@ use crate::error::AppError;
 /// The archived set, as `workspace.yaml` persists it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Workspace {
-    /// Projects the user has archived (hidden from the default view). This is
-    /// **user-global view-state**, not on-disk project state: it lives here so
-    /// archive works even when a project's directory is offline, and so it never
-    /// touches the project's own files. `BTreeSet` keeps `workspace.yaml`
-    /// deterministically ordered. `#[serde(default)]` so an older file without
-    /// the field loads as "nothing archived" — no migration.
+    /// Project IDs whose archive flag gates work admission, including projects
+    /// with offline directories. A `BTreeSet` keeps the saved list ordered.
+    /// Files that predate this field load with an empty set.
     #[serde(default)]
     archived: BTreeSet<ProjectId>,
 }

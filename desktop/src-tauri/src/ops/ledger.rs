@@ -1223,6 +1223,25 @@ impl SendLedger {
         self.bump();
     }
 
+    /// Settle this attempt without moving the key away from its fork.
+    pub(super) fn refuse_fork_attempt(&self, send_id: SendId, error: &Arc<AppError>) {
+        let mut inner = lock(&self.inner);
+        if let Some(entry) = inner.sends.get_mut(&send_id) {
+            entry.settled = true;
+            entry.result.send_replace(Some(Err(Arc::clone(error))));
+        }
+        for claim in inner
+            .claims
+            .values()
+            .filter(|claim| claim.send_id == send_id)
+        {
+            claim.result.send_replace(Some(Err(Arc::clone(error))));
+        }
+        prune(&mut inner, Utc::now());
+        drop(inner);
+        self.bump();
+    }
+
     // --- queries -----------------------------------------------------------
 
     #[must_use]

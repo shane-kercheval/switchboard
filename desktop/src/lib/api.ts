@@ -1,7 +1,7 @@
 // Thin wrapper around Tauri's `invoke` for type safety. Each function maps
 // 1:1 onto a `#[tauri::command]` in `desktop/src-tauri/src/lib.rs`.
 
-import { invoke } from "@tauri-apps/api/core";
+import * as tauriCore from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentSessionFingerprint,
@@ -55,6 +55,8 @@ import type {
   UpdateInstallErrorKind,
   UpdateSnapshot,
 } from "./types";
+
+const { invoke } = tauriCore;
 
 export class ActivationFailureError extends Error {
   readonly type: ActivationFailureKind;
@@ -188,6 +190,14 @@ export async function pickDirectory(path: string): Promise<DirectoryInfo> {
 // `last_activity`).
 export async function listProjects(): Promise<ProjectListing[]> {
   return await invoke<ProjectListing[]>("list_projects");
+}
+
+export type ArchivedProjectActivity = { busy_agents: AgentId[]; run_id: string | null };
+
+export async function archivedProjectActivity(
+  projectId: ProjectId,
+): Promise<ArchivedProjectActivity> {
+  return await invoke("archived_project_activity", { projectId });
 }
 
 // Whether user-global view-state (`workspace.yaml`) persists this session.
@@ -598,19 +608,42 @@ export async function searchProjectFiles(
   return await invoke<string[]>("search_project_files", { projectId, query, limit });
 }
 
-// Returns the accepted-send receipt (`message_id`), NOT the turn_id. The
-// turn's real `turn_id` arrives later on the correlated `turn_start` event
-// (matched by `message_id`); a failure before the turn starts arrives as a
-// `message_failed` event keyed by the same `message_id`. `sendId` is minted
-// once per Send and passed on every per-recipient call so a fan-out's turns
-// share it.
+export type DispatchOutcome = { Ok: MessageId } | { Err: string };
+
+export type DesktopSendResult = { agent_id: AgentId; outcome: DispatchOutcome };
+
+export type ProjectSubmission = { projectId: ProjectId; archiveRevision: number };
+
 export async function sendMessage(
-  agentId: string,
+  target: ProjectSubmission,
+  recipients: AgentId[],
   prompt: string,
   sendId: SendId,
-  attachments: Attachment[] = [],
-): Promise<MessageId> {
-  return await invoke<MessageId>("send_message", { agentId, prompt, attachments, sendId });
+  attachments: Attachment[],
+  onResult: (result: DesktopSendResult) => void,
+): Promise<void> {
+  const results = new tauriCore.Channel<DesktopSendResult>(onResult);
+  await invoke("send_message", {
+    request: {
+      project_id: target.projectId,
+      archive_revision: target.archiveRevision,
+      send_id: sendId,
+      recipients,
+      prompt,
+      attachments,
+    },
+    results,
+  });
+}
+
+export async function forkAndSend(
+  target: ProjectSubmission,
+  sourceAgentId: AgentId,
+  sendId: SendId,
+  prompt: string,
+  attachments: Attachment[],
+): Promise<{ fork: AgentRecord; outcome: DispatchOutcome }> {
+  return await invoke("fork_and_send", { ...target, sourceAgentId, sendId, prompt, attachments });
 }
 
 // Copy a dropped file into the project's attachments dir, returning its staged
@@ -682,9 +715,9 @@ export async function forwardMessage(
   body: string,
   sources: ForwardSourceRef[],
   forwardId: string,
-  projectId: ProjectId,
+  target: ProjectSubmission,
 ): Promise<ForwardOutcome> {
-  return await invoke<ForwardOutcome>("forward_message", { body, sources, forwardId, projectId });
+  return await invoke<ForwardOutcome>("forward_message", { body, sources, forwardId, ...target });
 }
 
 // One prompt argument being forwarded into: its name, the (pane-expanded) source
@@ -711,7 +744,7 @@ export async function forwardPrompt(
   appendedText: string,
   appendedSources: ForwardSourceRef[],
   forwardId: string,
-  projectId: ProjectId,
+  target: ProjectSubmission,
 ): Promise<ForwardOutcome> {
   return await invoke<ForwardOutcome>("forward_prompt", {
     provider,
@@ -721,7 +754,7 @@ export async function forwardPrompt(
     appendedText,
     appendedSources,
     forwardId,
-    projectId,
+    ...target,
   });
 }
 
@@ -973,14 +1006,14 @@ export async function validateWorkflowInvocation(
 /// `forwardSources` maps a fillable field name → the (pane-expanded) source refs
 /// whose completed output the backend composes into that field. Empty map = none.
 export async function invokeWorkflow(
-  projectId: ProjectId,
+  target: ProjectSubmission,
   name: string,
   isBuiltin: boolean,
   inputs: Record<string, WorkflowInputValue>,
   forwardSources: Record<string, ForwardSourceRef[]>,
 ): Promise<string> {
   return await invoke<string>("invoke_workflow", {
-    projectId,
+    ...target,
     name,
     isBuiltin,
     inputs,

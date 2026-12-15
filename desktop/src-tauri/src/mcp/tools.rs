@@ -343,7 +343,7 @@ tools! {
          status (busy when an agent has running or queued work or a workflow is running, else \
          idle). Start here: every other tool takes a project_id. Projects the user archived are \
          left out, as the window's project list leaves them out; pass include_archived: true to \
-         list them too. An archived project's id still works in every other tool.";
+         list them too. Archived projects remain readable and stoppable. Call unarchive_project before starting new work.";
     ListAgents = "list_agents" (ProjectArgs) [Read, Look]
         "A project's agents: id, name, harness, model, effort, the quick-choice lists of models \
          and efforts, busy, and context. busy is an observation: the user or a workflow can occupy \
@@ -478,8 +478,8 @@ tools! {
     ArchiveProject = "archive_project" (ProjectArgs) [Additive, SetUp]
         "Archive a project: it moves to the Archived view of the user's project list, and \
          list_projects leaves it out unless include_archived is true. It stops and deletes \
-         nothing: its agents, conversation, and folder stay, and its id still works in every \
-         tool. Refused with agent_busy while the project is busy as list_projects reports it (an \
+         nothing. Its agents and conversation remain readable, and existing work can be stopped. \
+         Starting work requires unarchive_project. Refused with agent_busy while the project is busy as list_projects reports it (an \
          agent has a turn running or queued, or a workflow is running): wait with wait_agent or \
          wait_workflow, or ask the user. Returns the project as list_projects lists it but \
          without status, with changed: false when it was already archived. unarchive_project \
@@ -488,9 +488,9 @@ tools! {
         "Bring an archived project back to the Active view of the user's project list and to \
          list_projects' default listing. Never refused for work running in the project. Returns \
          the project as list_projects lists it but without status, with changed: false when it \
-         was not archived.";
+         was not archived. Call separately before retrying work that returned project_archived.";
     CreateAgent = "create_agent" (CreateAgentArgs) [Additive, SetUp]
-        format!("Add an agent to a project. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
+        format!("Add an agent to a project. An archived project returns project_archived. Call unarchive_project first. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
          inherit Settings. A blank string clears a field, which leaves that choice to the harness. \
          For Antigravity, clearing the model while effort remains returns invalid_argument. \
          Pass a blank effort too, since null inherits Settings. For a known model, the tool refuses \
@@ -535,7 +535,7 @@ tools! {
          workflow in the project. Returns the step that failed and why, which this removes from \
          the window, so read it. Refuses a running or completed run.";
     CompactAgent = "compact_agent" (CompactArgs) [Acts, Act]
-        "Compact an agent's conversation: its harness summarizes the history so far and continues \
+        "Call unarchive_project first if the destination is archived (project_archived). Compact an agent's conversation: its harness summarizes the history so far and continues \
          from the summary, freeing context. Read context from list_agents to decide when: the \
          harness compacts on its own once the context fills, possibly mid-task, so compact between \
          tasks while context is high. Claude Code and Codex agents only (compaction_unsupported \
@@ -548,7 +548,7 @@ tools! {
          instead of queuing a second. The user sees it in Switchboard's window as a compaction \
          row and can cancel it there.";
     ForkAgent = "fork_agent" (ForkArgs) [Acts, Act]
-        "Branch an agent's conversation into a new agent that starts with the source's \
+        "Call unarchive_project first if the destination is archived (project_archived). Branch an agent's conversation into a new agent that starts with the source's \
          conversation so far, and send it a message: for a side question or a rabbit hole that \
          must not disturb the source. The fork is named <source>-fork and is an agent like any \
          other from then on (its id is the agent_id for every later call); the source is \
@@ -570,7 +570,7 @@ tools! {
          agent_busy_elsewhere: wait for that reply, then resend. A fork stays until someone \
          removes it (remove_agent): fork for a reason, not per message.";
     Send = "send" (SendArgs) [Acts, Act]
-        "Send one message to one or more agents of a project, as the user's next message in each \
+        "Call unarchive_project first if the destination is archived (project_archived). Send one message to one or more agents of a project, as the user's next message in each \
          one's conversation. Returns at once with a send_id and each recipient's status at \
          dispatch: accepted, rejected (with a code), or not_dispatched. Then call wait_send until \
          done.\n\
@@ -588,7 +588,7 @@ tools! {
          it there.";
     Forward = "forward" (ForwardArgs) [Acts, Act]
         format!(
-            "Send agents' answers to other agents, composed the way the user's own forwards \
+            "Call unarchive_project first if the destination is archived (project_archived). Send agents' answers to other agents, composed the way the user's own forwards \
              are: your text first, then each source's answer in a labeled block. Sources may be \
              in other projects. Prefer this to copying a reply into send. A source without \
              send_id sends its latest answer: one still mid-turn is waited for, up to \
@@ -611,7 +611,7 @@ tools! {
              {WAIT_HINTS}"
         );
     RunWorkflow = "run_workflow" (RunWorkflowArgs) [Acts, Act]
-        "Start a workflow in a project and return its run_id; then call wait_workflow until \
+        "Call unarchive_project first if the destination is archived (project_archived). Start a workflow in a project and return its run_id; then call wait_workflow until \
          done. Pass inputs as describe_workflow lists them: an agent input takes an agent id, a \
          list input a list. forward_sources fills an input with agents' latest answers. \
          wait_workflow lists every send the run made with its send_id: follow one with wait_send \

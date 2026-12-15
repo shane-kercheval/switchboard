@@ -1460,6 +1460,7 @@ fn register_live_run(
 /// Validate, bind, snapshot, and launch a workflow run on a background task,
 /// returning its `run_id` immediately. The interpreter dispatches every step
 /// backend-side; there is no per-step frontend round-trip.
+#[cfg(test)]
 pub fn invoke_workflow_impl(
     state: &AppState,
     project_id: ProjectId,
@@ -1479,10 +1480,10 @@ pub fn invoke_workflow_impl(
     )
 }
 
-/// What a caller that is not the window asks of an invocation beyond its
-/// inputs.
+/// Admission and preparation details supplied by the invoking surface.
 #[derive(Default)]
 pub struct InvokeOptions {
+    pub archive_revision: Option<u64>,
     /// Agent-typed inputs carry agent **ids** rather than names. They are
     /// converted to names against the very roster the run binds with — never
     /// an earlier read — so a rename and name reuse between two reads cannot
@@ -1508,6 +1509,22 @@ pub fn invoke_workflow_with(
     home_dir: &Path,
     options: &InvokeOptions,
 ) -> Result<Uuid, AppError> {
+    let admission = crate::admission::reserve(state, project_id, options.archive_revision)?;
+    invoke_admitted_workflow(
+        state, &admission, name, is_builtin, inputs, home_dir, options,
+    )
+}
+
+pub(crate) fn invoke_admitted_workflow(
+    state: &AppState,
+    admission: &crate::admission::Reservation<'_>,
+    name: &str,
+    is_builtin: bool,
+    inputs: &BTreeMap<String, InputValue>,
+    home_dir: &Path,
+    options: &InvokeOptions,
+) -> Result<Uuid, AppError> {
+    let project_id = admission.project_id();
     let workflow = snapshot_workflow(state, name, is_builtin)?;
     if workflow.gated_step_kind().is_some() {
         return Err(AppError::WorkflowStepUnsupported);
@@ -1562,7 +1579,6 @@ pub fn invoke_workflow_with(
     let run_id = Uuid::now_v7();
     let run_path = project.run_path(run_id);
     prepare_run_dir(&project)?;
-    let total_steps = workflow.steps.len();
     let workflow_name = workflow.name.clone();
     let cancel = CancellationToken::new();
     let done = Arc::new(tokio::sync::Notify::new());
@@ -1575,7 +1591,7 @@ pub fn invoke_workflow_with(
         run_id,
         project_id,
         workflow_name.clone(),
-        total_steps,
+        workflow.steps.len(),
         Arc::clone(&state.emitter),
         Arc::clone(&state.workflow_runs),
     ));
@@ -1599,7 +1615,7 @@ pub fn invoke_workflow_with(
             project_id,
             workflow: workflow_name.clone(),
             snapshot: RunSnapshot {
-                total_steps,
+                total_steps: workflow.steps.len(),
                 current_step: 0,
             },
             steps: resolved_steps,

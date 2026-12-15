@@ -246,7 +246,9 @@ async fn lists_projects_creates_an_agent_sends_and_waits(lifecycle: Lifecycle) {
     let projects = ok(&client, "list_projects", json!({})).await;
     assert_eq!(uuid(&projects[0]["id"]), project_id);
     assert_eq!(projects[0]["status"], "idle");
-    crate::commands::set_project_archived_impl(&env.state, project_id, true).unwrap();
+    crate::commands::set_project_archived_impl(&env.state, project_id, true)
+        .await
+        .unwrap();
     let projects = ok(&client, "list_projects", json!({})).await;
     assert_eq!(
         projects,
@@ -261,7 +263,9 @@ async fn lists_projects_creates_an_agent_sends_and_waits(lifecycle: Lifecycle) {
     .await;
     assert_eq!(uuid(&projects[0]["id"]), project_id);
     assert_eq!(projects[0]["archived"], true);
-    crate::commands::set_project_archived_impl(&env.state, project_id, false).unwrap();
+    crate::commands::set_project_archived_impl(&env.state, project_id, false)
+        .await
+        .unwrap();
 
     let agent = ok(
         &client,
@@ -636,6 +640,46 @@ async fn a_tool_error_is_a_result_with_a_code_and_a_message() {
 }
 
 #[tokio::test]
+async fn work_start_tools_report_project_not_found_for_an_unknown_project() {
+    let (env, _, agent_id) = unopened_project(TestEnv::new());
+    let project_id = uuid::Uuid::now_v7();
+    let (listener, url) = serve(&env).await;
+    let client = connect(&url, TOKEN).await;
+    for (tool, args) in [
+        (
+            "send",
+            json!({ "project_id": project_id, "recipients": [agent_id], "text": "hello" }),
+        ),
+        (
+            "forward",
+            json!({ "project_id": project_id, "recipients": [agent_id], "sources": [{ "agent_id": agent_id }] }),
+        ),
+        (
+            "create_agent",
+            json!({ "project_id": project_id, "name": "other", "harness": "claude_code" }),
+        ),
+        (
+            "fork_agent",
+            json!({ "project_id": project_id, "agent_id": agent_id, "text": "branch" }),
+        ),
+        (
+            "compact_agent",
+            json!({ "project_id": project_id, "agent_id": agent_id }),
+        ),
+        (
+            "run_workflow",
+            json!({ "project_id": project_id, "name": "test" }),
+        ),
+    ] {
+        let (is_error, body) = call(&client, tool, args).await;
+        assert!(is_error, "{tool}: {body}");
+        assert_eq!(body["code"], "project_not_found", "{tool}: {body}");
+    }
+    client.cancel().await.unwrap();
+    listener.stop().await;
+}
+
+#[tokio::test]
 async fn a_client_is_refused_archiving_a_busy_project_and_archives_and_unarchives_an_idle_one() {
     let (env, project_id, agent_id) = unopened_project(TestEnv::new());
     let gate = Arc::new(Notify::new());
@@ -646,7 +690,7 @@ async fn a_client_is_refused_archiving_a_busy_project_and_archives_and_unarchive
     let receipt = ok(
         &client,
         "send",
-        json!({ "project_id": project_id, "recipients": [agent_id], "text": "work" }),
+        json!({ "project_id": project_id, "recipients": [agent_id], "text": "work", "idempotency_key": "prior-work" }),
     )
     .await;
     await_turn_running(&env.state, agent_id).await;
@@ -661,7 +705,9 @@ async fn a_client_is_refused_archiving_a_busy_project_and_archives_and_unarchive
     assert!(
         body["message"]
             .as_str()
-            .is_some_and(|m| m.contains("wait_agent") && m.contains("wait_workflow")),
+            .is_some_and(|m| m.contains("wait_agent")
+                && m.contains("wait_workflow")
+                && m.contains("ask the user")),
         "{body}"
     );
     let projects = ok(&client, "list_projects", json!({})).await;
@@ -707,6 +753,10 @@ async fn a_client_is_refused_archiving_a_busy_project_and_archives_and_unarchive
     )
     .await;
     assert_eq!(all[0]["archived"], true);
+    assert!(all[0].get("archive_revision").is_none());
+    let request =
+        assert_archived_requests_refused(&env, &client, project_id, agent_id, &receipt["send_id"])
+            .await;
 
     let restored = ok(
         &client,
@@ -716,6 +766,17 @@ async fn a_client_is_refused_archiving_a_busy_project_and_archives_and_unarchive
     .await;
     assert_eq!(restored["archived"], false);
     assert_eq!(restored["changed"], true);
+    let retry = ok(&client, "send", request).await;
+    let reply = ok(
+        &client,
+        "wait_send",
+        json!({ "project_id": project_id, "send_id": retry["send_id"], "timeout_seconds": 5 }),
+    )
+    .await;
+    assert_eq!(
+        reply["recipients"][0]["text"], "ack: after restore",
+        "{reply}"
+    );
     let projects = ok(&client, "list_projects", json!({})).await;
     assert_eq!(
         uuid(&projects[0]["id"]),
@@ -725,6 +786,89 @@ async fn a_client_is_refused_archiving_a_busy_project_and_archives_and_unarchive
 
     client.cancel().await.unwrap();
     listener.stop().await;
+}
+
+async fn assert_archived_requests_refused(
+    env: &TestEnv,
+    client: &RunningService<RoleClient, Recorder>,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    prior_send: &Value,
+) -> Value {
+    let list = ok(client, "list_agents", json!({ "project_id": project_id })).await;
+    assert_eq!(list[0]["id"], agent_id.to_string());
+    let conversation = ok(
+        client,
+        "read_conversation",
+        json!({ "project_id": project_id }),
+    )
+    .await;
+    assert!(conversation.to_string().contains("work"));
+    let previous_receipt = ok(client, "send", json!({
+        "project_id": project_id, "recipients": [agent_id], "text": "work", "idempotency_key": "prior-work"
+    })).await;
+    assert_eq!(&previous_receipt["send_id"], prior_send);
+    let request = json!({ "project_id": project_id, "recipients": [agent_id], "text": "after restore", "idempotency_key": "restore-retry" });
+    let journal = std::fs::read(env.journal_path(project_id)).unwrap();
+    let project_root = env.state.store.project_root(project_id);
+    let entries = |name: &str| {
+        std::fs::read_dir(project_root.join(name))
+            .ok()
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let runs = entries("runs");
+    let attachments = entries("attachments");
+    let attachment = env.store_root.path().join("attachment.txt");
+    std::fs::write(&attachment, "archive fixture").unwrap();
+    for (tool, args) in [
+        ("send", request.clone()),
+        (
+            "send",
+            json!({ "project_id": project_id, "recipients": [agent_id], "text": "attached", "attachments": [attachment] }),
+        ),
+        (
+            "forward",
+            json!({ "project_id": project_id, "recipients": [agent_id], "sources": [{ "agent_id": agent_id }] }),
+        ),
+        (
+            "create_agent",
+            json!({ "project_id": project_id, "name": "other", "harness": "claude_code" }),
+        ),
+        (
+            "fork_agent",
+            json!({ "project_id": project_id, "agent_id": agent_id, "text": "branch" }),
+        ),
+        (
+            "compact_agent",
+            json!({ "project_id": project_id, "agent_id": agent_id }),
+        ),
+        (
+            "run_workflow",
+            json!({ "project_id": project_id, "name": "test", "is_builtin": false }),
+        ),
+    ] {
+        let (is_error, body) = call(client, tool, args).await;
+        assert!(is_error, "{tool}: {body}");
+        assert_eq!(body["code"], "project_archived", "{tool}: {body}");
+        let guide = body["message"].as_str().unwrap();
+        assert!(
+            guide.contains("unarchive_project") && guide.contains(&project_id.to_string()),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(env.journal_path(project_id)).unwrap(),
+        journal
+    );
+    assert_eq!(entries("runs"), runs);
+    assert_eq!(entries("attachments"), attachments);
+    let list = ok(client, "list_agents", json!({ "project_id": project_id })).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    request
 }
 
 /// A raw POST of `body` to the server, as a browser or a misconfigured

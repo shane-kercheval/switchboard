@@ -40,6 +40,16 @@ const generation = new Map<ProjectId, number>();
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
 const ended = new Map<ProjectId, Map<string, WorkflowProgressPayload>>();
 
+export function workflowRunHasEnded(projectId: ProjectId, runId: string): boolean {
+  return ended.get(projectId)?.has(runId) ?? false;
+}
+
+let workflowTerminalHook: ((projectId: ProjectId, runId: string) => void) | undefined;
+
+export function setWorkflowTerminalHook(hook: typeof workflowTerminalHook): void {
+  workflowTerminalHook = hook;
+}
+
 /// The run-list fetch in flight per project: the progress that arrived during
 /// it, replayed over its answer, and whether a caller arrived during it and so
 /// needs one more fetch after it.
@@ -215,6 +225,7 @@ function handleProgress(projectId: ProjectId, payload: WorkflowProgressPayload):
     const seen = ended.get(projectId) ?? new Map<string, WorkflowProgressPayload>();
     seen.set(payload.run_id, payload);
     ended.set(projectId, seen);
+    workflowTerminalHook?.(projectId, payload.run_id);
   }
   fetches.get(projectId)?.events.push(payload);
   const current = workflowRuns[projectId] ?? [];

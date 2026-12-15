@@ -1,3 +1,4 @@
+import { mockGroupedSend, SendResultChannel } from "../../../tests/desktopSendMock";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
@@ -15,7 +16,12 @@ const invokeMock = vi.fn(
   async (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => null,
 );
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args?: Record<string, unknown>) => invokeMock(cmd, args),
+  Channel: SendResultChannel,
+  invoke: (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
+    if (cmd === "send_message" && args?.request !== undefined)
+      return mockGroupedSend(invokeMock, args);
+    return invokeMock(cmd, args);
+  },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => vi.fn()),

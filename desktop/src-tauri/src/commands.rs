@@ -8,6 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use switchboard_core::{
@@ -226,6 +227,24 @@ pub(crate) async fn wait_at_ops_dispatch_seam(state: &AppState) {
 #[cfg(not(test))]
 #[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
 pub(crate) async fn wait_at_ops_dispatch_seam(_state: &AppState) {}
+
+#[cfg(test)]
+pub(crate) async fn wait_at_archive_idle_seam(state: &AppState) {
+    wait_at_seam(test_seam(state, crate::state::TestSeam::ArchiveIdle)).await;
+}
+
+#[cfg(not(test))]
+#[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
+pub(crate) async fn wait_at_archive_idle_seam(_state: &AppState) {}
+
+#[cfg(test)]
+async fn wait_at_workflow_forwards_seam(state: &AppState) {
+    wait_at_seam(test_seam(state, crate::state::TestSeam::WorkflowForwards)).await;
+}
+
+#[cfg(not(test))]
+#[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
+async fn wait_at_workflow_forwards_seam(_state: &AppState) {}
 
 /// Hold a reading of a send the ledger does not hold at its dispatcher
 /// question when a test asks. See [`crate::state::TestSeam::WorkQuestion`].
@@ -659,10 +678,27 @@ pub struct ProjectListing {
     /// under the store root, so unlike the old directory-scoped layout this is
     /// readable even when the working directory isn't.
     pub last_activity: chrono::DateTime<chrono::Utc>,
-    /// Whether the user has archived this project (hidden from the default
-    /// view). User-global view-state from `workspace.yaml`, not on-disk project
-    /// state.
+    /// The install's archive flag from `workspace.yaml`. It governs work
+    /// admission and the project's visibility in the window.
     pub archived: bool,
+    #[serde(skip)]
+    archive_revision: u64,
+}
+
+#[derive(Serialize)]
+pub struct DesktopProjectListing {
+    #[serde(flatten)]
+    project: ProjectListing,
+    archive_revision: u64,
+}
+
+impl From<ProjectListing> for DesktopProjectListing {
+    fn from(project: ProjectListing) -> Self {
+        Self {
+            archive_revision: project.archive_revision,
+            project,
+        }
+    }
 }
 
 /// Read-only inspection: canonicalize the path and list whatever projects the
@@ -779,10 +815,23 @@ fn canonicalize_boundary(path: &str) -> PathBuf {
 /// cached list.
 pub fn list_projects_impl(state: &AppState) -> Result<Vec<ProjectListing>, AppError> {
     let entries = state.store.list_projects()?;
-    let workspace = lock(&state.workspace);
+    let snapshots: Vec<_> = {
+        let admissions = lock(&state.admissions);
+        let workspace = lock(&state.workspace);
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    workspace.is_archived(entry.id),
+                    crate::admission::archive_revision(&admissions, entry.id),
+                )
+            })
+            .collect()
+    };
     Ok(entries
         .into_iter()
-        .map(|entry| ProjectListing {
+        .zip(snapshots)
+        .map(|(entry, (archived, archive_revision))| ProjectListing {
             id: entry.id,
             name: entry.name,
             created_at: entry.created_at,
@@ -791,7 +840,8 @@ pub fn list_projects_impl(state: &AppState) -> Result<Vec<ProjectListing>, AppEr
             last_activity: state
                 .store
                 .project_last_activity(entry.id, entry.created_at),
-            archived: workspace.is_archived(entry.id),
+            archived,
+            archive_revision,
         })
         .collect())
 }
@@ -2117,7 +2167,10 @@ pub fn rename_project_impl(
         entry.name.clone_into(&mut project.config.name);
     }
 
+    let admissions = lock(&state.admissions);
     let archived = lock(&state.workspace).is_archived(entry.id);
+    let archive_revision = crate::admission::archive_revision(&admissions, entry.id);
+    drop(admissions);
     Ok(ProjectListing {
         directory_available: entry.directory.is_dir(),
         directory: entry.directory.to_string_lossy().into_owned(),
@@ -2128,35 +2181,20 @@ pub fn rename_project_impl(
         name: entry.name,
         created_at: entry.created_at,
         archived,
+        archive_revision,
     })
 }
 
-/// Archive or unarchive a project: a user-global *view-state* flip stored in
-/// `workspace.yaml`. Deliberately the lightest of the project ops: it takes only
-/// the workspace locks and touches **no** on-disk project state, **no**
-/// `registry_write`, **no** directory resolution, and **no** dispatcher, so it
-/// works whether the project's directory is loaded, available, or offline, and
-/// never interrupts a running agent. Validates the id against the **store
-/// index**, which lists every project whatever its directory's state, so a bogus
-/// id can't accumulate in the set. Returns whether the archived set changed.
-pub fn set_project_archived_impl(
+pub async fn set_project_archived_impl(
     state: &AppState,
     project_id: ProjectId,
     archived: bool,
 ) -> Result<bool, AppError> {
-    if !state
-        .store
-        .list_projects()?
-        .iter()
-        .any(|entry| entry.id == project_id)
-    {
-        return Err(AppError::ProjectNotLoaded(project_id));
+    if archived {
+        crate::admission::archive(state, project_id, &CancellationToken::new()).await
+    } else {
+        crate::admission::unarchive(state, project_id)
     }
-    let changed = lock(&state.workspace).set_archived(project_id, archived);
-    if changed {
-        persist_workspace(state);
-    }
-    Ok(changed)
 }
 
 pub fn list_message_pins_impl(
@@ -2489,6 +2527,7 @@ pub fn create_agent_in_project_impl(
     harness: HarnessKind,
     selection: AgentSelection,
 ) -> Result<AgentRecord, AppError> {
+    let _admission = crate::admission::reserve(state, project_id, None)?;
     let selection = normalize_agent_selection(selection);
     check_selection_supported(
         harness,
@@ -2508,10 +2547,8 @@ pub fn create_agent_in_project_impl(
     Ok(record)
 }
 
-/// Branch `source_agent_id`'s conversation into a new agent, returning the new
-/// record. The frontend pairs this with an immediate send (the compose box's
-/// Fork) or, for a harness that can fork without a turn, uses it alone (the
-/// agent card's Fork).
+/// Register a branch of `source_agent_id`. The agent card uses this for a
+/// promptless Codex fork. Compose and MCP reserve their first send as well.
 ///
 /// Two lifecycles, one per harness that can fork:
 ///
@@ -2548,8 +2585,86 @@ pub async fn fork_agent_impl(
         home_dir,
         codex_binary,
         fork_path_ready(),
+        None,
     )
     .await
+}
+
+pub(crate) async fn fork_agent_in_project(
+    state: &AppState,
+    admission: &crate::admission::Reservation<'_>,
+    source_agent_id: AgentId,
+    home_dir: &Path,
+) -> Result<AgentRecord, AppError> {
+    fork_agent_with(
+        state,
+        source_agent_id,
+        home_dir,
+        &state.codex_binary,
+        fork_path_ready(),
+        Some(admission),
+    )
+    .await
+}
+
+pub struct DesktopForkSend {
+    pub project_id: ProjectId,
+    pub archive_revision: u64,
+    pub source_agent_id: AgentId,
+    pub send_id: SendId,
+    pub prompt: String,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Serialize)]
+pub struct DesktopForkResult {
+    pub fork: AgentRecord,
+    pub outcome: Result<MessageId, String>,
+}
+
+pub async fn fork_and_send_impl(
+    state: &AppState,
+    request: DesktopForkSend,
+    home_dir: &Path,
+) -> Result<DesktopForkResult, AppError> {
+    let admission =
+        crate::admission::reserve(state, request.project_id, Some(request.archive_revision))?;
+    let fork = fork_agent_in_project(state, &admission, request.source_agent_id, home_dir).await?;
+    let outcome = async {
+        admission.check_recipient(fork.project_id, fork.id)?;
+        let report = state
+            .desktop_sync
+            .ensure_ready(
+                request.project_id,
+                Some(crate::ops::desktop_sync::SyncFork {
+                    source_agent_id: request.source_agent_id,
+                    fork_id: fork.id,
+                    local_send_id: Some(request.send_id),
+                }),
+            )
+            .await?;
+        if !report.hearing.hears(fork.id) {
+            return Err(AppError::DesktopUnavailable { agent_id: fork.id });
+        }
+        dispatch_message_impl(
+            state,
+            &admission,
+            fork.id,
+            &request.prompt,
+            request.attachments,
+            request.send_id,
+            home_dir,
+            OnBusy::Enqueue,
+            SendOptions::default(),
+        )
+        .await
+    }
+    .await
+    .map_err(|error| error.to_string());
+    if outcome.is_err() {
+        state.desktop_sync.roster_changed(fork.project_id);
+    }
+    Ok(DesktopForkResult { fork, outcome })
 }
 
 /// The PATH readiness a fork waits on. In tests the PATH counts as settled:
@@ -2582,11 +2697,19 @@ async fn fork_agent_with(
     home_dir: &Path,
     codex_binary: &Path,
     path_ready: impl std::future::Future<Output = PathSource>,
+    admitted: Option<&crate::admission::Reservation<'_>>,
 ) -> Result<AgentRecord, AppError> {
     // Project, source and lifecycle generation from one instant, so step
     // "re-check before registering" below can tell whether a lifecycle
     // operation ran in between.
     let (project, source, generation) = capture_dispatch_snapshot(state, source_agent_id)?;
+    let project_id = project.id;
+    let _admission = if let Some(admission) = admitted {
+        admission.check_recipient(project_id, source_agent_id)?;
+        None
+    } else {
+        Some(crate::admission::reserve(state, project_id, None)?)
+    };
     let eager = source.harness.supports_fork_without_turn();
     if !eager && !source.harness.supports_session_fork() {
         return Err(CoreError::SessionForkUnsupported {
@@ -3274,6 +3397,7 @@ pub fn attach_agent_in_project_impl(
     existing_session_id: &str,
     home_dir: &Path,
 ) -> Result<AgentRecord, AppError> {
+    let _admission = crate::admission::reserve(state, project_id, None)?;
     let _write = lock(&state.registry_write);
     let project = lock(&state.projects)
         .get(&project_id)
@@ -3855,6 +3979,36 @@ pub async fn stage_attachment_impl(
     project_id: ProjectId,
     source_path: &Path,
 ) -> Result<StagedAttachment, AppError> {
+    stage_attachment_owned(state, project_id, source_path)
+        .await
+        .map(StagedCopy::keep)
+}
+
+pub(crate) struct StagedCopy {
+    pub(crate) file: StagedAttachment,
+    keep: bool,
+}
+
+impl StagedCopy {
+    pub(crate) fn keep(mut self) -> StagedAttachment {
+        self.keep = true;
+        self.file.clone()
+    }
+}
+
+impl Drop for StagedCopy {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.file.path);
+        }
+    }
+}
+
+pub(crate) async fn stage_attachment_owned(
+    state: &AppState,
+    project_id: ProjectId,
+    source_path: &Path,
+) -> Result<StagedCopy, AppError> {
     let project = match lock(&state.projects).get(&project_id).cloned() {
         Some(loaded) => loaded,
         None => open_project_from_store(state, project_id)?,
@@ -3869,6 +4023,7 @@ pub async fn stage_attachment_impl(
     tokio::task::spawn_blocking(move || {
         wait_at_blocking_seam(seam);
         stage_attachment_io(&attachments_dir, &source_path)
+            .map(|file| StagedCopy { file, keep: false })
     })
     .await
     .map_err(|join_err| AppError::AttachmentStage {
@@ -3938,6 +4093,7 @@ pub(crate) fn adapter_for(
     }
 }
 
+#[cfg(test)]
 pub async fn send_message_impl(
     state: &AppState,
     agent_id: AgentId,
@@ -3946,8 +4102,12 @@ pub async fn send_message_impl(
     send_id: SendId,
     home_dir: &Path,
 ) -> Result<MessageId, AppError> {
+    let (_, agent, _) = capture_dispatch_snapshot(state, agent_id)?;
+    let project_id = agent.project_id;
+    let admission = crate::admission::reserve(state, project_id, None)?;
     dispatch_message_impl(
         state,
+        &admission,
         agent_id,
         prompt,
         attachments,
@@ -3959,14 +4119,73 @@ pub async fn send_message_impl(
     .await
 }
 
+#[derive(Deserialize)]
+pub struct DesktopSend {
+    pub project_id: ProjectId,
+    pub archive_revision: u64,
+    pub send_id: SendId,
+    pub recipients: Vec<AgentId>,
+    pub prompt: String,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct DesktopSendResult {
+    pub agent_id: AgentId,
+    pub outcome: Result<MessageId, String>,
+}
+
+pub async fn submit_desktop_send(
+    state: &AppState,
+    request: &DesktopSend,
+    home_dir: &Path,
+    mut report: impl FnMut(DesktopSendResult) + Send,
+) -> Result<(), AppError> {
+    let mut seen = HashSet::new();
+    if request.recipients.is_empty() || request.recipients.iter().any(|id| !seen.insert(*id)) {
+        return Err(AppError::InvalidArgument(
+            "Specify at least one recipient, each only once.".to_owned(),
+        ));
+    }
+    let admission =
+        crate::admission::reserve(state, request.project_id, Some(request.archive_revision))?;
+    let admission = &admission;
+    let mut pending: FuturesUnordered<_> = request
+        .recipients
+        .iter()
+        .copied()
+        .map(|agent_id| async move {
+            let outcome = dispatch_message_impl(
+                state,
+                admission,
+                agent_id,
+                &request.prompt,
+                request.attachments.clone(),
+                request.send_id,
+                home_dir,
+                OnBusy::Enqueue,
+                SendOptions::default(),
+            )
+            .await
+            .map_err(|error| error.to_string());
+            DesktopSendResult { agent_id, outcome }
+        })
+        .collect();
+    while let Some(result) = pending.next().await {
+        report(result);
+    }
+    Ok(())
+}
+
 /// [`send_message_impl`] with the caller choosing the busy policy and the
 /// dispatcher's [`SendOptions`]. The compose bar keeps `send_message_impl`'s
 /// queue-and-mint defaults; the `ops` layer passes `FailFast` under `refuse`,
 /// a ledger-registered `message_id`, and a live user message. Under
 /// `FailFast` a busy agent is [`AppError::AgentBusy`] with nothing enqueued.
 #[allow(clippy::too_many_arguments)]
-pub async fn dispatch_message_impl(
+pub(crate) async fn dispatch_message_impl(
     state: &AppState,
+    admission: &crate::admission::Reservation<'_>,
     agent_id: AgentId,
     prompt: &str,
     attachments: Vec<Attachment>,
@@ -3980,6 +4199,7 @@ pub async fn dispatch_message_impl(
     // operation, and the generation then validates itself.
     let (project, agent, generation) = capture_dispatch_snapshot(state, agent_id)?;
     let project_id = project.id;
+    admission.check_recipient(project_id, agent_id)?;
     // Authoritative mid-turn fork gate. **Dispatch entry points are enumerated,
     // not assumed**: this function and the workflow step dispatch (via
     // `DispatchFactoryProvider::preflight`) are the two places a turn starts, and
@@ -4086,6 +4306,9 @@ pub async fn compact_agent_impl(
     send_id: SendId,
     home_dir: &Path,
 ) -> Result<MessageId, AppError> {
+    let (_, agent, _) = capture_dispatch_snapshot(state, agent_id)?;
+    let project_id = agent.project_id;
+    let _admission = crate::admission::reserve(state, project_id, None)?;
     compact_agent_with_impl(
         state,
         agent_id,
@@ -4192,6 +4415,7 @@ pub async fn context_report_agent_impl(
 ) -> Result<MessageId, AppError> {
     let (project, agent, generation) = capture_dispatch_snapshot(state, agent_id)?;
     let project_id = project.id;
+    let _admission = crate::admission::reserve(state, project_id, None)?;
     if !agent.harness.supports_context_report() {
         return Err(AppError::ContextReportUnsupported {
             harness: agent.harness,
@@ -4686,6 +4910,7 @@ pub(crate) async fn resolve_workflow_forwards(
     // One journal read per distinct owning project across every field's sources
     // — see [`SourceJournals`] for why a single shared journal is wrong here.
     let journals = SourceJournals::read(state, forward_sources.values().flatten().copied())?;
+    wait_at_workflow_forwards_seam(state).await;
 
     let mut resolved = std::collections::BTreeMap::new();
     for (field, sources) in forward_sources {
@@ -9137,7 +9362,7 @@ mod tests {
         let source_id = seed_codex_source(&state, home.path(), "cx");
         let shim = codex_fork_shim(home.path(), home.path(), "");
 
-        let fork = fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        let fork = fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect("forking an idle Codex agent with a session should succeed");
 
@@ -9192,7 +9417,7 @@ mod tests {
             &format!("printf '%s\\n' \"$@\" > '{}'", argv_path.display()),
         );
 
-        fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect("forking an idle Codex agent with a session should succeed");
 
@@ -9249,7 +9474,7 @@ mod tests {
             version_answer,
             &format!("printf '%s\\n' \"$@\" > '{}'", argv_path.display()),
         );
-        fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect("forking an idle Codex agent with a session should succeed");
         std::fs::read_to_string(&argv_path)
@@ -9323,7 +9548,7 @@ mod tests {
         );
         let before = lock(&state.agents_by_id).len();
 
-        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect_err("a fork Codex didn't create must not be registered");
 
@@ -9353,7 +9578,7 @@ mod tests {
         std::fs::remove_dir_all(home.path().join(".codex")).unwrap();
         let shim = codex_fork_shim(home.path(), home.path(), "");
 
-        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect_err("a source with no rollout has nothing to fork");
 
@@ -9396,7 +9621,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect_err("a locked parent must not be forked");
 
@@ -9425,6 +9650,7 @@ mod tests {
             home.path(),
             Path::new("switchboard-test-codex-not-on-any-path"),
             path_settled(),
+            None,
         )
         .await
         .expect_err("a fork with no Codex to run must fail");
@@ -9468,7 +9694,7 @@ mod tests {
         let forking = tokio::spawn({
             let state = Arc::clone(&state);
             let home = home.path().to_owned();
-            async move { fork_agent_with(&state, source_id, &home, &shim, path_settled()).await }
+            async move { fork_agent_with(&state, source_id, &home, &shim, path_settled(), None).await }
         });
         for _ in 0..250 {
             if entered.exists() {
@@ -9540,7 +9766,7 @@ mod tests {
         let forking = tokio::spawn({
             let state = Arc::clone(&state);
             let home = home.path().to_owned();
-            async move { fork_agent_with(&state, source_id, &home, &shim, path_ready).await }
+            async move { fork_agent_with(&state, source_id, &home, &shim, path_ready, None).await }
         });
         let reached = tokio::time::timeout(WAIT, waiting.notified()).await;
         let parent_free = crate::session_lock::acquire_session_locks(
@@ -9592,7 +9818,8 @@ mod tests {
         await_turn_running(&state, source_id).await;
         let before = lock(&state.agents_by_id).len();
 
-        let err = fork_agent_with(&state, source_id, home.path(), &shim, path_settled()).await;
+        let err =
+            fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None).await;
         gate.notify_waiters();
 
         assert!(
@@ -9620,7 +9847,17 @@ mod tests {
         tokio::pin!(entered);
         let forking = tokio::spawn({
             let state = Arc::clone(&state);
-            async move { fork_agent_with(&state, source_id, &home, &codex_binary, path_settled()).await }
+            async move {
+                fork_agent_with(
+                    &state,
+                    source_id,
+                    &home,
+                    &codex_binary,
+                    path_settled(),
+                    None,
+                )
+                .await
+            }
         });
         let reached = tokio::time::timeout(WAIT, entered).await;
         let deleted = delete_project_impl(&state, project_id).await;
@@ -9709,7 +9946,7 @@ mod tests {
         set_active_project_impl(&state, other.id).unwrap();
         let shim = codex_fork_shim(home.path(), home.path(), "");
 
-        let fork = fork_agent_with(&state, source_id, home.path(), &shim, path_settled())
+        let fork = fork_agent_with(&state, source_id, home.path(), &shim, path_settled(), None)
             .await
             .expect("forking an agent outside the active project must work");
 
@@ -18139,10 +18376,14 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         let archived_of = |s: &AppState| list_projects_impl(s).unwrap()[0].archived;
         assert!(!archived_of(&state), "new projects start un-archived");
 
-        set_project_archived_impl(&state, project.id, true).unwrap();
+        set_project_archived_impl(&state, project.id, true)
+            .await
+            .unwrap();
         assert!(archived_of(&state));
 
-        set_project_archived_impl(&state, project.id, false).unwrap();
+        set_project_archived_impl(&state, project.id, false)
+            .await
+            .unwrap();
         assert!(!archived_of(&state));
     }
 
@@ -18152,14 +18393,26 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         register_test_directory(&state, tmp.path().to_str().unwrap());
         let project = create_project_in_only_dir(&state, "alpha");
 
-        assert!(set_project_archived_impl(&state, project.id, true).unwrap());
         assert!(
-            !set_project_archived_impl(&state, project.id, true).unwrap(),
+            set_project_archived_impl(&state, project.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !set_project_archived_impl(&state, project.id, true)
+                .await
+                .unwrap(),
             "archiving an archived project changes nothing"
         );
-        assert!(set_project_archived_impl(&state, project.id, false).unwrap());
         assert!(
-            !set_project_archived_impl(&state, project.id, false).unwrap(),
+            set_project_archived_impl(&state, project.id, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !set_project_archived_impl(&state, project.id, false)
+                .await
+                .unwrap(),
             "unarchiving an active project changes nothing"
         );
     }
@@ -18170,8 +18423,10 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         register_test_directory(&state, tmp.path().to_str().unwrap());
         create_project_in_only_dir(&state, "alpha");
 
-        let err = set_project_archived_impl(&state, Uuid::now_v7(), true).unwrap_err();
-        assert!(matches!(err, AppError::ProjectNotLoaded(_)));
+        let err = set_project_archived_impl(&state, Uuid::now_v7(), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Core(CoreError::ProjectNotFound(_))));
     }
 
     #[tokio::test]
@@ -18182,13 +18437,14 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         register_test_directory(&state, tmp.path().to_str().unwrap());
         let project = create_project_in_only_dir(&state, "alpha");
 
-        set_project_archived_impl(&state, project.id, true).unwrap();
+        set_project_archived_impl(&state, project.id, true)
+            .await
+            .unwrap();
         assert!(lock(&state.workspace).is_archived(project.id));
     }
 
     #[tokio::test]
-    async fn set_project_archived_does_not_interrupt_a_running_agent() {
-        // Archive is display-only: it must not cancel/drain an in-flight turn.
+    async fn set_project_archived_refuses_without_interrupting_a_running_agent() {
         let (tmp, state, emitter) =
             fresh_state_with_scenario(switchboard_harness::MockScenario::AwaitCancellation);
         let (agent, project_id) = project_with_agent(&state, &tmp);
@@ -18201,7 +18457,11 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         )
         .await;
 
-        set_project_archived_impl(&state, project_id, true).unwrap();
+        assert!(matches!(
+            set_project_archived_impl(&state, project_id, true).await,
+            Err(AppError::ArchiveProjectBusy { .. })
+        ));
+        assert!(!lock(&state.workspace).is_archived(project_id));
 
         // The turn is untouched: no cancellation terminal, still parked.
         let channel = format!("agent:{}", agent.id);
@@ -19995,7 +20255,9 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         let state = state.with_workspace(ws_path.clone());
         register_test_directory(&state, tmp.path().to_str().unwrap());
         let project = create_project_in_only_dir(&state, "alpha");
-        set_project_archived_impl(&state, project.id, true).unwrap();
+        set_project_archived_impl(&state, project.id, true)
+            .await
+            .unwrap();
         let first_mtime = std::fs::metadata(&ws_path).unwrap().modified().unwrap();
 
         list_projects_impl(&state).unwrap();

@@ -78,6 +78,8 @@ impl Hearing {
 pub struct SyncFork {
     pub fork_id: AgentId,
     pub source_agent_id: AgentId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_send_id: Option<switchboard_core::SendId>,
 }
 
 /// What the window reports once a project is ready for a turn.
@@ -146,6 +148,12 @@ pub enum SyncAck {
     /// Nothing is loading and every subscription has settled; these are the
     /// agents whose events the window is listening to.
     Ready { listening_agents: Vec<AgentId> },
+    LocalForkReady {
+        project_id: ProjectId,
+        fork_id: AgentId,
+        send_id: switchboard_core::SendId,
+        listening_agents: Vec<AgentId>,
+    },
     /// The window's open or roster read failed.
     Failed { message: String },
 }
@@ -214,7 +222,29 @@ impl WindowSync {
     /// Deliver the window's answer to a pending request. Returns whether a
     /// request was waiting for it; one that is no longer pending is ignored.
     pub fn acknowledge(&self, request_id: Uuid, ack: SyncAck) -> bool {
-        let waiter = lock(&self.pending).remove(&request_id);
+        let waiter = {
+            let mut pending = lock(&self.pending);
+            let Some(waiting) = pending.get(&request_id) else {
+                return false;
+            };
+            let local_fork = waiting
+                .fork
+                .and_then(|fork| fork.local_send_id.map(|id| (fork.fork_id, id)));
+            let matches = match &ack {
+                SyncAck::LocalForkReady {
+                    project_id,
+                    fork_id,
+                    send_id,
+                    ..
+                } => waiting.project_id == *project_id && local_fork == Some((*fork_id, *send_id)),
+                SyncAck::Ready { .. } => local_fork.is_none(),
+                SyncAck::Failed { .. } => true,
+            };
+            if !matches {
+                return false;
+            }
+            pending.remove(&request_id)
+        };
         // The waiter may also have been dropped between the removal and this
         // send; that is the same late acknowledgement, and also ignored.
         if let Some(waiting) = waiter
@@ -292,7 +322,12 @@ impl DesktopSync for WindowSync {
         let answer = tokio::time::timeout(self.deadline, rx).await;
         let elapsed_ms = started.elapsed().as_millis();
         match answer {
-            Ok(Ok(SyncAck::Ready { listening_agents })) => {
+            Ok(Ok(
+                SyncAck::Ready { listening_agents }
+                | SyncAck::LocalForkReady {
+                    listening_agents, ..
+                },
+            )) => {
                 tracing::info!(%project_id, elapsed_ms, listening = listening_agents.len(), "window ready for a turn");
                 Ok(ReadyReport {
                     hearing: Hearing::Only(listening_agents),

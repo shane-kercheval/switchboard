@@ -3,6 +3,7 @@
 //! at startup. Business logic lives in `commands` and `state`; this file
 //! is the Tauri wiring layer.
 
+mod admission;
 #[cfg(test)]
 mod antigravity_models;
 mod commands;
@@ -369,36 +370,36 @@ fn handle_macos_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
 }
 use crate::commands::{
     AUTOCREATE_PATH_WAIT, AgentSessionFingerprint, AgentSessionInfo, DirectoryInfo, ForwardArg,
-    ForwardOutcome, HarnessInstallStatus, ProjectListing, RepoListing, SessionFileForEditor,
-    StagedAttachment, WorkspaceStatus, add_mcp_provider_impl, add_tracked_repo_impl,
-    agent_session_info_impl, attach_agent_impl, branch_comparison_file_diff_impl,
-    branch_comparison_impl, cancel_agent_impl, cancel_forward_impl, cancel_send_impl,
-    cancel_turn_impl, change_agent_selection_impl, changed_files_impl, check_antigravity_auth_impl,
-    check_antigravity_binary_impl, check_claude_auth_impl, check_claude_binary_impl,
-    check_codex_auth_impl, check_codex_binary_impl, commit_changed_files_impl,
-    commit_file_diff_impl, commit_ranges_impl, compact_agent_impl, context_report_agent_impl,
-    copy_builtin_prompt_impl, create_agent_impl, create_project_impl, delete_project_impl,
-    editor_open_argv, existing_attachment_paths_impl, fetch_repo_impl, file_diff_impl,
-    fork_agent_impl, forward_message_impl, forward_prompt_impl, get_harness_usage_impl,
-    get_preferences_impl, get_prompt_source_impl, harness_adapter_for, install_status_for_adapter,
-    list_agents_impl, list_mcp_providers_impl, list_message_pins_impl, list_projects_impl,
-    list_prompts_impl, list_tracked_repos_from_inputs, load_project_conversation_impl,
-    migrate_message_pin_impl, open_branch_comparison_file_difftool_impl,
-    open_commit_file_difftool_impl, open_project_impl, open_worktree_file_difftool_impl,
-    parse_uuid, pick_directory_impl, project_session_fingerprints_impl,
-    read_codex_account_usage_impl, read_tracked_repo_from_inputs, recheck_harness_installs_impl,
-    reclaim_project_attachments_impl, remove_agent_impl, remove_mcp_provider_impl,
-    remove_message_pins_impl, remove_queued_message_impl, remove_tracked_repo_impl,
-    rename_agent_impl, rename_project_impl, render_prompt_impl, reorder_agents_impl,
-    resolve_saved_prompt_fresh_impl, resolve_saved_prompt_impl, resume_agent_in_terminal_impl,
-    reveal_in_finder_argv, search_project_files_in_root, search_project_files_root_impl,
-    send_message_impl, session_file_for_editor, set_active_project_impl, set_harness_usage_impl,
-    set_message_pin_impl, set_preferences_impl, set_project_archived_impl,
-    set_project_directory_impl, set_visible_project_impl, sign_in_mcp_provider_impl,
-    sign_out_mcp_provider_impl, spawn_prompt_resolution_change_notifications,
-    stage_attachment_impl, stage_pasted_text_impl, sync_prompts_and_notify, terminal_open_argv,
-    test_mcp_connection_impl, test_saved_mcp_provider_impl, tracked_repos_inputs, tracked_roots,
-    validate_external_url, workspace_status_impl,
+    ForwardOutcome, HarnessInstallStatus, RepoListing, SessionFileForEditor, StagedAttachment,
+    WorkspaceStatus, add_mcp_provider_impl, add_tracked_repo_impl, agent_session_info_impl,
+    attach_agent_impl, branch_comparison_file_diff_impl, branch_comparison_impl, cancel_agent_impl,
+    cancel_forward_impl, cancel_send_impl, cancel_turn_impl, change_agent_selection_impl,
+    changed_files_impl, check_antigravity_auth_impl, check_antigravity_binary_impl,
+    check_claude_auth_impl, check_claude_binary_impl, check_codex_auth_impl,
+    check_codex_binary_impl, commit_changed_files_impl, commit_file_diff_impl, commit_ranges_impl,
+    compact_agent_impl, context_report_agent_impl, copy_builtin_prompt_impl, create_agent_impl,
+    create_project_impl, delete_project_impl, editor_open_argv, existing_attachment_paths_impl,
+    fetch_repo_impl, file_diff_impl, fork_agent_impl, forward_message_impl, forward_prompt_impl,
+    get_harness_usage_impl, get_preferences_impl, get_prompt_source_impl, harness_adapter_for,
+    install_status_for_adapter, list_agents_impl, list_mcp_providers_impl, list_message_pins_impl,
+    list_projects_impl, list_prompts_impl, list_tracked_repos_from_inputs,
+    load_project_conversation_impl, migrate_message_pin_impl,
+    open_branch_comparison_file_difftool_impl, open_commit_file_difftool_impl, open_project_impl,
+    open_worktree_file_difftool_impl, parse_uuid, pick_directory_impl,
+    project_session_fingerprints_impl, read_codex_account_usage_impl,
+    read_tracked_repo_from_inputs, recheck_harness_installs_impl, reclaim_project_attachments_impl,
+    remove_agent_impl, remove_mcp_provider_impl, remove_message_pins_impl,
+    remove_queued_message_impl, remove_tracked_repo_impl, rename_agent_impl, rename_project_impl,
+    render_prompt_impl, reorder_agents_impl, resolve_saved_prompt_fresh_impl,
+    resolve_saved_prompt_impl, resume_agent_in_terminal_impl, reveal_in_finder_argv,
+    search_project_files_in_root, search_project_files_root_impl, session_file_for_editor,
+    set_active_project_impl, set_harness_usage_impl, set_message_pin_impl, set_preferences_impl,
+    set_project_archived_impl, set_project_directory_impl, set_visible_project_impl,
+    sign_in_mcp_provider_impl, sign_out_mcp_provider_impl,
+    spawn_prompt_resolution_change_notifications, stage_attachment_impl, stage_pasted_text_impl,
+    sync_prompts_and_notify, terminal_open_argv, test_mcp_connection_impl,
+    test_saved_mcp_provider_impl, tracked_repos_inputs, tracked_roots, validate_external_url,
+    workspace_status_impl,
 };
 use crate::error::AppError;
 use crate::harness_usage::HarnessUsage;
@@ -407,8 +408,8 @@ use crate::state::AppState;
 use crate::workflow_commands::{
     WorkflowFormDescriptor, WorkflowListing, WorkflowRunInfo, abandon_workflow_run_impl,
     cancel_workflow_run_impl, copy_builtin_workflow_impl, describe_workflow_form_cache_only_impl,
-    describe_workflow_form_fresh_impl, invoke_workflow_impl, list_workflow_runs_impl,
-    list_workflows_impl, user_workflows_dir, validate_workflow_invocation_impl,
+    describe_workflow_form_fresh_impl, list_workflow_runs_impl, list_workflows_impl,
+    user_workflows_dir, validate_workflow_invocation_impl,
 };
 
 use switchboard_core::{
@@ -614,8 +615,20 @@ async fn set_project_directory(
 }
 
 #[tauri::command]
-async fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectListing>, String> {
-    list_projects_impl(state.inner()).map_err(|e| e.to_string())
+async fn list_projects(
+    state: State<'_, AppState>,
+) -> Result<Vec<commands::DesktopProjectListing>, String> {
+    list_projects_impl(state.inner())
+        .map(|rows| rows.into_iter().map(Into::into).collect())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn archived_project_activity(
+    state: State<'_, AppState>,
+    project_id: ProjectId,
+) -> Result<ops::read::ArchivedProjectActivity, String> {
+    Ok(ops::read::archived_project_activity(state.inner(), project_id).await)
 }
 
 #[tauri::command]
@@ -1079,9 +1092,11 @@ async fn rename_project(
     state: State<'_, AppState>,
     project_id: String,
     new_name: String,
-) -> Result<ProjectListing, String> {
+) -> Result<commands::DesktopProjectListing, String> {
     let id = parse_uuid(&project_id).map_err(|e| e.to_string())?;
-    rename_project_impl(state.inner(), id, &new_name).map_err(|e| e.to_string())
+    rename_project_impl(state.inner(), id, &new_name)
+        .map(Into::into)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1100,6 +1115,7 @@ async fn set_project_archived(
 ) -> Result<(), String> {
     let id = parse_uuid(&project_id).map_err(|e| e.to_string())?;
     set_project_archived_impl(state.inner(), id, archived)
+        .await
         .map(|_changed| ())
         .map_err(|e| e.to_string())
 }
@@ -1145,6 +1161,39 @@ async fn fork_agent(state: State<'_, AppState>, agent_id: String) -> Result<Agen
     fork_agent_impl(state, id, &home, &state.codex_binary)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fork_and_send(
+    state: State<'_, AppState>,
+    project_id: ProjectId,
+    archive_revision: u64,
+    source_agent_id: switchboard_core::AgentId,
+    send_id: switchboard_core::SendId,
+    prompt: String,
+    attachments: Vec<Attachment>,
+) -> Result<commands::DesktopForkResult, String> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let result = commands::fork_and_send_impl(
+        state.inner(),
+        commands::DesktopForkSend {
+            project_id,
+            archive_revision,
+            source_agent_id,
+            send_id,
+            prompt,
+            attachments,
+        },
+        &home,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if result.outcome.is_ok() {
+        request_notification_authorization(state.inner());
+    }
+    Ok(result)
 }
 
 /// Change the parts of an agent's selection the user changed. Every absent
@@ -1305,32 +1354,22 @@ async fn search_project_files(
 #[tauri::command]
 async fn send_message(
     state: State<'_, AppState>,
-    agent_id: String,
-    prompt: String,
-    attachments: Vec<Attachment>,
-    send_id: String,
-) -> Result<String, String> {
-    let id = parse_uuid(&agent_id).map_err(|e| e.to_string())?;
-    // The frontend mints one `send_id` per Send and passes it on every
-    // per-recipient call, so a fan-out's turns share it (hydration groups the
-    // user's message once). The same goes for `attachments`: the compose bar
-    // sends one snapshotted list to every recipient, so the staged file is
-    // shared and the grouped user message renders its chips once.
-    let sid = parse_uuid(&send_id).map_err(|e| e.to_string())?;
-    // Returns the minted `message_id` immediately (the send is accepted, not
-    // necessarily started). The turn's `turn_id` and lifecycle flow over the
-    // per-agent event channel; the correlated `TurnStart` carries this
-    // `message_id`, and a pre-`TurnStart` failure surfaces as `MessageFailed`.
+    request: commands::DesktopSend,
+    results: tauri::ipc::Channel<commands::DesktopSendResult>,
+) -> Result<(), String> {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
-    let message_id = send_message_impl(state.inner(), id, &prompt, attachments, sid, &home)
-        .await
-        .map_err(|e| e.to_string())?;
-    // Only after the send is *accepted*: asking permission for a dispatch that
-    // was rejected would be asking about work that isn't happening.
-    request_notification_authorization(state.inner());
-    Ok(message_id.to_string())
+    let mut accepted = false;
+    commands::submit_desktop_send(state.inner(), &request, &home, |result| {
+        if result.outcome.is_ok() && !accepted {
+            accepted = true;
+            request_notification_authorization(state.inner());
+        }
+        let _ = results.send(result);
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1489,9 +1528,12 @@ async fn forward_message(
     sources: Vec<crate::commands::ForwardSourceRef>,
     forward_id: String,
     project_id: String,
+    archive_revision: u64,
 ) -> Result<ForwardOutcome, String> {
     let fid = parse_uuid(&forward_id).map_err(|e| e.to_string())?;
     let recipient = parse_uuid(&project_id).map_err(|e| e.to_string())?;
+    admission::check(state.inner(), recipient, Some(archive_revision))
+        .map_err(|e| e.to_string())?;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
@@ -1516,9 +1558,12 @@ async fn forward_prompt(
     appended_sources: Vec<crate::commands::ForwardSourceRef>,
     forward_id: String,
     project_id: String,
+    archive_revision: u64,
 ) -> Result<ForwardOutcome, String> {
     let fid = parse_uuid(&forward_id).map_err(|e| e.to_string())?;
     let recipient = parse_uuid(&project_id).map_err(|e| e.to_string())?;
+    admission::check(state.inner(), recipient, Some(archive_revision))
+        .map_err(|e| e.to_string())?;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
@@ -1827,24 +1872,28 @@ async fn validate_workflow_invocation(
 async fn invoke_workflow(
     state: State<'_, AppState>,
     project_id: ProjectId,
+    archive_revision: u64,
     name: String,
     is_builtin: bool,
     inputs: std::collections::BTreeMap<String, InputValue>,
     forward_sources: std::collections::BTreeMap<String, Vec<crate::commands::ForwardSourceRef>>,
 ) -> Result<String, String> {
-    let effective =
-        merge_workflow_forwards(state.inner(), &inputs, &forward_sources, project_id).await?;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
-    let run_id = invoke_workflow_impl(
+    let run_id = ops::workflow::run_desktop_workflow(
         state.inner(),
-        project_id,
-        &name,
-        is_builtin,
-        &effective,
+        ops::workflow::RunWorkflowRequest {
+            project_id,
+            name,
+            is_builtin,
+            inputs,
+            forward_sources,
+        },
+        archive_revision,
         &home,
     )
+    .await
     .map_err(|e| e.to_string())?;
     request_notification_authorization(state.inner());
     Ok(run_id.to_string())
@@ -2701,6 +2750,7 @@ pub fn run() {
             pick_directory,
             set_project_directory,
             list_projects,
+            archived_project_activity,
             list_message_pins,
             set_message_pin,
             remove_message_pins,
@@ -2763,6 +2813,7 @@ pub fn run() {
             set_active_project,
             create_agent,
             fork_agent,
+            fork_and_send,
             remove_agent,
             rename_agent,
             set_agent_selection,

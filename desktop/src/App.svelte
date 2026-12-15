@@ -21,6 +21,7 @@
   import WelcomeScreen from "$lib/components/WelcomeScreen.svelte";
   import Dialog from "$lib/components/ui/Dialog.svelte";
   import Button from "$lib/components/ui/Button.svelte";
+  import ArchivedProjectPanel from "$lib/components/ArchivedProjectPanel.svelte";
   import AppShell from "$lib/components/ui/AppShell.svelte";
   import EmptyState from "$lib/components/ui/EmptyState.svelte";
   import SidebarPanel from "$lib/components/ui/SidebarPanel.svelte";
@@ -97,6 +98,8 @@
     seedPathUnresolved,
     selection,
     setProjectArchived,
+    projectArchiveUpdates,
+    projectCanArchive,
     installForkHistoryRefresh,
     startProjectActivityObserver,
     workspace,
@@ -369,7 +372,8 @@
   }
 
   async function toggleArchiveActiveProject(): Promise<void> {
-    if (activeProject === null) return;
+    if (activeProject === null || (!activeProject.archived && !projectCanArchive(activeProject.id)))
+      return;
     commandError = null;
     try {
       await setProjectArchived(activeProject.id, !activeProject.archived);
@@ -491,6 +495,7 @@
       console.warn("[switchboard] could not listen for other clients' changes", err);
       return () => {};
     });
+    void desktopSync.then(() => loadWorkspace()).catch(() => undefined);
     const stopUpdates = startUpdates().catch((err: unknown) => {
       console.warn("[switchboard] could not listen for update changes", err);
       return () => {};
@@ -1084,6 +1089,7 @@
   let firstAgentError = $state<string | null>(null);
 
   async function handleCreateFirstAgent(submission: AgentFormSubmit): Promise<void> {
+    if (activeProject?.archived === true) return;
     firstAgentError = null;
     firstAgentBusy = true;
     try {
@@ -1101,7 +1107,12 @@
   let addAgentError = $state<string | null>(null);
   let addAgentBusy = $state<boolean>(false);
 
+  $effect(() => {
+    if (activeProject?.archived === true) addAgentOpen = false;
+  });
+
   async function handleAddAgent(submission: AgentFormSubmit): Promise<void> {
+    if (activeProject?.archived === true) return;
     addAgentError = null;
     addAgentBusy = true;
     try {
@@ -1126,6 +1137,7 @@
   }
 
   function openAddAgent(): void {
+    if (activeProject?.archived === true) return;
     addAgentError = null;
     addAgentOpen = true;
   }
@@ -1265,7 +1277,7 @@
         group: "Project",
         shortcut: ["mod", "shift", "N"],
         keywords: "new harness",
-        disabled: !hasActive,
+        disabled: !hasActive || activeProject?.archived === true,
         run: () => openAddAgent(),
       });
       cmds.push({
@@ -1303,7 +1315,10 @@
         id: "project.archive",
         title: activeProject?.archived === true ? "Unarchive project" : "Archive project",
         group: "Project",
-        disabled: !hasActive,
+        disabled:
+          activeProject === null ||
+          projectArchiveUpdates[activeProject.id]?.pending === true ||
+          (!activeProject.archived && !projectCanArchive(activeProject.id)),
         run: () => void toggleArchiveActiveProject(),
       });
     }
@@ -1897,7 +1912,7 @@
               </SidebarPanel>
             {/if}
           </div>
-        {:else if activeAgents.length === 0}
+        {:else if activeAgents.length === 0 && activeProject?.archived !== true}
           <div class="flex min-h-0 flex-1 overflow-hidden">
             <div class="flex min-w-0 flex-1 flex-col overflow-y-auto">
               <CreateAgentForm
@@ -1939,22 +1954,26 @@
                   if (selection.activeProjectId !== null)
                     void retryProjectHydration(selection.activeProjectId);
                 }}
-                onAddAgent={openAddAgent}
+                onAddAgent={activeProject?.archived === true ? undefined : openAddAgent}
                 onRequestComposeFocus={() => (composeFocusRequest += 1)}
               />
-              <!-- Remount per project: besides re-seeding the per-project
+              {#if activeProject?.archived === true}
+                <ArchivedProjectPanel projectId={activeProject.id} />
+              {:else}
+                <!-- Remount per project: besides re-seeding the per-project
                    draft/recipient state, this resets sendError, the @-menu, and
                    focus so one project's compose state can't bleed into another. -->
-              {#key selection.activeProjectId}
-                <ComposeBar
-                  projectId={selection.activeProjectId!}
-                  agents={activeAgents}
-                  focusOnMount={true}
-                  focusRequest={composeFocusRequest}
-                  onConfigurePrompts={() => openSettingsAt("prompts")}
-                />
-              {/key}
-              {#if readingModeNotifyHint !== null}
+                {#key selection.activeProjectId}
+                  <ComposeBar
+                    projectId={selection.activeProjectId!}
+                    agents={activeAgents}
+                    focusOnMount={true}
+                    focusRequest={composeFocusRequest}
+                    onConfigurePrompts={() => openSettingsAt("prompts")}
+                  />
+                {/key}
+              {/if}
+              {#if readingModeNotifyHint !== null && activeProject?.archived !== true}
                 <!-- Sits where the compose box was, because that is where the
                      user just acted. Reading mode's payoff is the alert; without
                      it the feature looks broken rather than misconfigured. -->
@@ -1984,7 +2003,7 @@
                 <Sidebar
                   projectId={selection.activeProjectId!}
                   agents={activeAgents}
-                  onAddAgent={openAddAgent}
+                  onAddAgent={activeProject?.archived === true ? undefined : openAddAgent}
                 />
               {/if}
             {/if}
@@ -2013,15 +2032,17 @@
     />
   </Dialog>
 
-  <AddAgentModal
-    bind:open={addAgentOpen}
-    busy={addAgentBusy}
-    error={addAgentError}
-    roster={activeAgents}
-    {availability}
-    onSubmit={handleAddAgent}
-    onCancel={handleAddAgentCancel}
-  />
+  {#if activeProject?.archived !== true}
+    <AddAgentModal
+      bind:open={addAgentOpen}
+      busy={addAgentBusy}
+      error={addAgentError}
+      roster={activeAgents}
+      {availability}
+      onSubmit={handleAddAgent}
+      onCancel={handleAddAgentCancel}
+    />
+  {/if}
 
   <ErrorDetailsDialog
     bind:open={activationDetailsOpen}

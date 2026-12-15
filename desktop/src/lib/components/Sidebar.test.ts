@@ -3033,6 +3033,55 @@ describe("context breakdown", () => {
     expect(within(menu).queryByTestId("agent-action-context-breakdown")).toBeNull();
   });
 
+  it("blocks archive work actions while keeping a saved context breakdown readable", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    await state.registerAgent(CODEX_AGENT);
+    seedContextBar(state, CLAUDE_AGENT);
+    workspaceProjects.list = [
+      {
+        id: PROJECT_ID,
+        name: "archived",
+        directory: "/fixture",
+        directory_available: true,
+        created_at: CLAUDE_AGENT.created_at,
+        last_activity: CLAUDE_AGENT.created_at,
+        archived: true,
+      },
+    ];
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT, CODEX_AGENT] } });
+    expect(screen.getByTestId("sidebar-compact-all")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByTestId("agent-compact-button")).toBeDisabled();
+    expect(screen.getByTestId("agent-context-breakdown-button")).toBeDisabled();
+
+    const claudeMenu = await openAgentActions();
+    expect(within(claudeMenu).getByTestId("agent-action-compact")).toHaveAttribute("data-disabled");
+    expect(within(claudeMenu).getByTestId("agent-action-context-breakdown")).toHaveAttribute(
+      "data-disabled",
+    );
+    await fireEvent.keyDown(document, { key: "Escape" });
+    const codexMenu = await openAgentActions(1);
+    expect(within(codexMenu).getByTestId("agent-action-fork")).toHaveAttribute("data-disabled");
+    await fireEvent.keyDown(document, { key: "Escape" });
+
+    const runtime = state.runtimes[CLAUDE_AGENT.id]!;
+    state.runtimes[CLAUDE_AGENT.id] = {
+      ...runtime,
+      last_context_report: {
+        model: "claude-fable-5-1",
+        total_tokens: 48_000,
+        max_tokens: 200_000,
+        categories: [{ name: "Messages", tokens: 48_000, kind: "used" }],
+        raw: "## Context Usage",
+      },
+    };
+    await fireEvent.click(screen.getByTestId("agent-context-breakdown-button"));
+    expect(await screen.findByTestId("context-breakdown-usage")).toBeInTheDocument();
+    expect(contextReportAgentMock).not.toHaveBeenCalled();
+    expect(compactAgentMock).not.toHaveBeenCalled();
+    expect(forkAgentWithoutSendingMock).not.toHaveBeenCalled();
+  });
+
   it("opens the panel and refreshes immediately from the context icon", async () => {
     // Opening is the refresh: the panel has no button, so every open asks the
     // harness for a current breakdown and the spinner reports the wait.

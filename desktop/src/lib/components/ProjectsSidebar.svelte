@@ -16,7 +16,11 @@
     activateProject,
     backgroundCompletedProjectIds,
     liveProjectSends,
-    projectIsIdle,
+    projectCanArchive,
+    archiveAgentWork,
+    activeArchiveWorkflowId,
+    dismissProjectArchiveError,
+    projectArchiveUpdates,
     projects,
     projectDeletions,
     projectRelocations,
@@ -27,6 +31,7 @@
     workspace,
   } from "$lib/state/workspace.svelte";
   import { revealProjectBranch } from "$lib/state/gitView.svelte";
+  import { cancelAgent } from "$lib/api";
   import { cancelSend } from "$lib/state/index.svelte";
   import type { ProjectId, ProjectListing } from "$lib/types";
   import { projectIsAvailable } from "$lib/types";
@@ -88,6 +93,14 @@
   } = $props();
 
   function cancelAllForProject(projectId: string): void {
+    for (const agent of archiveAgentWork(projectId)) {
+      void cancelAgent(agent).catch((error: unknown) => {
+        workflowStopError = {
+          projectId,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      });
+    }
     for (const [sendId, agentIds] of liveProjectSends(projectId)) {
       cancelSend(sendId, agentIds);
     }
@@ -113,7 +126,6 @@
   let draftWidth = $state<number | null>(null);
 
   let pendingDelete = $state<{ projectId: ProjectId; via: "menu" | "quick" } | null>(null);
-  let archiveError = $state<{ projectId: ProjectId; message: string } | null>(null);
   let gitRevealError = $state<{ projectId: ProjectId; message: string } | null>(null);
   let openActionError = $state<{ projectId: ProjectId; message: string } | null>(null);
   let workflowStopError = $state<{ projectId: ProjectId; message: string } | null>(null);
@@ -124,9 +136,7 @@
   let openActionSeq = 0;
   let relativeNow = $state(Date.now());
 
-  /// `Active | Archived` view filter. Default `Active`. A true either/or split:
-  /// each view shows exactly the projects whose `archived` flag matches it
-  /// (sorting is unchanged — `projects.list` stays `last_activity`-ordered).
+  /// A busy archive stays visible in Active until its work settles.
   let archivedView = $state<"active" | "archived">("active");
 
   /// Free-text filter, composed *after* the archived view: case-insensitive
@@ -137,7 +147,9 @@
   /// The current Active/Archived view *before* search — used to tell "this view
   /// is empty" apart from "the search hid everything" in the empty state.
   const projectsInView = $derived(
-    projects.list.filter((p) => p.archived === (archivedView === "archived")),
+    projects.list.filter((p) =>
+      archivedView === "archived" ? p.archived : !p.archived || !projectCanArchive(p.id),
+    ),
   );
   const visibleProjects = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -272,7 +284,7 @@
       const openProject = visibleProjects.find((project) => project.id === openProjectActionsId);
       const openProjectCompleted =
         openProject !== undefined &&
-        projectIsIdle(openProject.id) &&
+        projectCanArchive(openProject.id) &&
         openProject.id in backgroundCompletedProjectIds;
       if (openProject === undefined || (openProjectCompleted && archivedView !== "archived")) {
         openProjectActionsId = null;
@@ -303,7 +315,7 @@
     if (
       workflowStopError !== null &&
       (!visibleProjects.some((project) => project.id === workflowStopError?.projectId) ||
-        projectIsIdle(workflowStopError.projectId))
+        projectCanArchive(workflowStopError.projectId))
     ) {
       workflowStopError = null;
     }
@@ -325,27 +337,23 @@
   });
 
   async function toggleArchive(project: ProjectListing): Promise<void> {
-    archiveError = null;
     gitRevealError = null;
     try {
       await setProjectArchived(project.id, !project.archived);
       if (pendingDelete?.projectId === project.id) pendingDelete = null;
-    } catch (err) {
-      archiveError = {
-        projectId: project.id,
-        message: err instanceof Error ? err.message : String(err),
-      };
+    } catch {
+      // The shared action stores the error on this project's row.
     }
   }
 
   function startDelete(project: ProjectListing): void {
-    archiveError = null;
+    dismissProjectArchiveError(project.id);
     gitRevealError = null;
     pendingDelete = { projectId: project.id, via: "menu" };
   }
 
   function startQuickDelete(project: ProjectListing): void {
-    archiveError = null;
+    dismissProjectArchiveError(project.id);
     gitRevealError = null;
     pendingDelete = { projectId: project.id, via: "quick" };
     focusProjectControl(project.id, "project-quick-delete-cancel");
@@ -388,7 +396,7 @@
   }
 
   async function showProjectInGit(project: ProjectListing): Promise<void> {
-    archiveError = null;
+    dismissProjectArchiveError(project.id);
     gitRevealError = null;
     openActionError = null;
     const result = await revealProjectBranch(project.id, project.directory);
@@ -414,7 +422,7 @@
   }
 
   function runProjectOpenAction(project: ProjectListing, action: () => Promise<void>): void {
-    archiveError = null;
+    dismissProjectArchiveError(project.id);
     gitRevealError = null;
     openActionError = null;
     const seq = ++openActionSeq;
@@ -574,22 +582,11 @@
     <div class="flex flex-col gap-0.5 px-2 pb-2">
       {#each visibleProjects as project (project.id)}
         {@const liveSends = liveProjectSends(project.id)}
-        {@const busy = liveSends.size > 0}
-        <!-- "Has this project finished" — the spinner, the checkmark, and the
-             archive guard — routes through the one shared predicate, so the row
-             cannot drift from the background-completed observer. `liveSends` is
-             passed through rather than recomputed inside it: that scan walks every
-             streaming agent's transcript and this runs on the streaming hot path.
-
-             Delete deliberately does NOT use it. `delete_project` cancels the
-             project's runs under a deadline and proceeds regardless, so deletion
-             with a stuck run is a supported operation; gating it on `idle` made the
-             UI stricter than that guarantee and — since Stop only *requests*
-             cancellation and never waits — left a wedged run with no disposal path
-             at all (there is no directory-removal affordance in the UI). Archive
-             keeps the guard: it is reversible, and hiding a working project is
-             merely confusing rather than a dead end. -->
-        {@const idle = projectIsIdle(project.id, liveSends)}
+        {@const busy = liveSends.size > 0 || archiveAgentWork(project.id).length > 0}
+        {@const archiveUpdate = projectArchiveUpdates[project.id]}
+        <!-- The archive guard also includes maintenance and work found before
+             the window loaded the roster. Delete can stop a workflow itself. -->
+        {@const idle = projectCanArchive(project.id, liveSends)}
         {@const completed = idle && project.id in backgroundCompletedProjectIds}
         <!-- Workflow state comes from `workflowRuns`, not from send liveness: a
              workflow between steps, before its first dispatch, or in the
@@ -604,7 +601,8 @@
         {@const projectRuns = workflowRuns[project.id] ?? []}
         {@const workflowRun =
           projectRuns.find((run) => run.status === "running") ?? projectRuns[0] ?? null}
-        {@const workflowRunning = workflowRun?.status === "running"}
+        {@const runningWorkflowId = activeArchiveWorkflowId(project.id)}
+        {@const workflowRunning = runningWorkflowId != null}
         {@const workflowFailedOrInterrupted =
           workflowRun !== null &&
           (workflowRun.status === "failed" || workflowRun.status === "interrupted")}
@@ -747,6 +745,9 @@
                       <span class="text-fg truncate text-[13px] font-semibold">
                         {project.name}
                       </span>
+                      {#if project.archived && archivedView === "active"}
+                        <Badge class="shrink-0" testid="project-archived-status">Archived</Badge>
+                      {/if}
                       {#if !projectIsAvailable(project)}
                         <Badge class="ml-auto shrink-0" testid="project-unavailable"
                           >unavailable</Badge
@@ -899,7 +900,7 @@
                         </DropdownMenuItem>
                         <DropdownMenuItem
                           onSelect={() => void toggleArchive(project)}
-                          disabled={!idle}
+                          disabled={archiveUpdate?.pending === true || (!project.archived && !idle)}
                           class="gap-2"
                           data-testid="project-action-archive"
                         >
@@ -1000,7 +1001,7 @@
                     {/if}
                   </div>
                 {/if}
-                {#if workflowFailedOrInterrupted}
+                {#if workflowFailedOrInterrupted && idle}
                   <!-- The only surviving signal for a *background* workflow
                        failure (the global header indicator was removed): persists
                        until the user opens the project and dismisses the held
@@ -1022,8 +1023,8 @@
                     aria-label={workflowRunning ? "Stop workflow" : "Cancel all running agents"}
                     data-testid="project-cancel"
                     onclick={() =>
-                      workflowRunning && workflowRun !== null
-                        ? stopWorkflowRun(project.id, workflowRun.run_id)
+                      runningWorkflowId != null
+                        ? stopWorkflowRun(project.id, runningWorkflowId)
                         : cancelAllForProject(project.id)}
                   >
                     <Spinner
@@ -1053,9 +1054,14 @@
               </div>
             {/if}
           </div>
-          {#if archiveError?.projectId === project.id}
+          {#if archiveUpdate?.error}
             <div class="text-status-failed px-2.5 pb-2 text-xs" data-testid="project-archive-error">
-              Couldn't update project: {archiveError.message}
+              Couldn't update project: {archiveUpdate.error}
+            </div>
+          {/if}
+          {#if archiveUpdate?.pending}
+            <div class="text-muted px-2.5 pb-2 text-xs" role="status">
+              {project.archived ? "Unarchiving…" : "Archiving…"}
             </div>
           {/if}
           {#if gitRevealError?.projectId === project.id}

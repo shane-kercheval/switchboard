@@ -21,6 +21,7 @@ import { SvelteSet } from "svelte/reactivity";
 import { answerTextOf } from "./unified";
 import type { AgentRuntime, Turn } from "$lib/state/types";
 import type { TranscriptPane } from "$lib/state/transcriptPanes.svelte";
+import type { ComposeSnapshot } from "$lib/state/composeStore";
 
 /// One forward source the user picked: always a single agent whose latest output
 /// gets forwarded. Agents are the first-class unit everywhere — picking a *pane*
@@ -429,6 +430,36 @@ export interface HeldForward {
 }
 
 const held = $state<Record<ProjectId, HeldForward[]>>({});
+const rejected = $state<Record<ProjectId, ComposeSnapshot[]>>({});
+const status = $state<Record<ProjectId, string | undefined>>({});
+
+export function recordRejectedCompose(
+  projectId: ProjectId,
+  snapshot?: ComposeSnapshot,
+  message?: string,
+): void {
+  if (snapshot !== undefined) rejected[projectId] = [...(rejected[projectId] ?? []), snapshot];
+  if (message !== undefined) status[projectId] = message;
+}
+
+export function rejectedComposeStatus(projectId: ProjectId): string | undefined {
+  return status[projectId];
+}
+
+export function clearRejectedComposeStatus(projectId: ProjectId): void {
+  delete status[projectId];
+}
+
+export function rejectedComposeFor(projectId: ProjectId): ComposeSnapshot | undefined {
+  return rejected[projectId]?.[0];
+}
+
+export function takeRejectedCompose(projectId: ProjectId): ComposeSnapshot | undefined {
+  const [first, ...rest] = rejected[projectId] ?? [];
+  if (rest.length === 0) delete rejected[projectId];
+  else rejected[projectId] = rest;
+  return first;
+}
 
 /// The project's in-flight held forwards, in submission order ([] when none).
 export function heldForwardsFor(projectId: ProjectId): HeldForward[] {
@@ -471,5 +502,7 @@ export const FORWARD_SENTINEL = /^=== START forwarded from .+ ===$/m;
 export const _testing = {
   reset(): void {
     for (const key of Object.keys(held)) delete held[key];
+    for (const key of Object.keys(rejected)) delete rejected[key];
+    for (const key of Object.keys(status)) delete status[key];
   },
 };

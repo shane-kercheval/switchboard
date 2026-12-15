@@ -1,8 +1,15 @@
+import { mockGroupedSend, SendResultChannel } from "../../../tests/desktopSendMock";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import type { AgentRecord, NormalizedEvent, ProjectListing, Prompt } from "$lib/types";
+import type {
+  AgentRecord,
+  DesktopSyncAck,
+  NormalizedEvent,
+  ProjectListing,
+  Prompt,
+} from "$lib/types";
 // Static import so the component-tree transform happens at module collection,
 // not inside the first test's timeout (cold CI transforms have no vite cache).
 // `vi.mock` is hoisted above imports, so the mocks below still apply.
@@ -15,10 +22,71 @@ const invokeMock = vi.fn(
   async (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => null,
 );
 const copyTextMock = vi.fn(async (_text: string): Promise<void> => undefined);
+const groupedSendMock = vi.fn((args?: Record<string, unknown>) =>
+  mockGroupedSend(invokeMock, args),
+);
+const forkAndSendMock = vi.fn(mockForkAndSend);
+let forkRoster: AgentRecord[] | undefined;
+let syncAnswer: ((answer: DesktopSyncAck) => void) | undefined;
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args?: Record<string, unknown>) => invokeMock(cmd, args),
+  Channel: SendResultChannel,
+  invoke: (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
+    if (cmd === "send_message" && args?.request !== undefined) return groupedSendMock(args);
+    if (cmd === "fork_and_send") return forkAndSendMock(args);
+    if (cmd === "desktop_pending_syncs") return Promise.resolve([]);
+    if (cmd === "list_agents" && forkRoster !== undefined) return Promise.resolve(forkRoster);
+    if (cmd === "list_workflow_runs" && forkRoster !== undefined) return Promise.resolve([]);
+    if (cmd === "desktop_project_synced") syncAnswer?.(args?.result as DesktopSyncAck);
+    return invokeMock(cmd, args);
+  },
 }));
+async function mockForkAndSend(args?: Record<string, unknown>): Promise<unknown> {
+  const workspace = await loadWorkspace();
+  const sourceId = String(args?.sourceAgentId);
+  const projectId = String(args?.projectId);
+  const fork = (await invokeMock("fork_agent", { agentId: sourceId })) as AgentRecord;
+  const sendId = String(args?.sendId);
+  const unlisten = await workspace.installDesktopSync();
+  workspace._testing.assumeProjectOpen(projectId);
+  forkRoster = [
+    ...(workspace.agentsByProject[projectId] ?? []).filter((agent) => agent.id !== fork.id),
+    fork,
+  ];
+  let acknowledged: DesktopSyncAck;
+  try {
+    const answer = new Promise<DesktopSyncAck>((resolve) => {
+      syncAnswer = resolve;
+    });
+    listeners.get("desktop_sync_project")!({
+      payload: {
+        request_id: sendId,
+        project_id: projectId,
+        fork: { fork_id: fork.id, source_agent_id: sourceId, local_send_id: sendId },
+      },
+    });
+    acknowledged = await answer;
+  } finally {
+    unlisten();
+    syncAnswer = undefined;
+    forkRoster = undefined;
+  }
+  if (acknowledged.status !== "local_fork_ready") {
+    return { fork, outcome: { Err: "The fork's subscription failed." } };
+  }
+  try {
+    const id = await invokeMock("send_message", {
+      agentId: fork.id,
+      sendId,
+      prompt: args?.prompt,
+      attachments: args?.attachments,
+    });
+    return { fork, outcome: { Ok: id } };
+  } catch (error) {
+    return { fork, outcome: { Err: error instanceof Error ? error.message : String(error) } };
+  }
+}
+
 vi.mock("$lib/native", () => ({
   copyText: (text: string) => copyTextMock(text),
 }));
@@ -124,6 +192,7 @@ beforeEach(async () => {
   // A compose operation is project-scoped and outlives its component, so a test
   // that leaves one in flight would keep every later test's composer busy.
   (await import("$lib/state/composeOperations.svelte"))._testing.reset();
+  (await import("$lib/state/heldForwards.svelte"))._testing.reset();
   // A project whose history has loaded, the normal state of an open project.
   // Fork waits for it; a test about the loading window sets it back.
   (await loadWorkspace()).conversations[PROJECT_ID] = { items: [], status: "complete" };
@@ -139,6 +208,8 @@ beforeEach(async () => {
   resolveDropSub = undefined;
   dropUnlisten.mockClear();
   invokeMock.mockReset();
+  groupedSendMock.mockClear();
+  forkAndSendMock.mockClear();
   invokeMock.mockImplementation(
     async (cmd: string, args?: Record<string, unknown>): Promise<unknown> => {
       if (cmd === "search_project_files") return [];
@@ -1216,6 +1287,69 @@ describe("ComposeBar", () => {
     });
   });
 
+  it.each(["receipt", "turn"] as const)(
+    "stops a grouped recipient before confirmation with %s first",
+    async (first) => {
+      const state = await loadState();
+      await state.registerAgent(AGENT_A);
+      await state.registerAgent(AGENT_B);
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      groupedSendMock.mockImplementationOnce(() => pending);
+      const view = render(ComposeBar, {
+        props: { projectId: PROJECT_ID, agents: [AGENT_A, AGENT_B] },
+      });
+      await fireEvent.click(chip(AGENT_B.id));
+      await fireEvent.input(screen.getByTestId("compose-textarea"), { target: { value: "group" } });
+      await fireEvent.click(screen.getByTestId("compose-send"));
+      const args = groupedSendMock.mock.calls[0]?.[0];
+      const { send_id: sendId } = args?.request as { send_id: string };
+      const results = args?.results as SendResultChannel;
+      const cancelCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "cancel_send");
+
+      // Restrict the mounted composer to the first recipient's pane while the
+      // host continues holding the second recipient of the original batch.
+      await view.rerender({ projectId: PROJECT_ID, agents: [AGENT_A] });
+      await fireEvent.click(screen.getByRole("button", { name: "Cancel send" }));
+      expect(cancelCalls()).toHaveLength(0);
+      const receipt = () =>
+        results.onmessage({ agent_id: AGENT_A.id, outcome: { Ok: "message-a" } });
+      const start = () =>
+        fireTo(`agent:${AGENT_A.id}`, {
+          type: "turn_start",
+          turn_id: "turn-a",
+          message_id: "message-a",
+          send_id: sendId,
+          started_at: AGENT_A.created_at,
+        });
+      if (first === "receipt") {
+        receipt();
+        start();
+      } else {
+        start();
+        receipt();
+      }
+      expect(cancelCalls()).toEqual([["cancel_send", { sendId, recipients: [AGENT_A.id] }]]);
+      fireTo(`agent:${AGENT_A.id}`, {
+        type: "turn_end",
+        turn_id: "turn-a",
+        outcome: { status: "cancelled", source: "user" },
+        ended_at: AGENT_A.created_at,
+      });
+      expect(
+        state.transcripts[AGENT_A.id]?.some(
+          (row) => row.role === "agent" && row.status === "cancelled",
+        ),
+      ).toBe(true);
+      expect(state.runtimes[AGENT_B.id]?.pending_sends).toHaveLength(1);
+
+      results.onmessage({ agent_id: AGENT_B.id, outcome: { Ok: "message-b" } });
+      finish();
+    },
+  );
+
   it("the empty-draft stop cancels ALL live sends, not just the latest", async () => {
     const state = await loadState();
     await state.registerAgent(AGENT_A);
@@ -1919,7 +2053,7 @@ describe("ComposeBar", () => {
       });
 
       rejectFork(new Error("alice is working"));
-      await tick();
+      await screen.findByText(/Fork failed: alice is working/);
 
       // The newer text survives, and the submitted one is still recoverable.
       const compose = await import("$lib/state/composeStore");
@@ -1938,8 +2072,9 @@ describe("ComposeBar", () => {
       const state = await loadState();
       await state.registerAgent(AGENT_A);
       seedTurn(state, AGENT_A.id);
-      listenMock.mockImplementation(async (channel: string) => {
+      listenMock.mockImplementation(async (channel, callback) => {
         if (channel === `agent:${FORK_RECORD.id}`) throw new Error("channel unavailable");
+        listeners.set(channel, callback);
         return vi.fn();
       });
       invokeMock.mockImplementation(async (cmd: string) => {
@@ -2536,6 +2671,183 @@ describe("prompt-mode fork", () => {
 
   const sends = () => invokeMock.mock.calls.filter(([c]) => c === "send_message");
   const forks = () => invokeMock.mock.calls.filter(([c]) => c === "fork_agent");
+
+  it.each(["plain", "prompt"] as const)(
+    "acknowledges the revealed %s fork before its first turn and IPC reply",
+    async (mode) => {
+      const workspace = await loadWorkspace();
+      const state = await loadState();
+      const panes = await import("$lib/state/transcriptPanes.svelte");
+      const fork = { ...AGENT_A, id: "ready-fork", name: "ready-fork" };
+      let finishSend!: (id: string) => void;
+      const receipt = new Promise<string>((resolve) => {
+        finishSend = resolve;
+      });
+      mockForkPromptBackend();
+      const backend = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation(async (cmd, args) => {
+        if (cmd === "fork_agent") return fork;
+        if (cmd === "send_message") return receipt;
+        return backend(cmd, args);
+      });
+      workspace.agentsByProject[PROJECT_ID] = [AGENT_A];
+      await state.registerAgent(AGENT_A);
+      seedTurn(state, AGENT_A.id);
+
+      render(ComposeBar, { props: { projectId: PROJECT_ID, agents: [AGENT_A] } });
+      const parentPane = panes.paneOfAgent(PROJECT_ID, [AGENT_A.id], AGENT_A.id)!;
+      panes.maximizePane(PROJECT_ID, [AGENT_A.id], parentPane.id);
+      if (mode === "prompt") {
+        await enterPromptMode("prompt-option-tiddly:summary");
+      } else {
+        await fireEvent.input(screen.getByTestId("compose-textarea"), {
+          target: { value: "branch" },
+        });
+      }
+      await fireEvent.click(await screen.findByTestId("compose-fork-send"));
+      await waitFor(() =>
+        expect(invokeMock.mock.calls.some(([cmd]) => cmd === "send_message")).toBe(true),
+      );
+
+      const sent = invokeMock.mock.calls.find(([cmd]) => cmd === "send_message")?.[1];
+      const sendId = String(sent?.sendId);
+      expect(invokeMock).toHaveBeenCalledWith("desktop_project_synced", {
+        requestId: sendId,
+        result: {
+          status: "local_fork_ready",
+          project_id: PROJECT_ID,
+          fork_id: fork.id,
+          send_id: sendId,
+          listening_agents: [AGENT_A.id, fork.id],
+        },
+      });
+      expect(listeners.has(`agent:${fork.id}`)).toBe(true);
+      const ids = [AGENT_A.id, fork.id];
+      expect(panes.layoutFor(PROJECT_ID, ids).maximized).toBe(
+        panes.paneOfAgent(PROJECT_ID, ids, fork.id)?.id,
+      );
+      expect(panes.layoutFor(PROJECT_ID, ids).maximized).not.toBe(parentPane.id);
+      expect(state.runtimes[fork.id]?.pending_sends).toHaveLength(1);
+      fireTo(`agent:${fork.id}`, {
+        type: "turn_start",
+        turn_id: "fork-turn",
+        message_id: "fork-message",
+        send_id: sendId,
+        started_at: AGENT_A.created_at,
+      });
+      fireTo(`agent:${fork.id}`, {
+        type: "turn_end",
+        turn_id: "fork-turn",
+        outcome: { status: "completed" },
+        ended_at: AGENT_A.created_at,
+      });
+      finishSend("fork-message");
+      await waitFor(() => expect(state.runtimes[fork.id]?.pending_sends ?? []).toHaveLength(0));
+      expect(
+        state.transcripts[fork.id]?.filter((row) => row.role === "user" && row.send_id === sendId),
+      ).toHaveLength(1);
+      expect(state.transcripts[fork.id]).toContainEqual(
+        expect.objectContaining({ role: "agent", send_id: sendId, status: "complete" }),
+      );
+    },
+  );
+
+  it.each(["send", "fork"] as const)(
+    "keeps the saved-prompt %s bound to the revision captured before provider sign-in",
+    async (action): Promise<void> => {
+      const workspace = await loadWorkspace();
+      workspace.projects.list = [
+        {
+          id: PROJECT_ID,
+          name: "fixture",
+          directory: "/fixture",
+          directory_available: true,
+          created_at: AGENT_A.created_at,
+          last_activity: AGENT_A.created_at,
+          archived: false,
+          archive_revision: 0,
+        },
+      ];
+      let finishSignIn!: () => void;
+      const signIn = new Promise<void>((resolve) => {
+        finishSignIn = resolve;
+      });
+      mockForkPromptBackend({ render: signInThenRender(), signIn: () => signIn });
+      const refusal = async (): Promise<never> => {
+        throw new Error(
+          "Project fixture was archived while this request was being prepared. Submit it again.",
+        );
+      };
+      if (action === "fork") forkAndSendMock.mockImplementationOnce(refusal);
+      else groupedSendMock.mockImplementationOnce(refusal);
+      await mountComposingSummary();
+      await fireEvent.input(screen.getByTestId("prompt-appended"), {
+        target: { value: "Keep this draft" },
+      });
+      const submit = () =>
+        screen.getByTestId(action === "fork" ? "compose-fork-send" : "compose-send");
+      await fireEvent.click(submit());
+      await waitFor(() =>
+        expect(invokeMock.mock.calls.some(([cmd]) => cmd === "sign_in_mcp_provider")).toBe(true),
+      );
+      cleanup();
+      workspace.projects.list[0]!.archive_revision = 2;
+      render(ComposeBar, { props: { projectId: PROJECT_ID, agents: [AGENT_A] } });
+      await screen.findByTestId("prompt-appended");
+      finishSignIn();
+
+      await screen.findByText(/was archived while this request was being prepared/);
+      if (action === "fork") {
+        expect(forkAndSendMock.mock.calls[0]?.[0]).toMatchObject({
+          projectId: PROJECT_ID,
+          archiveRevision: 0,
+        });
+      } else {
+        expect(groupedSendMock.mock.calls[0]?.[0]).toMatchObject({
+          request: { project_id: PROJECT_ID, archive_revision: 0 },
+        });
+      }
+      expect(forks()).toHaveLength(0);
+      expect(sends()).toHaveLength(0);
+      expect(screen.getByTestId("prompt-appended")).toHaveValue("Keep this draft");
+
+      await fireEvent.click(submit());
+      await waitFor(() => expect(sends()).toHaveLength(1));
+      expect(forks()).toHaveLength(action === "fork" ? 1 : 0);
+    },
+  );
+
+  it("recovers the captured prompt after a stale fork refusal while keeping a newer draft", async () => {
+    mockForkPromptBackend();
+    let rejectFork!: (reason: Error) => void;
+    forkAndSendMock.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectFork = reject;
+        }),
+    );
+    await mountComposingSummary();
+    await fireEvent.input(screen.getByTestId("prompt-appended"), { target: { value: "captured" } });
+    await fireEvent.click(screen.getByTestId("compose-fork-send"));
+    await waitFor(() => expect(forkAndSendMock).toHaveBeenCalledTimes(1));
+
+    cleanup();
+    render(ComposeBar, { props: { projectId: PROJECT_ID, agents: [AGENT_A] } });
+    await fireEvent.input(await screen.findByTestId("prompt-appended"), {
+      target: { value: "newer" },
+    });
+    rejectFork(new Error("Project was archived while this request was being prepared."));
+    expect(
+      await screen.findByText(/was archived while this request was being prepared/),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("prompt-appended")).toHaveValue("newer");
+    await fireEvent.click(screen.getByRole("button", { name: "Recover earlier draft" }));
+    expect(await screen.findByTestId("prompt-appended")).toHaveValue("captured");
+    await fireEvent.click(screen.getByRole("button", { name: "Recover earlier draft" }));
+    expect(await screen.findByTestId("prompt-appended")).toHaveValue("newer");
+    expect(forks()).toHaveLength(0);
+    expect(sends()).toHaveLength(0);
+  });
 
   /// Press ⇧⌘↵ the way a user does. The window-level handler only acts when focus
   /// is *inside* the compose surface, so firing at `window` from a blurred
@@ -4753,7 +5065,7 @@ describe("ComposeBar prompt mode", () => {
           projectId: PROJECT_ID,
         });
         expect(Object.keys(call?.[1] ?? {}).sort()).toEqual(
-          ["body", "forwardId", "projectId", "sources"].sort(),
+          ["archiveRevision", "body", "forwardId", "projectId", "sources"].sort(),
         );
       });
       // `{ status: "resolved" }` must actually drive the dispatch half.
@@ -6592,8 +6904,10 @@ describe("ComposeBar — cross-agent forward", () => {
           return { path: `/proj/.switchboard/attachments/uuid__${name}`, original_name: name };
         }
         if (cmd === "list_prompts") return [REVIEW];
+        if (cmd === "resolve_saved_prompt")
+          return { state: "available", prompt: REVIEW, generation: 1 };
         if (cmd === "render_prompt") return { kind: "rendered", text: "RENDERED" };
-        if (cmd === "forward_prompt") {
+        if (cmd === "forward_prompt" || cmd === "forward_message") {
           if (forward instanceof Error) throw forward;
           return forward;
         }
@@ -6608,6 +6922,84 @@ describe("ComposeBar — cross-agent forward", () => {
     await fireEvent.click(screen.getByTestId(`prompt-arg-forward-${argName}`));
     await fireEvent.click(await screen.findByTestId(`forward-picker-agent-${agentId}`));
   }
+
+  it.each(["plain", "prompt"] as const)(
+    "keeps the captured archive revision and recovers a rejected %s forward after remount",
+    async (mode): Promise<void> => {
+      const state = await loadState();
+      const workspace = await loadWorkspace();
+      workspace.projects.list = [
+        {
+          id: PROJECT_ID,
+          name: "fixture",
+          directory: "/fixture",
+          directory_available: true,
+          created_at: AGENT_A.created_at,
+          last_activity: AGENT_A.created_at,
+          archived: false,
+          archive_revision: 0,
+        },
+      ];
+      await state.registerAgent(AGENT_A);
+      await state.registerAgent(AGENT_B);
+      await seedCompletedTurn(AGENT_B.id);
+      let release!: (value: { status: "resolved"; body: string }) => void;
+      mockPromptForwardBackend(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      groupedSendMock.mockImplementationOnce(async () => {
+        throw new Error(
+          "Project fixture was archived while this request was being prepared. Submit it again.",
+        );
+      });
+
+      const props = { projectId: PROJECT_ID, agents: [AGENT_A, AGENT_B] };
+      const first = render(ComposeBar, { props });
+      if (mode === "prompt") {
+        await enterPromptMode("prompt-option-local:review");
+        await pickArgForward("focus", AGENT_B.id);
+      } else {
+        await pickForwardSource(AGENT_B.id);
+        await fireEvent.input(screen.getByTestId("compose-textarea"), {
+          target: { value: "Original draft" },
+        });
+      }
+      fireDrop(["/fixture/original.png"]);
+      await screen.findByTestId("attachment-chip-image-1");
+      await fireEvent.click(screen.getByTestId("compose-send"));
+      const forward = mode === "prompt" ? "forward_prompt" : "forward_message";
+      expect(invokeMock.mock.calls.find(([cmd]) => cmd === forward)?.[1]).toMatchObject({
+        projectId: PROJECT_ID,
+        archiveRevision: 0,
+      });
+
+      first.unmount();
+      workspace.projects.list[0]!.archive_revision = 2;
+      render(ComposeBar, { props });
+      await fireEvent.input(screen.getByTestId("compose-textarea"), {
+        target: { value: "New draft" },
+      });
+      release({ status: "resolved", body: "Composed reply" });
+
+      const recover = await screen.findByRole("button", { name: "Recover earlier draft" });
+      expect(groupedSendMock.mock.calls[0]?.[0]).toMatchObject({
+        request: { project_id: PROJECT_ID, archive_revision: 0, recipients: [AGENT_A.id] },
+      });
+      expect(screen.getByTestId("compose-textarea")).toHaveValue("New draft");
+      expect((await import("$lib/state/heldForwards.svelte")).heldForwardsFor(PROJECT_ID)).toEqual(
+        [],
+      );
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "send_message")).toHaveLength(0);
+
+      await fireEvent.click(recover);
+      await screen.findByTestId("attachment-chip-image-1");
+      await screen.findByTestId("forward-source-chip-bob");
+      if (mode === "prompt") expect(screen.getByTestId("prompt-composer")).toBeInTheDocument();
+      else expect(screen.getByTestId("compose-textarea")).toHaveValue("Original draft");
+    },
+  );
 
   /// The parent/child seam for cross-project sources.
   ///
@@ -6930,6 +7322,7 @@ describe("ComposeBar — cross-agent forward", () => {
         [
           "appendedSources",
           "appendedText",
+          "archiveRevision",
           "forwardArgs",
           "forwardId",
           "name",
@@ -8208,6 +8601,99 @@ describe("ComposeBar — workflow invocation survives navigation", () => {
       "workflow-arg-input-context",
     )) as HTMLTextAreaElement;
     expect(context.value).toBe("focus on error handling");
+  });
+
+  it("shows an archive refusal after remount and recovers workflow inputs beside newer edits", async () => {
+    const state = await loadState();
+    await state.registerAgent(AGENT_A);
+    await state.registerAgent(AGENT_B);
+    state.transcripts[AGENT_A.id] = [
+      {
+        role: "agent",
+        turn_id: "source-turn",
+        agent_id: AGENT_A.id,
+        started_at: AGENT_A.created_at,
+        status: "complete",
+        items: [{ item_kind: "text", kind: "text", text: "done" }],
+      },
+    ];
+    let rejectRun!: (reason: Error) => void;
+    const invocation = new Promise<string>((_resolve, reject) => {
+      rejectRun = reject;
+    });
+    invokeMock.mockImplementation(async (cmd: string): Promise<unknown> => {
+      if (cmd === "list_workflows") return [WORKFLOW];
+      if (cmd === "describe_workflow_form") return DESCRIPTOR;
+      if (cmd === "list_prompts") return [];
+      if (cmd === "invoke_workflow") return invocation;
+      return null;
+    });
+
+    const props = { projectId: PROJECT_ID, agents: [AGENT_A, AGENT_B] };
+    const submission = render(ComposeBar, { props });
+    await enterWorkflowModeAndFill();
+    await fireEvent.click(screen.getByTestId("workflow-agent-reviewers-alice"));
+    await fireEvent.click(screen.getByTestId("workflow-forward-picker-context"));
+    await fireEvent.click(await screen.findByTestId(`forward-picker-agent-${AGENT_A.id}`));
+    await fireEvent.click(screen.getByTestId("workflow-invoke-button"));
+    expect(invokeMock).toHaveBeenCalledWith(
+      "invoke_workflow",
+      expect.objectContaining({
+        forwardSources: { context: [{ agent_id: AGENT_A.id, project_id: PROJECT_ID }] },
+      }),
+    );
+
+    submission.unmount();
+    render(ComposeBar, { props });
+    const field = await screen.findByTestId("workflow-arg-input-context");
+    await fireEvent.input(field, { target: { value: "newer draft" } });
+    rejectRun(new Error("Project was archived while preparing the run."));
+    expect(await screen.findByText(/was archived while preparing/)).toBeInTheDocument();
+    expect(field).toHaveValue("newer draft");
+    await fireEvent.click(screen.getByRole("button", { name: "Recover earlier draft" }));
+    expect(await screen.findByTestId("workflow-arg-input-context")).toHaveValue(
+      "focus on error handling",
+    );
+    expect(screen.getByTestId("forward-source-chip-alice")).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Recover earlier draft" }));
+    expect(await screen.findByTestId("workflow-arg-input-context")).toHaveValue("newer draft");
+  });
+
+  it("keeps recovered forward chips when a replaced workflow form resolves late", async () => {
+    const state = await loadState();
+    await state.registerAgent(AGENT_A);
+    const store = await loadComposeStore();
+    const { recordRejectedCompose } = await import("$lib/state/heldForwards.svelte");
+    const originalSources = [{ id: AGENT_A.id, name: AGENT_A.name }];
+    recordRejectedCompose(PROJECT_ID, {
+      content: { kind: "plain", draft: "earlier draft" },
+      forwards: { ...store.emptyForwards(), workflowFields: { context: originalSources } },
+    });
+    let releaseForm!: (form: unknown) => void;
+    const form = new Promise<unknown>((resolve) => {
+      releaseForm = resolve;
+    });
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === "list_workflows") return [WORKFLOW];
+      if (cmd === "describe_workflow_form") return form;
+      if (cmd === "list_prompts") return [];
+      return null;
+    });
+    render(ComposeBar, { props: { projectId: PROJECT_ID, agents: [AGENT_A] } });
+    await fireEvent.click(screen.getByTestId("compose-workflow-button"));
+    await fireEvent.click(
+      await screen.findByTestId("workflow-option-builtin:review-and-recommend"),
+    );
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "describe_workflow_form")).toBe(true),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Recover earlier draft" }));
+    expect(await screen.findByTestId("compose-textarea")).toHaveValue("earlier draft");
+    releaseForm({ ...DESCRIPTOR, derived_args: [] });
+    await tick();
+    expect(store.getCompose(PROJECT_ID).forwards?.workflowFields.context).toMatchObject(
+      originalSources,
+    );
   });
 
   it("falls back to plain mode when the saved workflow no longer exists", async () => {

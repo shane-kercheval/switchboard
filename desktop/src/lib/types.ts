@@ -644,13 +644,24 @@ export type AgentSelectionChanges = Partial<AgentSelection>;
 /// turn another client is about to start.
 export type DesktopSyncAck =
   | { status: "ready"; listening_agents: AgentId[] }
+  | {
+      status: "local_fork_ready";
+      project_id: ProjectId;
+      fork_id: AgentId;
+      send_id: SendId;
+      listening_agents: AgentId[];
+    }
   | { status: "failed"; message: string };
 
 /// A fork the backend's readiness request carries: another client branched
 /// `source_agent_id` into `fork_id` and is about to send the fork its first
 /// message, so the window places the fork and reads its earlier conversation
 /// before it answers.
-export type DesktopSyncFork = { fork_id: AgentId; source_agent_id: AgentId };
+export type DesktopSyncFork = {
+  fork_id: AgentId;
+  source_agent_id: AgentId;
+  local_send_id?: SendId;
+};
 
 /// The backend's request to get a project ready for a turn another client is
 /// about to start, as the event and the waiting-requests fetch carry it.
@@ -704,9 +715,9 @@ export type ProjectListing = {
   directory: string;
   directory_available: boolean;
   last_activity: string;
-  // User-global view-state (from `workspace.yaml`): the user archived this
-  // project, hiding it from the default `Active` view. Not on-disk project state.
+  // The archive flag from `workspace.yaml` governs admission and project visibility.
   archived: boolean;
+  archive_revision?: number;
 };
 
 // Whether a project can be dispatched into. The one question most callers ask,

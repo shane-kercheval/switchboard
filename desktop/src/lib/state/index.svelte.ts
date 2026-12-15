@@ -812,7 +812,7 @@ export function recordSendAccepted(
   const next = [...pending];
   next[idx] = { ...entry, message_id: messageId };
   runtimes[agentId] = { ...runtime, pending_sends: next };
-  if (entry.cancel_requested) {
+  if (entry.cancel_requested && entry.message_id === undefined) {
     // The user cancelled before the backend accepted this send; now that it's
     // accepted, fire the deferred send-scoped cancel. The backend reports the
     // outcome (a `message_cancelled` event if still queued, a `Cancelled`
@@ -1205,7 +1205,7 @@ function handleEvent(agentId: AgentId, event: NormalizedEvent): void {
   // the backend accepted it, the turn ran anyway — fire the send-scoped cancel
   // now (the live turn's `Cancelled` terminal will follow). The real turn is
   // already rendered, so there is nothing to synthesize.
-  if (startEntry?.cancel_requested) {
+  if (startEntry?.cancel_requested && startEntry.message_id === undefined) {
     void apiCancelSend(startEntry.send_id, [agentId]);
   }
 }

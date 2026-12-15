@@ -82,8 +82,10 @@ import {
 import { clearReadingMode, forgetReadingMode, isReadingMode } from "./readingMode.svelte";
 import {
   refreshRuns,
+  setWorkflowTerminalHook,
   subscribeProjectWorkflows,
   unsubscribeProjectWorkflows,
+  workflowRunHasEnded,
   workflowRuns,
 } from "$lib/state/workflows.svelte";
 import {
@@ -350,6 +352,100 @@ export function projectIsIdle(
   return !(workflowRuns[projectId] ?? []).some((run) => run.status === "running");
 }
 
+const archivedActivity = $state<Record<ProjectId, api.ArchivedProjectActivity>>({});
+type ArchiveActivityRead = {
+  revision: number;
+  request: number;
+  timer?: ReturnType<typeof setTimeout>;
+};
+// Request identities and timers do not affect the rendered snapshot.
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+const archiveActivityReads = new Map<ProjectId, ArchiveActivityRead>();
+
+function reconcileArchivedActivity(list: ProjectListing[]): void {
+  const archives = new Map(
+    list
+      .filter((project) => project.archived)
+      .map((project) => [project.id, project.archive_revision ?? 0]),
+  );
+  for (const [id, read] of archiveActivityReads) {
+    if (archives.get(id) === read.revision) continue;
+    forgetArchivedActivity(id);
+  }
+  for (const [id, revision] of archives) {
+    if (archiveActivityReads.has(id)) continue;
+    const read = { revision, request: 0 };
+    archiveActivityReads.set(id, read);
+    void refreshArchivedActivity(id, read);
+  }
+}
+
+async function refreshArchivedActivity(
+  projectId: ProjectId,
+  read: ArchiveActivityRead,
+): Promise<void> {
+  clearTimeout(read.timer);
+  const request = ++read.request;
+  try {
+    const result = await api.archivedProjectActivity(projectId);
+    if (archiveActivityReads.get(projectId) !== read || read.request !== request || result == null)
+      return;
+    if (result.run_id !== null && workflowRunHasEnded(projectId, result.run_id))
+      result.run_id = null;
+    archivedActivity[projectId] = result;
+    if (result.busy_agents.length > 0 || result.run_id !== null) {
+      read.timer = setTimeout(() => void refreshArchivedActivity(projectId, read), 500);
+    }
+  } catch {
+    if (archiveActivityReads.get(projectId) === read && read.request === request) {
+      read.timer = setTimeout(() => void refreshArchivedActivity(projectId, read), 1000);
+    }
+  }
+}
+
+function forgetArchivedActivity(projectId: ProjectId): void {
+  clearTimeout(archiveActivityReads.get(projectId)?.timer);
+  archiveActivityReads.delete(projectId);
+  delete archivedActivity[projectId];
+}
+
+setWorkflowTerminalHook((projectId, runId) => {
+  const activity = archivedActivity[projectId];
+  if (activity?.run_id !== runId) return;
+  activity.run_id = null;
+  if (activity.busy_agents.length === 0) {
+    clearTimeout(archiveActivityReads.get(projectId)?.timer);
+  }
+});
+
+export function activeArchiveWorkflowId(projectId: ProjectId): string | undefined {
+  return (
+    workflowRuns[projectId]?.find((run) => run.status === "running")?.run_id ??
+    archivedActivity[projectId]?.run_id ??
+    undefined
+  );
+}
+
+export function archiveAgentWork(projectId: ProjectId): AgentId[] {
+  const busy = new SvelteSet(archivedActivity[projectId]?.busy_agents ?? []);
+  for (const agent of agentsByProject[projectId] ?? []) {
+    const phase = runtimes[agent.id]?.context_report_request?.phase;
+    if (phase === "queued" || phase === "running") busy.add(agent.id);
+  }
+  return [...busy];
+}
+
+export function projectCanArchive(
+  projectId: ProjectId,
+  liveSends = liveProjectSends(projectId),
+): boolean {
+  return (
+    liveSends.size === 0 &&
+    archiveAgentWork(projectId).length === 0 &&
+    activeArchiveWorkflowId(projectId) === undefined
+  );
+}
+
 type LiveProjectSendPair = {
   key: string;
   projectId: ProjectId;
@@ -511,6 +607,7 @@ export function loadWorkspace(): Promise<void> {
       for (;;) {
         readRequested = false;
         const epoch = mutationEpoch;
+        const hostEpoch = hostRegistryEpoch;
         const [status, projectList] = await Promise.all([
           api.workspaceStatus(),
           api.listProjects(),
@@ -518,6 +615,7 @@ export function loadWorkspace(): Promise<void> {
         // A test reset happened underneath: this worker belongs to a previous
         // world and must neither apply nor retry into the next one.
         if (generation !== loaderGeneration) return;
+        if (hostEpoch !== hostRegistryEpoch) continue;
         if (epoch !== mutationEpoch) {
           invalidations += 1;
           if (invalidations >= REGISTRY_READ_ATTEMPTS) {
@@ -532,7 +630,9 @@ export function loadWorkspace(): Promise<void> {
         // could land after the decision to stop and resolve against a list
         // older than its own request with nothing scheduled to fix it.
         workspace.persistable = status.persistable;
+        reconcileArchiveErrors(projectList);
         projects.list = applyActivityOverrides(projectList);
+        reconcileArchivedActivity(projects.list);
         if (!readRequested) return;
       }
     } finally {
@@ -551,18 +651,16 @@ export function loadWorkspace(): Promise<void> {
 /// that arrives mid-read shares it and is guaranteed one more read *after* its
 /// call, so every caller resolves only once a list at least as new as its own
 /// request has been applied (or the read failed — a failure rejects every
-/// waiter, since none of them got their list). A snapshot is discarded and
-/// re-read only when a **local mutation** (`markRegistryMutated`) landed while
-/// it was in flight — applying it would put a renamed or archived row back —
-/// and after `REGISTRY_READ_ATTEMPTS` such invalidations the read fails rather
-/// than pretending it succeeded. Background refreshes swallow that; a caller
-/// that needs the list (startup, create) surfaces it.
+/// waiter, since none of them got their list). Host notifications and archive
+/// replies invalidate old snapshots without spending the retry budget for
+/// local row edits.
 let readInFlight: Promise<void> | null = null;
 /// Identifies the worker that owns `readInFlight`, so a worker finishing late
 /// (after a reset replaced it) releases only its own slot.
 let readToken: object | null = null;
 let readRequested = false;
 let mutationEpoch = 0;
+let hostRegistryEpoch = 0;
 /// Bumped by `_testing.reset()` so a worker from a previous test abandons
 /// instead of retrying against the next test's mocks.
 let loaderGeneration = 0;
@@ -572,6 +670,11 @@ const REGISTRY_READ_ATTEMPTS = 3;
 /// rather than applied over the newer local state.
 function markRegistryMutated(): void {
   mutationEpoch += 1;
+}
+
+function refreshAfterHostChange(): Promise<void> {
+  hostRegistryEpoch += 1;
+  return loadWorkspace();
 }
 
 /// Create a project in `directory`, refresh the registry, and activate it.
@@ -834,7 +937,7 @@ function replaceAgentRecord(agentId: AgentId, updated: AgentRecord): void {
 export async function renameProject(projectId: ProjectId, newName: string): Promise<void> {
   const updated = await api.renameProject(projectId, newName);
   markRegistryMutated();
-  projects.list = projects.list.map((p) => (p.id === projectId ? updated : p));
+  projects.list = projects.list.map((p) => (p.id === projectId ? { ...p, name: updated.name } : p));
 }
 
 /// Permanently delete one project's Switchboard state. The backend drains its
@@ -881,6 +984,8 @@ async function deleteProjectOnce(projectId: ProjectId): Promise<void> {
   unsubscribeProjectWorkflows([projectId]);
   markRegistryMutated();
   projects.list = projects.list.filter((p) => p.id !== projectId);
+  forgetArchivedActivity(projectId);
+  delete projectArchiveUpdates[projectId];
   delete agentsByProject[projectId];
   delete conversations[projectId];
   delete backgroundCompletedProjectIds[projectId];
@@ -900,15 +1005,63 @@ async function deleteProjectOnce(projectId: ProjectId): Promise<void> {
   }
 }
 
-/// Archive or unarchive a project (user-global view-state). The backend flips
-/// the flag in `workspace.yaml`; on success we mirror it onto the matching
-/// `projects.list` row so the `Active | Archived` filter updates immediately
-/// without a relist. Display-only — never touches the project's agents. Errors
-/// propagate to the caller (the menu surfaces them and keeps the current state).
+export const projectArchiveUpdates = $state<
+  Record<ProjectId, { pending: boolean; error?: string }>
+>({});
+
+export function dismissProjectArchiveError(projectId: ProjectId): void {
+  if (projectArchiveUpdates[projectId]?.error !== undefined)
+    delete projectArchiveUpdates[projectId];
+}
+
+function sameArchiveState(
+  left: ProjectListing | undefined,
+  right: ProjectListing | undefined,
+): boolean {
+  return (
+    left?.archived === right?.archived &&
+    (left?.archive_revision ?? 0) === (right?.archive_revision ?? 0)
+  );
+}
+
+function reconcileArchiveErrors(list: ProjectListing[]): void {
+  for (const id of Object.keys(projectArchiveUpdates)) {
+    const before = projects.list.find((project) => project.id === id);
+    const after = list.find((project) => project.id === id);
+    if (after === undefined || !sameArchiveState(before, after)) dismissProjectArchiveError(id);
+  }
+}
+
 export async function setProjectArchived(projectId: ProjectId, archived: boolean): Promise<void> {
-  await api.setProjectArchived(projectId, archived);
-  markRegistryMutated();
-  projects.list = projects.list.map((p) => (p.id === projectId ? { ...p, archived } : p));
+  if (projectArchiveUpdates[projectId]?.pending) return;
+  const before = projects.list.find((project) => project.id === projectId);
+  projectArchiveUpdates[projectId] = { pending: true };
+  const update = projectArchiveUpdates[projectId];
+  try {
+    try {
+      await api.setProjectArchived(projectId, archived);
+    } catch (error) {
+      const current = projects.list.find((project) => project.id === projectId);
+      if (
+        projectArchiveUpdates[projectId] === update &&
+        current !== undefined &&
+        sameArchiveState(before, current)
+      ) {
+        projectArchiveUpdates[projectId] = {
+          pending: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      throw error;
+    }
+    try {
+      await refreshAfterHostChange();
+    } catch {
+      void loadWorkspace().catch(() => undefined);
+    }
+  } finally {
+    if (projectArchiveUpdates[projectId] === update) delete projectArchiveUpdates[projectId];
+  }
 }
 
 /// Coalesces registry re-reads that arrive together: a window focus and a
@@ -1644,7 +1797,7 @@ export async function syncProjectForTurn(
   // failed, which gives an unreachable agent another chance on every sync.
   await Promise.all((agentsByProject[projectId] ?? []).map((agent) => registerAgent(agent)));
   if (!loadStarted.has(projectId)) return removed;
-  if (fork !== undefined) placeCarriedFork(projectId, fork, opensProject);
+  if (fork !== undefined) void placeCarriedFork(projectId, fork, opensProject);
   try {
     await subscribeProjectWorkflows(projectId);
   } catch (err) {
@@ -1703,7 +1856,7 @@ function placeCarriedFork(
   projectId: ProjectId,
   carried: DesktopSyncFork,
   opensProject: boolean,
-): void {
+): Promise<void> | undefined {
   const roster = agentsByProject[projectId] ?? [];
   const fork = roster.find((a) => a.id === carried.fork_id);
   if (fork === undefined) return;
@@ -1721,7 +1874,7 @@ function placeCarriedFork(
     if (opensProject) forksLoadedWithProject.add(fork.id);
     if (forksLoadedWithProject.has(fork.id)) return;
     eagerForks.add(fork.id);
-    if (!agentIsWorking(runtimes[fork.id])) void loadForkInheritedHistory(fork.id);
+    if (!agentIsWorking(runtimes[fork.id])) return loadForkInheritedHistory(fork.id);
   } else if (!forkHistoryLoaded.has(fork.id)) {
     forkHistoryPending.add(fork.id);
   }
@@ -1760,10 +1913,7 @@ export async function installDesktopSync(): Promise<() => void> {
   const unlisteners = await Promise.all([
     api.listenDesktopSyncProject(answerSyncRequest),
     api.listenDesktopRosterChanged(onRosterChanged),
-    // `loadWorkspace`, not `refreshProjectRegistry`: a change that arrives
-    // mid-read must schedule one more read, or the window applies a list
-    // from before it.
-    api.listenProjectsChanged(() => void loadWorkspace().catch(() => undefined)),
+    api.listenProjectsChanged(() => void refreshAfterHostChange().catch(() => undefined)),
     api.listenDesktopRunsChanged(onRunsChanged),
   ]);
   // Requests emitted before the listener existed (the window's first seconds,
@@ -1784,11 +1934,78 @@ export async function installDesktopSync(): Promise<() => void> {
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
 const syncsInFlight = new Set<string>();
 
+type LocalForkSubmit = {
+  projectId: ProjectId;
+  sourceId: AgentId;
+  onReady: (fork: AgentRecord) => void;
+  readyFork?: AgentId;
+};
+
+// Only the acknowledgement and invoke continuations use these callbacks.
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+const localForkSubmits = new Map<SendId, LocalForkSubmit>();
+
+export async function submitLocalFork(
+  target: api.ProjectSubmission,
+  sourceId: AgentId,
+  sendId: SendId,
+  text: string,
+  attachments: Parameters<typeof api.forkAndSend>[4],
+  onReady: (fork: AgentRecord) => void,
+): ReturnType<typeof api.forkAndSend> {
+  localForkSubmits.set(sendId, { projectId: target.projectId, sourceId, onReady });
+  try {
+    return await api.forkAndSend(target, sourceId, sendId, text, attachments);
+  } finally {
+    localForkSubmits.delete(sendId);
+  }
+}
+
+function confirmLocalFork(request: DesktopSyncRequest, result: DesktopSyncAck): DesktopSyncAck {
+  const carried = request.fork;
+  const sendId = carried?.local_send_id;
+  if (carried === undefined || sendId === undefined || result.status !== "ready") return result;
+  const submit = localForkSubmits.get(sendId);
+  const roster = agentsByProject[request.project_id] ?? [];
+  const fork = roster.find((agent) => agent.id === carried.fork_id);
+  if (
+    submit?.projectId !== request.project_id ||
+    submit.sourceId !== carried.source_agent_id ||
+    fork === undefined ||
+    fork.project_id !== submit.projectId ||
+    !result.listening_agents.includes(fork.id) ||
+    (submit.readyFork !== undefined && submit.readyFork !== fork.id)
+  ) {
+    return {
+      status: "failed",
+      message: "Switchboard could not connect the fork to its pending send.",
+    };
+  }
+  const ids = roster.map((agent) => agent.id);
+  const pane = paneOfAgent(request.project_id, ids, fork.id);
+  if (pane === null)
+    return { status: "failed", message: "Switchboard could not place the new fork." };
+  if (submit.readyFork === undefined) {
+    revealPane(request.project_id, ids, pane.id);
+    submit.onReady(fork);
+    submit.readyFork = fork.id;
+  }
+  return {
+    status: "local_fork_ready",
+    project_id: request.project_id,
+    fork_id: fork.id,
+    send_id: sendId,
+    listening_agents: result.listening_agents,
+  };
+}
+
 function answerSyncRequest(request: DesktopSyncRequest): void {
   if (syncsInFlight.has(request.request_id)) return;
   syncsInFlight.add(request.request_id);
   void syncProjectForTurn(request.project_id, request.fork)
-    .then((result) => api.desktopProjectSynced(request.request_id, result))
+    .then((result) =>
+      api.desktopProjectSynced(request.request_id, confirmLocalFork(request, result)),
+    )
     .catch((err: unknown) => {
       console.warn("[switchboard] project sync acknowledgement failed", {
         project_id: request.project_id,
@@ -1796,36 +2013,6 @@ function answerSyncRequest(request: DesktopSyncRequest): void {
       });
     })
     .finally(() => syncsInFlight.delete(request.request_id));
-}
-
-/// Branch `sourceId`'s conversation into a new agent and make it the live one.
-/// The compose box's Fork; the agent card's is [`forkAgentWithoutSending`].
-///
-/// What happens next depends on the harness:
-///
-/// - **Claude (lazy):** this registers and places the branch only. The caller's
-///   send right after is what materializes it as a harness session (Claude
-///   cannot copy a session; a branch only exists as a turn), so for Claude this
-///   must not be called without that send: the branch's session would never
-///   come into being until someone messages it.
-/// - **Codex (eager, `supportsForkWithoutTurn`):** the backend has already
-///   created the session, so the branch is complete on return, with its earlier
-///   conversation loaded, its load shown as failed, or its read left to a
-///   project reload under way. The load is awaited because the caller sends to
-///   the fork next, and that read must not overlap the fork's live first turn.
-export async function forkAgentIntoOwnPane(sourceId: AgentId): Promise<AgentRecord> {
-  const fork = await registerForkInOwnPane(sourceId);
-  if (supportsForkWithoutTurn(fork.harness)) {
-    // A failed load doesn't fail the fork: the fork is real, and the caller
-    // still sends to it rather than retrying into a second fork.
-    eagerForks.add(fork.id);
-    await loadForkInheritedHistory(fork.id);
-  } else {
-    // The branch does not exist yet — the send that follows this call is what
-    // materializes it — so the transcript cue arms here, before the first turn.
-    forkHistoryPending.add(fork.id);
-  }
-  return fork;
 }
 
 /// Fork a Codex agent and send nothing: the agent card's Fork item.
@@ -1850,8 +2037,7 @@ export async function forkAgentWithoutSending(sourceId: AgentId): Promise<AgentR
   return fork;
 }
 
-/// Register a branch and give it its own visible pane, for both Fork entry
-/// points.
+/// Register a branch from the agent card and give it its own visible pane.
 ///
 /// Ordering is load-bearing and mirrors the create/attach path:
 /// `registerAgent` first (it initializes the runtime *before* subscribing, so an
@@ -1882,36 +2068,6 @@ async function registerForkInOwnPane(sourceId: AgentId): Promise<AgentRecord> {
   }
   revealPane(fork.project_id, rosterIds, paneId);
   return fork;
-}
-
-/// A registered branch, and whether its event channel is live.
-///
-/// `unsubscribed` is **committed but unreachable**: the branch is durable and on
-/// screen, but subscribing to its channel failed, so a turn dispatched into it
-/// would spend real work on events that never arrive — and Tauri has no replay,
-/// so subscribing later cannot recover them.
-export type ReachableFork =
-  | { kind: "ready"; fork: AgentRecord }
-  | { kind: "unsubscribed"; fork: AgentRecord; message: string };
-
-/// Register a branch of `sourceId` and classify whether it can be sent to.
-///
-/// Deliberately does **not** touch recipient selection, dispatch, or compose
-/// state. Each caller finalizes its own composer on its own rules — plain mode
-/// clears before this call and hands the text back on failure, prompt mode holds
-/// everything until the send has dispatched and then retires it only if the
-/// composer still matches what it captured — and folding those into a shared
-/// helper is how an obsolete instance ends up retargeting a live one.
-export async function createReachableFork(sourceId: AgentId): Promise<ReachableFork> {
-  const fork = await forkAgentIntoOwnPane(sourceId);
-  if (runtimes[fork.id]?.listener_error != null) {
-    return {
-      kind: "unsubscribed",
-      fork,
-      message: `${fork.name} was created, but Switchboard couldn't connect to its updates — your message wasn't sent. Retry from the banner above, then send again.`,
-    };
-  }
-  return { kind: "ready", fork };
 }
 
 /// Forks whose inherited history has already been loaded. A Claude fork's
@@ -2230,6 +2386,11 @@ export async function loadAttachedAgentHistory(agentId: AgentId): Promise<void> 
 /// are no-ops for every non-fork agent.
 export function installForkHistoryRefresh(): void {
   setTurnTerminalHook((agentId, outcome, kind) => {
+    const projectId = agentRecordById(agentId)?.project_id;
+    if (projectId !== undefined) {
+      const read = archiveActivityReads.get(projectId);
+      if (read !== undefined) void refreshArchivedActivity(projectId, read);
+    }
     if (outcome !== "completed") return;
     // A Claude fork materializes during its first reply and its file is safe
     // to reread at once. A Codex fork's retry waits for the idle hook below.
@@ -2251,6 +2412,11 @@ export function installForkHistoryRefresh(): void {
   // fork showing a reply the reread couldn't match to its saved copy, which
   // would then appear twice; the failure stays on screen with Retry instead.
   setAgentIdleHook((agentId) => {
+    const projectId = agentRecordById(agentId)?.project_id;
+    if (projectId !== undefined) {
+      const read = archiveActivityReads.get(projectId);
+      if (read !== undefined) void refreshArchivedActivity(projectId, read);
+    }
     if (!eagerForks.has(agentId) || forkHistoryLoaded.has(agentId)) return;
     if (agentIsWorking(runtimes[agentId]) || showsUnmatchableReply(agentId)) return;
     void loadForkInheritedHistory(agentId);
@@ -2279,6 +2445,10 @@ function showsUnmatchableReply(agentId: AgentId): boolean {
 /// Test-only reset. Production never calls this; the module is a singleton, so
 /// tests reset between runs to avoid bleed.
 export const _testing = {
+  placeCarriedFork,
+  assumeProjectOpen(projectId: ProjectId): void {
+    if (!loadStarted.has(projectId)) loadStarted.set(projectId, Promise.resolve());
+  },
   reset(): void {
     forkHistoryLoaded.clear();
     forkHistoryPending.clear();
@@ -2294,6 +2464,8 @@ export const _testing = {
     setAgentIdleHook(undefined);
     setDispatchFailedHook(undefined);
     loaderGeneration += 1;
+    reconcileArchivedActivity([]);
+    for (const id of Object.keys(projectArchiveUpdates)) delete projectArchiveUpdates[id];
     readInFlight = null;
     readToken = null;
     readRequested = false;

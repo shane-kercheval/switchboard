@@ -244,7 +244,21 @@ async fn run(
 
 /// A tool error as the model reads it: a code it can act on and the message.
 fn error_body(code: &str, error: &AppError) -> String {
-    serde_json::json!({ "code": code, "message": error.to_string() }).to_string()
+    fn message(error: &AppError) -> String {
+        match error {
+            AppError::ProjectArchived { project_id, name } => {
+                format!(
+                    "Project {name} is archived. Call unarchive_project with project_id {project_id}, then retry."
+                )
+            }
+            AppError::ArchiveProjectBusy { name } => format!(
+                "Project {name} has admitted, queued, or running work. Wait with wait_agent or wait_workflow, stop the work you own, or ask the user before archiving."
+            ),
+            AppError::Shared(original) => message(original),
+            _ => error.to_string(),
+        }
+    }
+    serde_json::json!({ "code": code, "message": message(error) }).to_string()
 }
 
 /// Sends a progress notification on the call's token each time the wait

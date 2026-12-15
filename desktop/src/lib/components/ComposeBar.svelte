@@ -8,7 +8,7 @@
     runtimes,
     transcripts,
   } from "$lib/state/index.svelte";
-  import { createReachableFork, type ReachableFork } from "$lib/state/workspace.svelte";
+  import { submitLocalFork } from "$lib/state/workspace.svelte";
   import {
     agentForkBlock,
     projectFolderAvailable,
@@ -17,6 +17,11 @@
   import {
     addHeldForward,
     removeHeldForward,
+    recordRejectedCompose,
+    rejectedComposeFor,
+    takeRejectedCompose,
+    rejectedComposeStatus,
+    clearRejectedComposeStatus,
     forwardSourceKey,
     expandForwardSources,
     forwardSourceIds,
@@ -119,8 +124,8 @@
   import PromptComposer from "$lib/components/PromptComposer.svelte";
   import WorkflowMenu from "$lib/components/WorkflowMenu.svelte";
   import WorkflowComposer from "$lib/components/WorkflowComposer.svelte";
-  import WorkflowSteps from "$lib/components/WorkflowSteps.svelte";
-  import { workflowRuns, cancelRun, abandonRun, refreshRuns } from "$lib/state/workflows.svelte";
+  import WorkflowRunPanel from "$lib/components/WorkflowRunPanel.svelte";
+  import { workflowRuns, refreshRuns } from "$lib/state/workflows.svelte";
   import { clearReadingMode, enterReadingMode, isReadingMode } from "$lib/state/readingMode.svelte";
   import { preferences } from "$lib/preferences.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -2421,27 +2426,12 @@
     window.addEventListener("keydown", onKeydown, true);
     return disarm;
   }
-  // A Stop/Dismiss failure, surfaced inline in the held panel — without this a
-  // failed Dismiss is a silent dead button (the run stays held with no feedback).
-  let workflowRunError = $state<string | null>(null);
-
-  async function stopWorkflowRun(): Promise<void> {
-    if (activeWorkflowRun === null) return;
-    workflowRunError = null;
-    try {
-      await cancelRun(activeWorkflowRun.run_id);
-    } catch (err) {
-      workflowRunError = `Couldn't stop the workflow: ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
-  async function dismissWorkflowRun(): Promise<void> {
-    if (activeWorkflowRun === null) return;
-    workflowRunError = null;
-    try {
-      await abandonRun(projectId, activeWorkflowRun.run_id);
-    } catch (err) {
-      workflowRunError = `Couldn't dismiss the workflow: ${err instanceof Error ? err.message : String(err)}`;
-    }
+  function captureSubmission(): api.ProjectSubmission {
+    return {
+      projectId,
+      archiveRevision:
+        projects.list.find((project) => project.id === projectId)?.archive_revision ?? 0,
+    };
   }
 
   async function invokeWorkflowAction(): Promise<void> {
@@ -2451,7 +2441,10 @@
     clearStatus();
     // Captured before any await: the function's tail runs in a closure that can
     // outlive this `{#key projectId}`-remounted instance.
-    const invokedProjectId = projectId;
+    const target = captureSubmission();
+    const invokedProjectId = target.projectId;
+    const snapshot = captureCompose();
+    const steps = workflowForm?.steps ?? [];
     // Auto reading mode arms *before* the invoke, not after it succeeds: the
     // backend spawns the run task before its reply travels back, so an
     // instantly-failing run can reach its terminal — and run the flush that
@@ -2475,7 +2468,7 @@
         }
       }
       const runId = await api.invokeWorkflow(
-        projectId,
+        target,
         workflow.name,
         workflow.is_builtin,
         workflowInputs,
@@ -2489,10 +2482,9 @@
       // carries the *declared* step snapshot; `refreshRuns` upgrades it to the
       // resolved one, and progress events preserve `steps` while advancing
       // step/status (so the row survives even if every refresh fails).
-      const steps = workflowForm?.steps ?? [];
-      const existing = workflowRuns[projectId] ?? [];
+      const existing = workflowRuns[invokedProjectId] ?? [];
       if (!existing.some((r) => r.run_id === runId)) {
-        workflowRuns[projectId] = [
+        workflowRuns[invokedProjectId] = [
           ...existing,
           {
             run_id: runId,
@@ -2505,15 +2497,27 @@
           },
         ];
       }
-      // Best-effort upgrade to the authoritative resolved snapshot.
-      await refreshRuns(projectId);
-      removeWorkflow();
+      if (composeContentMatches(invokedProjectId, snapshot)) {
+        if (unmounted) {
+          clearCompose(invokedProjectId);
+          flush();
+          markComposerConsumed(invokedProjectId);
+        } else {
+          removeWorkflow();
+          persistComposeNow();
+        }
+      }
+      await refreshRuns(invokedProjectId);
     } catch (err) {
       // A rejection means validation failed before the run spawned — no run,
       // no terminal, so the arming above has nothing to clear it and is rolled
       // back here to restore the composer the error tells the user to retry in.
       if (armedReadingMode) clearReadingMode(invokedProjectId);
-      showError(`Couldn't run workflow: ${err instanceof Error ? err.message : String(err)}`);
+      recordRejectedCompose(
+        invokedProjectId,
+        composeContentMatches(invokedProjectId, snapshot) ? undefined : snapshot,
+        `Couldn't run workflow: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       invokingWorkflow = false;
     }
@@ -2545,11 +2549,12 @@
       return;
     }
     closeMentionMenu();
+    const target = captureSubmission();
     if (mode === "prompt" && selectedPrompt !== null) {
-      void dispatchPromptForkSend(attempt.source, selectedPrompt);
+      void dispatchPromptForkSend(target, attempt.source, selectedPrompt);
       return;
     }
-    void dispatchForkSend(attempt.source, draft.trim(), snapshotAttachments());
+    void dispatchForkSend(target, attempt.source, draft.trim(), snapshotAttachments());
   }
 
   /// Manual cross-agent forward (§7). Seeds the held "waiting for {agent}…" entry
@@ -2562,6 +2567,8 @@
   /// `attachments`, because a forward is still a send and the user's files ride it
   /// like any other message. On invalidate/cancel it restores the composer.
   function dispatchForward(
+    target: api.ProjectSubmission,
+    original: ComposeSnapshot,
     body: string,
     sources: ForwardSource[],
     attachments: Attachment[],
@@ -2578,7 +2585,7 @@
     // `heldForwards` store by *this* forward's project, not the reactive
     // `projectId` prop, which no longer resolves to it once the instance is gone
     // — otherwise the held entry is never removed and the "waiting…" row sticks.
-    const forwardProjectId = projectId;
+    const forwardProjectId = target.projectId;
     addHeldForward(forwardProjectId, {
       forwardId,
       sendId,
@@ -2592,80 +2599,35 @@
           body,
           expandForwardSources(orderedSources, projectId),
           forwardId,
-          forwardProjectId,
+          target,
         );
-        removeHeldForward(forwardProjectId, forwardId);
         if (outcome.status === "resolved") {
           // The forwarded replies can make the message too large for the CLI.
           // The composer was cleared when the hold began, so hand everything
           // back the way a failed forward does.
           const tooLarge = promptTooLarge(outcome.body, attachments);
           if (tooLarge !== null) {
-            restoreForward(body, orderedSources, attachments);
-            showError(`Forward not sent: ${tooLarge}`);
+            restoreRejectedCompose(forwardProjectId, original, `Forward not sent: ${tooLarge}`);
             return;
           }
-          // Dispatch the composed body as a normal send under this forward's
-          // send_id — the user message + responses render and group via the
-          // existing machinery. The forward marker is derived from the body's
-          // sentinel lines at render time (durable across reload). The body is
-          // always complete: any empty source invalidates instead of being
-          // silently skipped.
-          dispatchToRecipients(outcome.body, attachments, targets, sendId, forwardProjectId);
+          await dispatchToRecipients(outcome.body, attachments, targets, target, sendId);
         } else {
-          // invalidated (a source failed/cancelled, or any source resolved with
-          // no forwardable text) or the user cancelled — restore the composer.
-          restoreForward(body, orderedSources, attachments);
-          if (outcome.status === "invalidated") showError(`Forward not sent: ${outcome.reason}`);
+          restoreRejectedCompose(
+            forwardProjectId,
+            original,
+            outcome.status === "invalidated" ? `Forward not sent: ${outcome.reason}` : undefined,
+          );
         }
       } catch (err) {
+        restoreRejectedCompose(
+          forwardProjectId,
+          original,
+          `Forward failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
         removeHeldForward(forwardProjectId, forwardId);
-        showError(`Forward failed: ${err instanceof Error ? err.message : String(err)}`);
-        restoreForward(body, orderedSources, attachments);
       }
     })();
-  }
-
-  /// Restore a cancelled/invalidated forward's source chips, its typed text, and
-  /// its attachment chips — each only when the composer hasn't been touched since
-  /// (don't clobber a new draft/attachment the user started while the forward was
-  /// holding).
-  ///
-  /// **Known limitation (deferred):** this runs in the closure of the ComposeBar
-  /// instance that submitted the forward. If the user navigates away and back
-  /// while the forward is holding, that instance is unmounted on resolve, so the
-  /// held entry is still cleaned up but the typed text is **not** restored to the
-  /// (remounted) composer — narrow timing edge, small loss of the user's own
-  /// un-sent text.
-  ///
-  /// This is the same root cause as the captured-id fixes elsewhere in the
-  /// forward closures (held-store cleanup, the dispatch activity bump): the
-  /// forward lifecycle is owned by a `{#key projectId}`-remounted component that
-  /// is deliberately destroyed mid-hold, so anything the resolve closure touches
-  /// on the instance is suspect. Project-keyed *global* reads were re-pinned to a
-  /// captured id; instance-local reads like this restore are merely lost (no
-  /// cross-project corruption). The durable fix is to hoist the forward
-  /// dispatch/hold lifecycle into the project-scoped store layer (which already
-  /// survives remounts — that's why the `heldForwards` store works), so neither
-  /// cleanup, activity, nor restore depends on the submitting component being
-  /// alive. Deferred until forward-lifecycle code is next touched.
-  ///
-  /// The same gap covers every path that ends here — cancelled, invalidated,
-  /// IPC error, and a resolved body too large to dispatch — and has two more
-  /// faces that need no navigation: the "don't clobber" rules below restore
-  /// nothing into a draft the user started meanwhile (the sources are still
-  /// re-added to it), and the write-through at the end persists this instance's
-  /// locals, which after a remount are stale. The hoisting fix should close all
-  /// three at once rather than one failure mode at a time.
-  function restoreForward(body: string, sources: ForwardSource[], attachments: Attachment[]): void {
-    for (const source of sources) addForwardSource(source);
-    if (draft.trim() === "" && body !== "") {
-      draft = body;
-    }
-    if (attachmentChips.length === 0 && attachments.length > 0) {
-      commitChips(restoreChips(attachments));
-    }
-    persistComposeNow();
   }
 
   /// Manual forward into a prompt's arguments (§7) — the prompt-composer analogue
@@ -2679,6 +2641,8 @@
   /// any prompt send. On invalidate/cancel it restores the prompt composer and its
   /// attachment chips.
   function dispatchForwardPrompt(
+    target: api.ProjectSubmission,
+    original: ComposeSnapshot,
     prompt: Prompt,
     typedArgs: Record<string, string>,
     appended: string,
@@ -2704,7 +2668,7 @@
     // `dispatchForward`: this hold can outlive the `{#key projectId}`-remounted
     // ComposeBar instance, so the cleanup must key the global store by *this*
     // forward's project, not the now-stale reactive `projectId` prop.
-    const forwardProjectId = projectId;
+    const forwardProjectId = target.projectId;
     // body "" — a prompt forward composes server-side (render after fill), so
     // there's no pre-composed body to show; the held row names the prompt
     // instead so the wait isn't entirely content-free.
@@ -2740,162 +2704,187 @@
           appended,
           expandForwardSources(orderForwardSources(appendedSources, agents, projectId), projectId),
           forwardId,
-          forwardProjectId,
+          target,
         );
-        removeHeldForward(forwardProjectId, forwardId);
         if (outcome.status === "resolved") {
           const tooLarge = promptTooLarge(outcome.body, attachments);
           if (tooLarge !== null) {
-            restoreForwardPrompt(
-              prompt,
-              typedArgs,
-              appended,
-              argSources,
-              appendedSources,
-              attachments,
-            );
-            showError(`Forward not sent: ${tooLarge}`);
+            restoreRejectedCompose(forwardProjectId, original, `Forward not sent: ${tooLarge}`);
             return;
           }
-          dispatchToRecipients(outcome.body, attachments, targets, sendId, forwardProjectId);
+          await dispatchToRecipients(outcome.body, attachments, targets, target, sendId);
         } else {
-          restoreForwardPrompt(
-            prompt,
-            typedArgs,
-            appended,
-            argSources,
-            appendedSources,
-            attachments,
+          restoreRejectedCompose(
+            forwardProjectId,
+            original,
+            outcome.status === "invalidated" ? `Forward not sent: ${outcome.reason}` : undefined,
           );
-          if (outcome.status === "invalidated") showError(`Forward not sent: ${outcome.reason}`);
         }
       } catch (err) {
+        restoreRejectedCompose(
+          forwardProjectId,
+          original,
+          `Forward failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
         removeHeldForward(forwardProjectId, forwardId);
-        showError(`Forward failed: ${err instanceof Error ? err.message : String(err)}`);
-        restoreForwardPrompt(prompt, typedArgs, appended, argSources, appendedSources, attachments);
       }
     })();
   }
 
-  /// Restore a cancelled/invalidated prompt forward — but only into a pristine
-  /// plain composer, so a new prompt, draft, or attachment the user started while
-  /// the forward was holding is never clobbered. Same deferred navigate-away
-  /// limitation as `restoreForward`. The attachment chips are rebuilt from the
-  /// snapshot (the staged files persist on disk), preserving their original
-  /// labels.
-  function restoreForwardPrompt(
-    prompt: Prompt,
-    typedArgs: Record<string, string>,
-    appended: string,
-    argSources: Record<string, ForwardSource[]>,
-    appendedSources: ForwardSource[],
-    attachments: Attachment[],
-  ): void {
-    if (
-      mode !== "plain" ||
-      selectedPrompt !== null ||
-      draft.trim() !== "" ||
-      attachmentChips.length > 0
-    )
-      return;
-    selectedPrompt = prompt;
-    promptArgs = { ...typedArgs };
-    promptArgSources = { ...argSources };
-    promptAppendedSources = [...appendedSources];
-    appendedText = appended;
-    commitChips(restoreChips(attachments));
-    mode = "prompt";
-    persistComposeNow();
+  function captureCompose(): ComposeSnapshot {
+    return {
+      content: currentContent(),
+      selectedIds: [...selectedIds],
+      attachments: snapshotAttachments(),
+      forwards: currentForwards(),
+    };
   }
 
-  /// Dispatch `text` to `targets` under one send_id. Shared by the plain, prompt,
-  /// and forward paths — the prompt path renders first, then calls this with the
-  /// finished text and the recipients captured at click time (so toggling chips
-  /// mid-render can't redirect the send); the forward path passes the
-  /// backend-composed body and its own `sendId` (so it can key the forward
-  /// caption to the dispatched send).
-  ///
-  /// `dispatchProjectId` is the project this send belongs to, passed explicitly
-  /// rather than read from the `projectId` prop: the forward paths call this from
-  /// a closure that can outlive the `{#key projectId}`-remounted instance (the
-  /// user navigates away mid-hold), so the ambient prop may no longer point at the
-  /// submitting project — see `dispatchForward`. The live submit paths pass the
-  /// prop, which is correct there.
-  function dispatchToRecipients(
-    text: string,
-    attachments: Attachment[],
-    targets: AgentRecord[],
-    sendId: string = crypto.randomUUID(),
-    dispatchProjectId: ProjectId = projectId,
+  const emptyCompose: ComposeSnapshot = { content: { kind: "plain", draft: "" } };
+
+  function restoreRejectedCompose(
+    projectId: ProjectId,
+    original: ComposeSnapshot,
+    message?: string,
   ): void {
-    // Bump this project's local last-activity so it sorts/reads as active right
-    // away, before any turn event round-trips. Once per send action.
-    recordProjectsActivityLocally([dispatchProjectId], currentIsoTimestamp());
-    // Announce the send so transcripts containing its recipients follow the
-    // response, once per send action rather than once per recipient.
-    noteLocalSend(
-      dispatchProjectId,
-      sendId,
-      targets.map((target) => target.id),
-    );
-    // Register the whole recipient set *before* any IPC call, so one recipient's
-    // rejection can't erase an agent that was supposed to be in the send — and so
-    // the completion tracker can join sends queued onto the same busy agents into
-    // one queue-drained notification rather than notifying between turns. Only
-    // sends dispatched here are registered, which is what keeps workflow steps
-    // from notifying individually.
-    registerSend(
-      sendId,
-      dispatchProjectId,
-      // Empty, not a placeholder: an unknown name is the tracker's to interpret,
-      // and it drops the body's project prefix rather than inventing one. A
-      // literal app name here would read "Switchboard: alice" — the app name is
-      // already on the notification.
-      projects.list.find((p) => p.id === dispatchProjectId)?.name ?? "",
-      targets.map((a) => ({ id: a.id, name: a.name })),
-    );
-    // Auto reading mode arms once per send, and only when the send actually has
-    // recipients — mirroring `registerSend`'s guard, since with nothing
-    // registered there would be no settlement to turn the mode back off. Keyed
-    // to `dispatchProjectId`, not the viewed project: a held forward arms the
-    // project it dispatches into, and the mode self-clears when that project
-    // goes quiet. `enterReadingMode` (not toggle) so a send landing while the
-    // mode is already on leaves it on.
-    if (targets.length > 0 && preferences.auto_reading_mode) enterReadingMode(dispatchProjectId);
-    for (const agent of targets) {
-      const userTurnId = crypto.randomUUID();
-      // Every recipient gets the SAME snapshotted attachment list (one shared
-      // staged file per attachment), so hydration groups the fan-out's chips
-      // once and no recipient can drift to a different set.
-      dispatchUserTurn(agent.id, userTurnId, text, attachments, sendId);
-      // Per-recipient, fire-and-forget: an idle recipient starts immediately, a
-      // busy one queues. A single recipient's IPC failure fails only its bubble.
-      void (async () => {
-        try {
-          const messageId = await api.sendMessage(agent.id, text, sendId, attachments);
-          recordSendAccepted(agent.id, userTurnId, messageId);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          showError(`Send failed: ${message}`);
-          failSendStart(agent.id, userTurnId, { message, kind: "adapter_failure" });
-        }
-      })();
+    if (composeContentMatches(projectId, emptyCompose)) {
+      writeRestoredCompose(projectId, original);
+      recordRejectedCompose(projectId, undefined, message);
+    } else {
+      recordRejectedCompose(projectId, original, message);
     }
   }
 
-  /// Branch `source` and send this message as the branch's first turn.
-  ///
-  /// Registration must land *before* the send: the branch's session does not
-  /// exist until a turn dispatches into it, so there is no agent to send to
-  /// until `forkAgentIntoOwnPane` resolves. That await is also why this is the
-  /// one send path that can fail before any optimistic turn exists — a fork
-  /// rejection (parent busy, no session, wrong harness) leaves the compose bar
-  /// exactly as the user left it, text and all, so they can retry after
-  /// waiting or cancelling.
-  ///
-  /// Once registered, the message goes through the **normal** send path: same
-  /// journaling, same queueing, same dispatch. The branch is an ordinary agent
-  /// from that moment on.
+  function writeRestoredCompose(projectId: ProjectId, snapshot: ComposeSnapshot): void {
+    setContent(projectId, snapshot.content);
+    setForwards(projectId, snapshot.forwards ?? emptyForwards());
+    setAttachments(projectId, snapshot.attachments ?? []);
+    flush();
+    markComposerConsumed(projectId);
+  }
+
+  function recoverEarlierDraft(): void {
+    const recovered = takeRejectedCompose(projectId);
+    if (recovered === undefined) return;
+    if (!composeContentMatches(projectId, emptyCompose)) {
+      recordRejectedCompose(projectId, captureCompose());
+    }
+    writeRestoredCompose(projectId, recovered);
+  }
+
+  $effect(() => {
+    const message = rejectedComposeStatus(projectId);
+    if (message === undefined) return;
+    untrack(() => {
+      clearRejectedComposeStatus(projectId);
+      showError(message);
+    });
+  });
+
+  function registerOutgoingSend(
+    text: string,
+    attachments: Attachment[],
+    targets: AgentRecord[],
+    sendId: string,
+    dispatchProjectId: ProjectId,
+  ): Map<AgentId, string> {
+    recordProjectsActivityLocally([dispatchProjectId], currentIsoTimestamp());
+    noteLocalSend(
+      dispatchProjectId,
+      sendId,
+      targets.map((agent) => agent.id),
+    );
+    registerSend(
+      sendId,
+      dispatchProjectId,
+      projects.list.find((project) => project.id === dispatchProjectId)?.name ?? "",
+      targets.map((agent) => ({ id: agent.id, name: agent.name })),
+    );
+    if (targets.length > 0 && preferences.auto_reading_mode) enterReadingMode(dispatchProjectId);
+    return new Map(
+      targets.map((agent) => {
+        const userTurnId = crypto.randomUUID();
+        dispatchUserTurn(agent.id, userTurnId, text, attachments, sendId);
+        return [agent.id, userTurnId];
+      }),
+    );
+  }
+
+  async function dispatchToRecipients(
+    text: string,
+    attachments: Attachment[],
+    targets: AgentRecord[],
+    target: api.ProjectSubmission,
+    sendId = crypto.randomUUID(),
+  ): Promise<void> {
+    const rows = registerOutgoingSend(text, attachments, targets, sendId, target.projectId);
+    try {
+      await api.sendMessage(
+        target,
+        targets.map((agent) => agent.id),
+        text,
+        sendId,
+        attachments,
+        ({ agent_id, outcome }) => {
+          const userTurnId = rows.get(agent_id);
+          if (userTurnId === undefined) return;
+          rows.delete(agent_id);
+          if ("Ok" in outcome) {
+            recordSendAccepted(agent_id, userTurnId, outcome.Ok);
+          } else {
+            showError(`Send failed: ${outcome.Err}`);
+            failSendStart(agent_id, userTurnId, { message: outcome.Err, kind: "adapter_failure" });
+          }
+        },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      for (const [agentId, userTurnId] of rows) {
+        failSendStart(agentId, userTurnId, { message, kind: "adapter_failure" });
+      }
+      throw err;
+    }
+  }
+
+  async function dispatchForkFirstSend(
+    target: api.ProjectSubmission,
+    source: AgentRecord,
+    text: string,
+    attachments: Attachment[],
+  ): Promise<Awaited<ReturnType<typeof api.forkAndSend>>> {
+    const sendId = crypto.randomUUID();
+    let row: { agentId: AgentId; userTurnId: string } | undefined;
+    try {
+      const result = await submitLocalFork(target, source.id, sendId, text, attachments, (fork) => {
+        const userTurnId = registerOutgoingSend(
+          text,
+          attachments,
+          [fork],
+          sendId,
+          target.projectId,
+        ).get(fork.id);
+        if (userTurnId !== undefined) row = { agentId: fork.id, userTurnId };
+      });
+      if (row !== undefined) {
+        if ("Ok" in result.outcome)
+          recordSendAccepted(row.agentId, row.userTurnId, result.outcome.Ok);
+        else
+          failSendStart(row.agentId, row.userTurnId, {
+            message: result.outcome.Err,
+            kind: "adapter_failure",
+          });
+      }
+      return result;
+    } catch (error) {
+      if (row !== undefined) {
+        const message = error instanceof Error ? error.message : String(error);
+        failSendStart(row.agentId, row.userTurnId, { message, kind: "adapter_failure" });
+      }
+      throw error;
+    }
+  }
+
   /// Give back a send that never dispatched, without destroying anything newer.
   ///
   /// **Merges against the store, not this instance's locals.** Two things can
@@ -2931,6 +2920,7 @@
   }
 
   async function dispatchForkSend(
+    target: api.ProjectSubmission,
     source: AgentRecord,
     text: string,
     attachments: Attachment[],
@@ -2973,33 +2963,18 @@
     // operation must not interleave with.
     let outcome: { message: string; tone: "error" | "notice" } | undefined;
     try {
-      let created: ReachableFork;
-      try {
-        created = await createReachableFork(source.id);
-      } catch (err) {
-        outcome = {
-          message: `Fork failed: ${err instanceof Error ? err.message : String(err)}`,
-          tone: "error",
-        };
-        restoreCapturedSend(text, carried);
-        return;
-      }
+      const created = await dispatchForkFirstSend(target, source, text, attachments);
       selectForkIfRecipientsUnchanged(capturedRecipients, created.fork.id);
-      // **Committed is not the same as reachable.** Hand the message back — the
-      // branch stays visible with its retry, and the next send materializes it,
-      // which is the ordinary self-healing path for a fork whose first turn never
-      // ran.
-      if (created.kind === "unsubscribed") {
-        outcome = { message: created.message, tone: "error" };
+      if ("Err" in created.outcome) {
+        outcome = { message: forkSendFailure(created.fork, created.outcome.Err), tone: "error" };
         restoreCapturedSend(text, carried);
         return;
       }
-      // Otherwise the send always completes, even if this bar is gone. Abandoning
-      // the first message would leave a promptless fork — the one state this
-      // design exists to make impossible, since Claude refuses a promptless fork
-      // and the branch would never materialize.
-      dispatchToRecipients(text, attachments, [created.fork]);
       sendGeneration += 1;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      outcome = { message: `Fork failed: ${message}`, tone: "error" };
+      restoreCapturedSend(text, carried);
     } finally {
       // Published through the claim so a failure raised after this bar is gone
       // still reaches whichever composer the user is looking at.
@@ -3141,7 +3116,17 @@
   /// content they abandoned. After it, the branch exists and dispatch is
   /// mandatory — abandoning it leaves the promptless fork this whole design exists
   /// to prevent — so the send goes and the newer composer is preserved instead.
-  async function dispatchPromptForkSend(source: AgentRecord, prompt: Prompt): Promise<void> {
+  function forkSendFailure(fork: AgentRecord, reason: string): string {
+    return runtimes[fork.id]?.listener_error != null
+      ? `${fork.name} was created, but Switchboard couldn't connect to its updates. Retry from the banner above, then send again.`
+      : `${fork.name} was created. Its first send failed: ${reason}`;
+  }
+
+  async function dispatchPromptForkSend(
+    target: api.ProjectSubmission,
+    source: AgentRecord,
+    prompt: Prompt,
+  ): Promise<void> {
     // The whole composer, not just the prompt: an attachment staged or a forward
     // configured since submit has to count as divergence, or finalizing would
     // discard it.
@@ -3250,22 +3235,25 @@
       }
 
       setOperationPhase(projectId, opId, { name: "registering" });
-      let created: ReachableFork;
+      let created: Awaited<ReturnType<typeof api.forkAndSend>>;
       try {
-        created = await createReachableFork(source.id);
+        created = await dispatchForkFirstSend(target, source, finalText, attachments);
       } catch (err) {
-        // The prompt was never cleared, so there is nothing to hand back.
+        if (!composeContentMatches(target.projectId, snapshot)) {
+          recordRejectedCompose(target.projectId, snapshot);
+        }
         const message = err instanceof Error ? err.message : String(err);
         outcome = { message: `Fork failed: ${message}`, tone: "error" };
         return;
       }
-      if (created.kind === "unsubscribed") {
+      if ("Err" in created.outcome) {
+        if (!composeContentMatches(target.projectId, snapshot)) {
+          recordRejectedCompose(target.projectId, snapshot);
+        }
         selectForkIfRecipientsUnchanged(snapshot.selectedIds ?? [], created.fork.id);
-        outcome = { message: created.message, tone: "error" };
+        outcome = { message: forkSendFailure(created.fork, created.outcome.Err), tone: "error" };
         return;
       }
-      // Committed and reachable: the send is no longer optional.
-      dispatchToRecipients(finalText, attachments, [created.fork]);
       const retired = retireConsumedCompose(snapshot);
       if (retired) {
         selectForkIfRecipientsUnchanged(snapshot.selectedIds ?? [], created.fork.id);
@@ -3302,6 +3290,7 @@
     // Snapshot the whole chip set once, up front (before any await), so a
     // mid-render chip edit can't change what gets sent — same discipline as the
     // prompt/recipient snapshots below.
+    const target = captureSubmission();
     const attachments = snapshotAttachments();
 
     if (mode === "prompt" && selectedPrompt !== null) {
@@ -3328,6 +3317,8 @@
         promptMenuOpen = false;
         closeMentionMenu();
         dispatchForwardPrompt(
+          target,
+          captureCompose(),
           prompt,
           { ...promptArgs },
           appended,
@@ -3444,7 +3435,15 @@
           outcomeForClaim = { message: `Not sent: ${tooLarge}`, tone: "error" };
           return;
         }
-        dispatchToRecipients(finalText, attachments, targets);
+        try {
+          await dispatchToRecipients(finalText, attachments, targets, target);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!composeContentMatches(target.projectId, snapshot))
+            recordRejectedCompose(target.projectId, snapshot);
+          outcomeForClaim = { message: `Send failed: ${message}`, tone: "error" };
+          return;
+        }
         // Prompt selection is not sticky: a successful send returns to the plain
         // composer (recipients stay selected). Appended text is consumed, not
         // carried back. Retired under compare-and-set for the same reason the fork
@@ -3477,7 +3476,9 @@
     // their chips if the forward fails.
     if (forwardSources.length > 0) {
       closeMentionMenu();
-      dispatchForward(draft.trim(), [...forwardSources], attachments, [...selectedAgents]);
+      dispatchForward(target, captureCompose(), draft.trim(), [...forwardSources], attachments, [
+        ...selectedAgents,
+      ]);
       draft = "";
       forwardSources = [];
       commitChips([]);
@@ -3486,7 +3487,12 @@
       return;
     }
 
-    dispatchToRecipients(draft.trim(), attachments, [...selectedAgents]);
+    const original = captureCompose();
+    const dispatch = dispatchToRecipients(draft.trim(), attachments, [...selectedAgents], target);
+    void dispatch.catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      restoreRejectedCompose(target.projectId, original, `Send failed: ${message}`);
+    });
     // The optimistic user turns are now in the transcript; clear for the next
     // message (recipients stay selected — sticky). Chips clear with the text;
     // their staged files persist on disk for the send.
@@ -3526,23 +3532,28 @@
     untrack(() => reprojectFromStore());
   });
 
-  /// Re-read the store into this bar's locals. Covers both directions a
-  /// continuation can write: retiring content it consumed, and handing back a
-  /// send that never dispatched. Only plain content is projected — the paths that
-  /// signal are the ones that write plain content, and resolving a prompt would
-  /// need the (async) prompt cache.
+  /// Re-read the store after a continuation retires or recovers a draft.
+  /// Saved prompts and workflows resolve through the same path as on mount.
   function reprojectFromStore(): void {
     const stored = getCompose(projectId);
+    removeWorkflow();
+    workflowRestoreFailed = false;
     selectedPrompt = null;
     promptArgs = {};
-    promptArgSources = {};
-    promptAppendedSources = [];
+    promptArgSources = stored.forwards?.promptArgs ?? {};
+    promptAppendedSources = stored.forwards?.promptAppended ?? [];
+    workflowForwardSources = stored.forwards?.workflowFields ?? {};
     forwardSources = stored.forwards?.message ?? [];
     focusPromptFieldOnMount = false;
     appendedText = "";
     draft = stored.content.kind === "plain" ? stored.content.draft : "";
     attachmentChips = restoreChips(stored.attachments ?? []);
     mode = "plain";
+    pendingRestore = stored.content.kind === "prompt" ? stored.content : null;
+    pendingWorkflowRestore = stored.content.kind === "workflow" ? stored.content : null;
+    restoring = pendingRestore !== null || pendingWorkflowRestore !== null;
+    if (pendingRestore !== null) void resolvePendingPrompt();
+    if (pendingWorkflowRestore !== null) void loadWorkflows().then(tryRestoreWorkflow);
   }
 
   function persistComposeNow(): void {
@@ -3600,66 +3611,7 @@
 {#if activeWorkflowRun || !readingMode}
   <div class="bg-raised px-4 pt-2 pb-4" data-testid="compose-strip" bind:this={composeEl}>
     {#if activeWorkflowRun}
-      <!-- A workflow occupies this project: the live progress view *replaces* the
-         compose box (not merely disables it), so queueing a message mid-run is
-         structurally impossible. A `running` run shows progress with a Stop; a
-         `failed`/`interrupted` run is held with a Dismiss until abandoned. -->
-      <div
-        class="border-border bg-raised rounded-xl border p-3 shadow-[0_10px_32px_rgba(0,0,0,0.08)]"
-        data-testid="workflow-run-live"
-        data-run-status={activeWorkflowRun.status}
-      >
-        <div class="mb-2 flex items-center justify-between gap-2">
-          <span class="text-fg min-w-0 truncate text-sm font-semibold"
-            >{activeWorkflowRun.workflow}</span
-          >
-          {#if activeWorkflowRun.status === "running"}
-            <button
-              type="button"
-              data-testid="workflow-run-stop"
-              onclick={() => void stopWorkflowRun()}
-              aria-label="Stop workflow"
-              class="text-muted hover:bg-status-failed-soft/70 hover:text-status-failed focus-visible:ring-focus inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-xs transition-colors focus-visible:ring-1 focus-visible:outline-none"
-            >
-              <StopIcon class="size-4" />
-              Stop
-            </button>
-          {:else}
-            <button
-              type="button"
-              data-testid="workflow-run-dismiss"
-              onclick={() => void dismissWorkflowRun()}
-              class="text-muted hover:bg-panel hover:text-fg focus-visible:ring-focus inline-flex h-7 shrink-0 items-center rounded-full px-2.5 text-xs transition-colors focus-visible:ring-1 focus-visible:outline-none"
-            >
-              Dismiss
-            </button>
-          {/if}
-        </div>
-        {#if activeWorkflowRun.steps.length > 0}
-          <WorkflowSteps
-            steps={activeWorkflowRun.steps}
-            mode="live"
-            current={activeWorkflowRun.step}
-            status={activeWorkflowRun.status}
-            reason={activeWorkflowRun.reason}
-          />
-        {:else}
-          <!-- Steps absent (legacy run file, or a brief pre-refresh window): fall back
-             to a count line so the view is never empty. -->
-          <p class="text-muted text-sm" data-testid="workflow-run-fallback">
-            Step {activeWorkflowRun.step + 1} of {activeWorkflowRun.total}{#if activeWorkflowRun.status !== "running"}
-              · {activeWorkflowRun.status}{/if}
-          </p>
-          {#if activeWorkflowRun.reason}
-            <p class="text-status-failed mt-1 text-xs">{activeWorkflowRun.reason}</p>
-          {/if}
-        {/if}
-        {#if workflowRunError}
-          <p class="text-status-failed mt-2 text-xs" data-testid="workflow-run-error">
-            {workflowRunError}
-          </p>
-        {/if}
-      </div>
+      <WorkflowRunPanel {projectId} run={activeWorkflowRun} />
     {:else}
       <div
         class={cn(
@@ -4517,6 +4469,11 @@
             </button>
           {/if}
         </p>
+      {/if}
+      {#if rejectedComposeFor(projectId) !== undefined}
+        <Button variant="ghost" size="sm" onclick={recoverEarlierDraft}
+          >Recover earlier draft</Button
+        >
       {/if}
       {#if sendNotice}
         <!-- Announced for the same reason as the error above: a fork refused

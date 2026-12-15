@@ -17,8 +17,12 @@ const invokeMock = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promis
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: Record<string, unknown>) => invokeMock(cmd, args),
 }));
+const eventListeners = new Map<string, (event: { payload: unknown }) => void>();
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => vi.fn()),
+  listen: vi.fn(async (name: string, listener: (event: { payload: unknown }) => void) => {
+    eventListeners.set(name, listener);
+    return () => eventListeners.delete(name);
+  }),
 }));
 type RevealProjectBranchResult =
   | { kind: "revealed" }
@@ -909,6 +913,11 @@ describe("ProjectsSidebar — archive + view toggle", () => {
 
   it("Archive item calls through and the row leaves the Active view", async () => {
     await renderWith([projectIn(A1, "alpha", "/work/a")]);
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === "workspace_status") return { persistable: true };
+      if (cmd === "list_projects") return [projectIn(A1, "alpha", "/work/a", true)];
+      return null;
+    });
     await openProjectActions();
     await fireEvent.click(await screen.findByTestId("project-action-archive"));
 
@@ -933,6 +942,152 @@ describe("ProjectsSidebar — archive + view toggle", () => {
       archived: false,
     });
   });
+
+  it.each(["agent", "workflow"] as const)(
+    "keeps an unopened busy legacy archive visible until its %s is stopped",
+    async (kind): Promise<void> => {
+      let working = true;
+      const archive = { ...projectIn(A1, "alpha", "/work/a", true), archive_revision: 1 };
+      const stopCommand = kind === "agent" ? "cancel_agent" : "cancel_workflow_run";
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === "workspace_status") return { persistable: true };
+        if (cmd === "list_projects") return [archive];
+        if (cmd === "archived_project_activity")
+          return {
+            busy_agents: working && kind === "agent" ? ["agent-a"] : [],
+            run_id: working && kind === "workflow" ? "run-a" : null,
+          };
+        if (cmd === stopCommand) working = false;
+        return null;
+      });
+      const ws = await loadWorkspace();
+      await ws.loadWorkspace();
+      render(ProjectsSidebar, { props: noopProps });
+
+      expect(await screen.findByTestId("project-archived-status")).toHaveTextContent("Archived");
+      await openProjectActions();
+      expect(await screen.findByTestId("project-action-archive")).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      await fireEvent.keyDown(document, { key: "Escape" });
+      await fireEvent.click(screen.getByTestId("project-cancel"));
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === stopCommand)).toBe(true);
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "open_project")).toBe(false);
+      await waitFor(() => expect(screen.queryByTestId("project-row")).toBeNull());
+
+      await fireEvent.click(screen.getByTestId("project-view-archived"));
+      expect(await screen.findByTestId("project-row")).toHaveTextContent("alpha");
+      expect(screen.queryByTestId("project-cancel")).toBeNull();
+    },
+  );
+
+  it("retires a seeded archived workflow on its terminal event even during an old activity read", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const late = deferred<{ busy_agents: string[]; run_id: string }>();
+      const archived = { ...project(PROJECT_1), archived: true, archive_revision: 1 };
+      const run = { run_id: "run-a", workflow: "review", step: 1, total: 2 };
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === "workspace_status") return { persistable: true };
+        if (cmd === "list_projects") return [archived];
+        if (cmd === "list_workflow_runs")
+          return [{ ...run, steps: [], reason: null, status: "running" }];
+        if (cmd === "archived_project_activity") {
+          if (++reads > 1) return late.promise;
+          return { busy_agents: [], run_id: "run-a" };
+        }
+        return null;
+      });
+      const ws = await loadWorkspace();
+      const workflowState = await import("$lib/state/workflows.svelte");
+      await ws.loadWorkspace();
+      await workflowState.subscribeProjectWorkflows(PROJECT_1);
+      const progress = eventListeners.get(`workflow:${PROJECT_1}`)!;
+      render(ProjectsSidebar, { props: noopProps });
+      await fireEvent.click(screen.getByRole("button", { name: "Stop workflow" }));
+      expect(invokeMock).toHaveBeenCalledWith("cancel_workflow_run", { runId: "run-a" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reads).toBe(2);
+      progress({ payload: { ...run, status: "failed", reason: "fixture failure" } });
+      await tick();
+      expect(screen.queryByTestId("project-row")).toBeNull();
+
+      late.resolve({ busy_agents: [], run_id: "run-a" });
+      await fireEvent.click(screen.getByTestId("project-view-archived"));
+      expect(screen.getByTestId("project-workflow-failed")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Stop workflow" })).toBeNull();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["queued send", "running context report"] as const)(
+    "keeps a loaded archive in Active until its %s stops",
+    async (kind) => {
+      const state = await loadState();
+      const ws = await loadWorkspace();
+      const record = agent(AGENT_1, PROJECT_1);
+      ws.projects.list = [{ ...project(PROJECT_1), archived: true }];
+      ws.agentsByProject[PROJECT_1] = [record];
+      await state.registerAgent(record);
+      const channel = eventListeners.get(`agent:${AGENT_1}`)!;
+      const sendId = "legacy-send";
+      const messageId = "legacy-message";
+      const at = record.created_at;
+      if (kind === "queued send") {
+        state.dispatchUserTurn(AGENT_1, "legacy-user", "pending", [], sendId, at);
+        state.recordSendAccepted(AGENT_1, "legacy-user", messageId);
+      } else {
+        invokeMock.mockResolvedValueOnce(messageId);
+        await state.dispatchContextReport(AGENT_1, sendId, "legacy-request", at);
+        channel({
+          payload: {
+            type: "turn_start",
+            turn_id: "legacy-turn",
+            message_id: messageId,
+            send_id: sendId,
+            started_at: at,
+          },
+        });
+        expect(state.runtimes[AGENT_1]?.context_report_request?.phase).toBe("running");
+        expect(state.transcripts[AGENT_1] ?? []).toHaveLength(0);
+      }
+      render(ProjectsSidebar, { props: noopProps });
+      expect(await screen.findByTestId("project-archived-status")).toHaveTextContent("Archived");
+      await fireEvent.click(screen.getByTestId("project-cancel"));
+      if (kind === "queued send") {
+        expect(invokeMock).toHaveBeenCalledWith("cancel_send", { sendId, recipients: [AGENT_1] });
+        channel({
+          payload: {
+            type: "message_cancelled",
+            message_id: messageId,
+            send_id: sendId,
+            agent_id: AGENT_1,
+            at,
+          },
+        });
+      } else {
+        expect(invokeMock).toHaveBeenCalledWith("cancel_agent", { agentId: AGENT_1 });
+        channel({
+          payload: {
+            type: "turn_end",
+            turn_id: "legacy-turn",
+            outcome: { status: "cancelled", source: "user" },
+            ended_at: at,
+          },
+        });
+      }
+      await tick();
+      expect(screen.queryByTestId("project-row")).toBeNull();
+      await fireEvent.click(screen.getByTestId("project-view-archived"));
+      expect(screen.getByTestId("project-row")).toBeInTheDocument();
+      expect(screen.queryByTestId("project-cancel")).toBeNull();
+    },
+  );
 
   it("on an unavailable row both Archive and Delete stay enabled", async () => {
     await renderWith([{ ...projectIn(A1, "alpha", "/work/a"), directory_available: false }]);

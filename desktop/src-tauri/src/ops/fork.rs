@@ -55,7 +55,9 @@ use serde::Serialize;
 use switchboard_core::{AgentId, AgentRecord, ProjectId, SendId, render_prompt_with_attachments};
 use switchboard_harness::check_prompt_size;
 
-use crate::commands::{fork_agent_impl, list_project_agents_readonly_impl, open_project_impl};
+use crate::commands::{
+    fork_agent_in_project, list_project_agents_readonly_impl, open_project_impl,
+};
 use crate::error::AppError;
 use crate::state::{AppState, lock};
 
@@ -217,6 +219,14 @@ async fn run(
         Err(_) if state.ledger.cancel_requested(send_id) => {
             settle_cancelled(state, send_id).map(|send| ForkReceipt { fork, send })
         }
+        Err(error @ AppError::ProjectArchived { .. }) if fork.is_some() => {
+            let error = Arc::new(error);
+            state
+                .ledger
+                .reject_undispatched(send_id, error_code(&error), &error.to_string());
+            state.ledger.refuse_fork_attempt(send_id, &error);
+            Err(AppError::Shared(error))
+        }
         // The fork exists, so the key stays: the refusal goes on the
         // recipient, the entry settles, and the receipt reports both, so a
         // repeat under the key sends again to this fork.
@@ -325,6 +335,7 @@ async fn run_inner(
     } = plan;
     // Every attempt, before the fork is created: a file that cannot be read
     // refuses the request with no fork made.
+    crate::admission::check(state, project_id, None)?;
     attach::check_within(state, budget, &attachments).await?;
     open_project_impl(state, project_id)?;
     let project = lock(&state.projects)
@@ -350,29 +361,9 @@ async fn run_inner(
         });
     }
     let text = render_body(state, home_dir, project_id, body.into(), budget).await?;
+    let admission = crate::admission::reserve(state, project_id, None)?;
     if fork.is_none() {
-        let source_record = list_project_agents_readonly_impl(state, project_id)?
-            .into_iter()
-            .find(|a| a.id == source);
-        let source_name = source_record
-            .as_ref()
-            .map_or_else(|| source.to_string(), |a| a.name.clone());
-        // A Codex fork runs `codex` on the login-shell PATH, whose capture at
-        // launch can take seconds: waited for here, under the budget, so a
-        // stop ends it; the creation then finds it settled.
-        if source_record.is_some_and(|a| a.harness.supports_fork_without_turn()) {
-            match budget.run(crate::commands::fork_path_ready()).await {
-                Outcome::Done(_) => {}
-                Outcome::Timeout => {
-                    return Err(AppError::TimedOut {
-                        what: "waiting for the login-shell PATH",
-                    });
-                }
-                Outcome::Cancelled => return Err(AppError::Interrupted),
-            }
-        }
-        await_source_released(state, source, &source_name, budget).await?;
-        let created = fork_agent_impl(state, source, home_dir, &state.codex_binary).await?;
+        let created = create_fork(state, &admission, project_id, source, home_dir, budget).await?;
         state.ledger.attach_fork(send_id, &created);
         *fork = Some(created);
     }
@@ -395,6 +386,7 @@ async fn run_inner(
     let carried = SyncFork {
         fork_id,
         source_agent_id: source,
+        local_send_id: None,
     };
     let report = match budget
         .run_with_grace(state.desktop_sync.ensure_ready(project_id, Some(carried)))
@@ -409,13 +401,15 @@ async fn run_inner(
     // After the window has the project open, as a send copies: see `attach`.
     // A copy that fails leaves the fork without its message, which the retry
     // rule above covers: the same key sends to this fork again.
-    let attachments = attach::stage(state, project_id, &attachments, budget.cancel_token()).await?;
+    let staged = attach::stage(state, project_id, &attachments, budget.cancel_token()).await?;
+    let attachments = &staged.attachments;
     if !attachments.is_empty() {
-        check_prompt_size(&render_prompt_with_attachments(&text, &attachments))
+        check_prompt_size(&render_prompt_with_attachments(&text, attachments))
             .map_err(AppError::PromptTooLarge)?;
     }
-    dispatch_recipients(
+    let result = dispatch_recipients(
         state,
+        &admission,
         home_dir,
         send_id,
         &[fork_id],
@@ -423,7 +417,43 @@ async fn run_inner(
         &unheard,
         &roster,
         &text,
-        &attachments,
+        attachments,
     )
-    .await
+    .await;
+    if state.ledger.dispatched_any(send_id) {
+        staged.keep();
+    }
+    result
+}
+
+async fn create_fork(
+    state: &AppState,
+    admission: &crate::admission::Reservation<'_>,
+    project_id: ProjectId,
+    source: AgentId,
+    home_dir: &Path,
+    budget: &WaitBudget,
+) -> Result<AgentRecord, AppError> {
+    let source_record = list_project_agents_readonly_impl(state, project_id)?
+        .into_iter()
+        .find(|a| a.id == source);
+    let source_name = source_record
+        .as_ref()
+        .map_or_else(|| source.to_string(), |a| a.name.clone());
+    // A Codex fork runs `codex` on the login-shell PATH, whose capture at
+    // launch can take seconds: waited for here, under the budget, so a
+    // stop ends it; the creation then finds it settled.
+    if source_record.is_some_and(|a| a.harness.supports_fork_without_turn()) {
+        match budget.run(crate::commands::fork_path_ready()).await {
+            Outcome::Done(_) => {}
+            Outcome::Timeout => {
+                return Err(AppError::TimedOut {
+                    what: "waiting for the login-shell PATH",
+                });
+            }
+            Outcome::Cancelled => return Err(AppError::Interrupted),
+        }
+    }
+    await_source_released(state, source, &source_name, budget).await?;
+    fork_agent_in_project(state, admission, source, home_dir).await
 }

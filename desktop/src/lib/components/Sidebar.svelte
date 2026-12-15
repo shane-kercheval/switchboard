@@ -36,6 +36,7 @@
   import {
     conversations,
     forkAgentWithoutSending,
+    projects,
     historyRetryBlock,
     removeAgent,
     renameAgent,
@@ -139,6 +140,9 @@
     agents,
     onAddAgent,
   }: { projectId: ProjectId; agents: AgentRecord[]; onAddAgent?: () => void } = $props();
+  const projectArchived = $derived(
+    projects.list.find((project) => project.id === projectId)?.archived === true,
+  );
 
   // Pane membership + visibility for this project's roster. The eye toggle and
   // the move-to-pane actions both key off the same optional-membership model.
@@ -761,6 +765,7 @@
 
   async function startCompaction(agentId: AgentId): Promise<void> {
     disarmCompaction();
+    if (projectArchived) return;
     await dispatchCompaction(agentId, crypto.randomUUID());
   }
 
@@ -778,6 +783,7 @@
   /// The eligible set is snapshotted first, because each dispatch registers a
   /// pending compaction, which would remove that agent from the set mid-loop.
   async function startCompactAll(): Promise<void> {
+    if (projectArchived) return;
     const ids = compactibleAgentIds;
     disarmCompactAll();
     await Promise.all(ids.map((id) => dispatchCompaction(id, crypto.randomUUID())));
@@ -797,6 +803,7 @@
   /// - **The compose claim.** A send waiting on a browser sign-in holds it with
   ///   no time limit, and without a reason the click would do nothing.
   function menuForkBlock(agent: AgentRecord): string | null {
+    if (projectArchived) return "Unarchive this project before forking an agent.";
     const shared = forkBlockFor(projectId, agent);
     if (shared !== null) return shared;
     if ((workflowRuns[projectId] ?? []).some((run) => run.status === "running")) {
@@ -875,6 +882,8 @@
   /// Defaulting the other way would disable the breakdown on exactly the agents
   /// most likely to be asked about — the ones just restored on project open.
   function canOpenContextBreakdown(agentId: AgentId): boolean {
+    if (projectArchived)
+      return runtimes[agentId]?.last_context_report != null || contextReportInFlight(agentId);
     return (runtimes[agentId]?.run_status ?? "idle") === "idle" || contextReportInFlight(agentId);
   }
 
@@ -889,7 +898,7 @@
   /// closing and reopening mid-run rides the run already in flight.
   function openContextBreakdown(agentId: AgentId): void {
     breakdownAgentId = agentId;
-    if (contextReportInFlight(agentId)) return;
+    if (projectArchived || contextReportInFlight(agentId)) return;
     void startContextReport(agentId);
   }
 
@@ -938,7 +947,11 @@
 
   /// Why the header's "Compact all" is unavailable for the whole project (its
   /// folder is gone, or its history hasn't loaded), or `null`.
-  const compactAllBlockReason = $derived(compactAllBlock(projectId));
+  const compactAllBlockReason = $derived(
+    projectArchived
+      ? "Unarchive this project before compacting its agents."
+      : compactAllBlock(projectId),
+  );
 
   /// The agents "Compact all" would compact, in roster order. None while the
   /// button is blocked, so no count and no armed state can show.
@@ -1309,7 +1322,7 @@
             {/snippet}
           </Tooltip>
         {/if}
-        {#if onAddAgent}
+        {#if onAddAgent && !projectArchived}
           <Tooltip label="Add agent" side="bottom">
             {#snippet trigger(props)}
               <button
@@ -1599,6 +1612,7 @@
                         onSelect={() => void startCompaction(agent.id)}
                         class="gap-2"
                         tooltipContent={compactTooltipContent}
+                        disabled={projectArchived}
                         data-testid="agent-action-compact"
                       >
                         <RotateCcw
@@ -1944,9 +1958,11 @@
                       ? cn(ICON_BUTTON_CLASS, "text-accent -mb-0.5 h-5 w-5")
                       : cn(ICON_BUTTON_CLASS, "-mb-0.5 h-5 w-5")}
                     aria-label={armed ? "Compact now" : "Compact context"}
+                    disabled={projectArchived}
                     data-armed={armed ? "true" : "false"}
                     data-testid="agent-compact-button"
                     onclick={() => {
+                      if (projectArchived) return;
                       if (armed) {
                         void startCompaction(agent.id);
                       } else {

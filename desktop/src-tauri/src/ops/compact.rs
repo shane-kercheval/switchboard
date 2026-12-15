@@ -133,6 +133,7 @@ async fn run_inner(
     agent_id: AgentId,
     budget: &WaitBudget,
 ) -> Result<SendReceipt, AppError> {
+    let _admission = crate::admission::reserve(state, project_id, None)?;
     open_project_impl(state, project_id)?;
     let project = lock(&state.projects)
         .get(&project_id)

@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use switchboard_core::{AgentId, AgentRecord, Project, ProjectId, SendId};
 use switchboard_harness::{SystemMarker, Turn, TurnOutcome, TurnStatus, turn_answer_text};
 use switchboard_prompts::{PromptError, ProviderStatus};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::commands::{
     AgentJournalView, ConversationItem, OutcomeStatus, ProjectConversation, ProjectListing,
@@ -80,14 +82,15 @@ pub async fn list_projects(
 /// project, or one of its agents has work and would refuse a send now. An
 /// agent whose reply has ended accepts a send while its harness exits, so it
 /// is idle here as it is to `wait_agent`.
-pub(super) async fn project_is_busy(
+pub(crate) async fn project_is_busy(
     state: &AppState,
     project_id: ProjectId,
     cancel: &CancellationToken,
 ) -> Result<bool, AppError> {
-    if lock(&state.workflow_runs)
-        .values()
-        .any(|run| run.project_id == project_id)
+    if crate::admission::has_reservations(state, project_id)
+        || lock(&state.workflow_runs)
+            .values()
+            .any(|run| run.project_id == project_id)
     {
         return Ok(true);
     }
@@ -115,6 +118,38 @@ pub(super) async fn project_is_busy(
 async fn agent_is_busy(state: &AppState, agent_id: AgentId) -> bool {
     state.dispatcher.has_pending_work(agent_id).await
         && !state.dispatcher.accepts_now(agent_id).await
+}
+
+#[derive(Serialize)]
+pub struct ArchivedProjectActivity {
+    pub busy_agents: Vec<AgentId>,
+    pub run_id: Option<Uuid>,
+}
+
+pub async fn archived_project_activity(
+    state: &AppState,
+    project_id: ProjectId,
+) -> ArchivedProjectActivity {
+    let agents: Vec<_> = lock(&state.agents_by_id)
+        .values()
+        .filter(|agent| agent.project_id == project_id)
+        .map(|agent| agent.id)
+        .collect();
+    let mut questions: FuturesUnordered<_> = agents
+        .into_iter()
+        .map(|id| async move { agent_is_busy(state, id).await.then_some(id) })
+        .collect();
+    let mut busy_agents = Vec::new();
+    while let Some(answer) = questions.next().await {
+        busy_agents.extend(answer);
+    }
+    let run_id = lock(&state.workflow_runs)
+        .iter()
+        .find_map(|(id, run)| (run.project_id == project_id).then_some(*id));
+    ArchivedProjectActivity {
+        busy_agents,
+        run_id,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]

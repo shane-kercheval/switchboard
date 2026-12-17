@@ -8,7 +8,7 @@
 
 ## Prerequisites
 
-Full **Xcode 16 or newer** (not just the Command Line Tools) with at least one iPhone simulator installed, plus the root README's [Install](../README.md#install) prerequisites. The pinned Rust toolchain adds the two iOS targets it builds for on its own.
+Full **Xcode 16 or newer** (not just the Command Line Tools) with at least one iPhone simulator installed, plus the prerequisites in [`CONTRIBUTING.md`](../CONTRIBUTING.md#build-from-source). The pinned Rust toolchain adds the two iOS targets it builds for on its own.
 
 ## Commands
 

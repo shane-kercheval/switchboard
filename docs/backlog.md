@@ -118,7 +118,7 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 - The card's MCP list comes from the harness's config files. Codex: `crates/harness/src/codex/config.rs` reads `~/.codex/config.toml` and the folder's `.codex/config.toml`, called from `codex/mod.rs` when the session's details are emitted. Claude Code: when a project opens, `crates/harness/src/claude_code/session_file.rs` calls `claude_code/config.rs`, which reads the user, local, and project scopes. Read from source on 2026-11-14.
 - After a live Claude turn, the list comes from Claude Code's startup event instead, and that event leaves a denied server out (observed 2026-11-14 at 2.1.321 with entries at local scope). So a Claude card lists `switchboard` after a project reopens and drops it after the agent's next turn. A Codex card always lists it.
 - A server read from a config file is shown by name only, with no status label or dot (`AgentEnvironment.test.ts`, "draws no status dot for config-file servers").
-- The Settings copy and the README say that an agent's card lists the MCP servers in its configuration, so it can still show `switchboard` there.
+- The Settings copy and `docs/mcp-server.md` say that an agent's card lists the MCP servers in its configuration, so it can still show `switchboard` there.
 
 **Why it waits.** The mismatch misleads but changes nothing an agent can do, and a correct label needs the block's own matching to reach the display code, including the transcript-load path, which doesn't have the agent access port today.
 

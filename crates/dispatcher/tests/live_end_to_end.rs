@@ -832,7 +832,7 @@ const ATTACHMENT_PROMPT: &str =
 /// asserting the real CLI reads it. This proves the load-bearing assumption of
 /// the whole feature: the staging location resolves under each harness's
 /// sandbox. If a harness fails here, record the gap in
-/// `docs/harness-behavior.md` and the README's harness-limitations.
+/// `docs/harness-behavior.md` and `docs/limitations.md`.
 async fn live_attachment_case(
     harness: HarnessKind,
     adapter: Arc<dyn HarnessAdapter>,

@@ -6261,7 +6261,7 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
 /// its own reply, so this fails if the follow-up is lost or arrives after
 /// `TurnEnd`, if reopening shows the turn differently (a user message for the
 /// wake-up, a split turn, a lost or doubled reply), or if `agy` stops waiting,
-/// which README and harness-behavior §6 describe. Pinned to Gemini 4 Hydrogen,
+/// which `docs/limitations.md` and harness-behavior §6 describe. Pinned to Gemini 4 Hydrogen,
 /// which starts the command in the background when asked.
 #[tokio::test]
 #[ignore = "requires antigravity installed — run with: make test-live"]
@@ -6307,8 +6307,8 @@ async fn live_antigravity_background_task_reopens_as_it_streamed() {
     );
     assert!(
         cwd.path().join("bg_done.txt").exists(),
-        "agy -p ended the turn before its background command finished, so the README and \
-         harness-behavior §6 description of the wait is stale; events: {events:?}"
+        "agy -p ended the turn before its background command finished, so the description of \
+         the wait in docs/limitations.md and harness-behavior §6 is stale; events: {events:?}"
     );
 
     let turn_end = events

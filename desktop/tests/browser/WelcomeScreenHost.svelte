@@ -5,5 +5,5 @@
 </script>
 
 <div data-testid="welcome-screen-host" style:width={`${width}px`}>
-  <WelcomeScreen onAddProject={() => {}} />
+  <WelcomeScreen onAddProject={() => {}} onOpenMcpSettings={() => {}} />
 </div>

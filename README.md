@@ -24,7 +24,7 @@ The agents are the CLIs you already have installed and signed in to, so they run
 
 ![Project view](docs/images/project-view.png)
 
-This project has four agents. The transcript is split into two panes: the agent that writes the code is on the left, and two reviewers, one Claude Code and one Codex, are on the right. The sidebar shows each agent's model and context use, and the usage limits of each plan.
+This project has three agents, one on each CLI. The transcript is split into two panes: the agent that writes the code is on the left, and two reviewers, one Codex and one Antigravity, are on the right, with their replies to the same request side by side. The sidebar shows each agent's model and, when its CLI reports it, its context use, and the usage limits of each CLI.
 
 ## More features
 

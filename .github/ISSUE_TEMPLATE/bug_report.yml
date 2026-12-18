@@ -1,0 +1,73 @@
+name: Bug report
+description: Switchboard did something wrong, or failed to do something it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        To report a security vulnerability, don't open an issue. Report it privately, as the [security policy](https://github.com/shane-kercheval/switchboard/security/policy) describes.
+
+        Many bugs depend on which CLI an agent runs and which version of it, so the form asks for both.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, and what Switchboard did. Paste any error message as text.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If you can make it happen again, list the steps.
+  - type: input
+    id: switchboard-version
+    attributes:
+      label: Switchboard version
+      description: Settings → General → Updates shows it, and so does Switchboard → About Switchboard.
+      placeholder: "0.1.9"
+    validations:
+      required: true
+  - type: dropdown
+    id: clis
+    attributes:
+      label: CLIs involved
+      description: The CLIs of the agents the bug involves.
+      multiple: true
+      options:
+        - Claude Code
+        - Codex
+        - Antigravity
+        - None, the bug involves no agent
+    validations:
+      required: true
+  - type: input
+    id: cli-versions
+    attributes:
+      label: CLI versions
+      description: The version of each CLI involved. The Supported CLIs list on the welcome screen shows them, or run `claude --version`, `codex --version`, or `agy --version`.
+      placeholder: "Claude Code 2.1.330, Codex 0.180.0"
+  - type: dropdown
+    id: used-through
+    attributes:
+      label: How you used Switchboard
+      options:
+        - In Switchboard's window
+        - Through the MCP server, from another agent
+        - Both
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      placeholder: "26.1"
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, or anything else that would help someone reproduce the bug.

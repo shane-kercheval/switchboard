@@ -2,7 +2,7 @@
 
 The macOS app: a Svelte 5 + Vite + TypeScript + Tailwind v4 frontend (`src/`, `tests/`) in a Tauri 2 shell (`src-tauri/`, the `switchboard-app` crate). The shell drives the shared Rust crates in [`../crates/`](../crates/) — agent CLI adapters, the dispatcher, persistence.
 
-The build prerequisites are the same as the root README's [Install](../README.md#install) section — Xcode Command Line Tools, Rust (rustup), Node (pinned in [`.nvmrc`](../.nvmrc)), and pnpm (the version in the root `package.json`'s `packageManager`). If you've installed the app, you already have everything.
+The build prerequisites are in [`CONTRIBUTING.md`](../CONTRIBUTING.md#build-from-source): Xcode Command Line Tools, Rust (rustup), Node (pinned in [`.nvmrc`](../.nvmrc)), and pnpm (the version in the root `package.json`'s `packageManager`). If you've built the app from source, you already have everything.
 
 ## Commands
 

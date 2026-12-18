@@ -195,7 +195,7 @@ pub enum AccountUsageError {
         /// **Carried separately from `detail` because the two most likely
         /// producers are not the same event.** The absent-bucket-map rule fires
         /// for a Codex CLI too old to report named quotas — a permanent state
-        /// documented to users in `README.md` — while the other rules fire for
+        /// documented to users in `docs/limitations.md` — while the other rules fire for
         /// a protocol that moved, which is a one-off needing investigation.
         /// Callers de-duplicating repeated failures key on this, so a user
         /// sitting in the first condition still sees the second when it
@@ -575,8 +575,7 @@ fn classify(message: Message) -> Option<Result<CodexAccountUsage, AccountUsageEr
 /// the exact defect this module replaces — so falling back to it would trade a
 /// missing meter for a confidently mislabelled one. A Codex CLI old enough to
 /// predate the multi-bucket view therefore shows no Codex meter at all. That is
-/// a deliberate floor, not an oversight; see the harness limitations in
-/// `README.md`.
+/// a deliberate floor, not an oversight; see `docs/limitations.md`.
 ///
 /// Absent with no legacy sibling either is a genuine empty reading. A
 /// `rateLimitsByLimitId` that is present and not an object is drift too.

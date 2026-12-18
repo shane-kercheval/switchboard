@@ -14,7 +14,7 @@ install:
 
 # Targets that run the frontend depend on this stamp rather than on `install`,
 # so they reinstall the pnpm workspace only when a manifest or the lockfile is
-# newer than the last install: current after a pull (including the README's
+# newer than the last install: current after a pull (including CONTRIBUTING.md's
 # `git pull && make deploy`), free otherwise. `clean` removes it with
 # node_modules.
 PNPM_STAMP := node_modules/.install-stamp

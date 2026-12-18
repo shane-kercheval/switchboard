@@ -24,6 +24,7 @@
     Pin,
     Send,
     SquareSlash,
+    TriangleAlert,
     Workflow,
   } from "@lucide/svelte";
   import ExpandCollapseIcon from "$lib/components/ui/ExpandCollapseIcon.svelte";
@@ -168,11 +169,15 @@
     /// placeholder. The host enables this only for the un-split default view —
     /// one pane holding the whole roster — so the block appears exactly once
     /// per blank project, never repeated in every split pane.
+    /// The block also holds the only in-project warning that agents run without
+    /// approval prompts, so any state that suppresses it hides that warning too.
     showOnboarding?: boolean;
     /// The hosting pane's id — the address navigator jump requests are sent to
     /// (`transcriptJump.svelte.ts`). Absent → this instance ignores jumps.
     paneId?: string;
   } = $props();
+  const uid = $props.id();
+  const approvalWarningTitleId = `${uid}-approval-warning-title`;
 
   $effect(() => {
     void loadMessagePins(projectId);
@@ -2669,6 +2674,28 @@
             runs it for you, using your existing login and configuration. The CLIs do the actual
             work; Switchboard is the window onto them.
           </p>
+        </div>
+        <div
+          role="note"
+          aria-labelledby={approvalWarningTitleId}
+          class="border-warning/30 bg-warning-soft flex gap-3 rounded-md border px-3 py-2.5"
+          data-testid="transcript-onboarding-approval-warning"
+        >
+          <TriangleAlert
+            size={16}
+            strokeWidth={1.8}
+            aria-hidden="true"
+            class="text-warning mt-0.5 shrink-0"
+          />
+          <div class="flex min-w-0 flex-col gap-0.5">
+            <p id={approvalWarningTitleId} class="text-fg text-xs font-medium">
+              Agents run without approval prompts
+            </p>
+            <p class="text-fg text-xs leading-5">
+              Agents run commands and change files without asking you first. Switchboard starts each
+              CLI with its approval prompts off, and Codex with its sandbox off too.
+            </p>
+          </div>
         </div>
         <ul class="flex flex-col gap-4">
           <li class="flex gap-3">

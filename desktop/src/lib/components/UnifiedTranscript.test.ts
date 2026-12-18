@@ -160,6 +160,7 @@ describe("UnifiedTranscript", () => {
     // not the orientation block — the block must not repeat per pane.
     expect(screen.getByText(/type a prompt below/i)).toBeInTheDocument();
     expect(screen.queryByTestId("transcript-onboarding")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("transcript-onboarding-approval-warning")).not.toBeInTheDocument();
   });
 
   it("renders the orientation block on the empty state when showOnboarding is set", async () => {
@@ -187,6 +188,21 @@ describe("UnifiedTranscript", () => {
     expect(screen.queryByText(/type a prompt below/i)).not.toBeInTheDocument();
   });
 
+  it("the orientation block warns that agents run without approval prompts", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+
+    render(UnifiedTranscript, {
+      props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT], showOnboarding: true },
+    });
+
+    const block = screen.getByTestId("transcript-onboarding");
+    const warning = within(block).getByRole("note", {
+      name: "Agents run without approval prompts",
+    });
+    expect(warning).toHaveAttribute("data-testid", "transcript-onboarding-approval-warning");
+  });
+
   it("hides the orientation block once any turn exists", async () => {
     const state = await loadState();
     await state.registerAgent(CLAUDE_AGENT);
@@ -205,6 +221,7 @@ describe("UnifiedTranscript", () => {
     });
 
     expect(screen.queryByTestId("transcript-onboarding")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("transcript-onboarding-approval-warning")).not.toBeInTheDocument();
   });
 
   it("merges turns across multiple agents in chronological order", async () => {

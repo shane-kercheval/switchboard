@@ -1789,12 +1789,16 @@
           {/if}
         {:else if selection.activeProjectId === null}
           <!-- Every no-project state shows the same orientation surface
-               (what Switchboard is, the project/agent explainer, the CTAs, and
-               the harness panel). When projects already exist they remain in
-               the sidebar list as the selection affordance. -->
+               (what Switchboard is, the project/agent explainer, the MCP server
+               entry point, the CTAs, and the harness panel). When projects
+               already exist they remain in the sidebar list as the selection
+               affordance. -->
           <div class="flex h-full flex-col items-center overflow-y-auto px-8 pt-6 pb-8">
             <div class="w-full max-w-2xl pb-6">
-              <WelcomeScreen onAddProject={openProjectDialog} />
+              <WelcomeScreen
+                onAddProject={openProjectDialog}
+                onOpenMcpSettings={() => openSettingsAt("agent-access")}
+              />
             </div>
           </div>
         {:else if selection.activationFailure !== null}

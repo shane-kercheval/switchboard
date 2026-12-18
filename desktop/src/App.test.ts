@@ -444,6 +444,15 @@ const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>): Pr
       return null;
     case "set_visible_project":
       return null;
+    case "mcp_status":
+      return {
+        enabled: false,
+        port: 47_822,
+        listening: false,
+        error: null,
+        token: null,
+        url: "http://127.0.0.1:47822/mcp",
+      };
     case "get_update_state":
       return { seq: 1, state: backend.updateState, running_version: "1.0.0" };
     case "notify":
@@ -665,6 +674,29 @@ describe("App", () => {
     expect(screen.queryByTestId("projects-sidebar")).not.toBeInTheDocument();
     expect(screen.queryByTestId("projects-sidebar-toggle")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.queryByTestId(/^banner-/)).not.toBeInTheDocument());
+  });
+
+  it("the welcome screen's MCP button opens Settings at the MCP Server section", async () => {
+    await mountApp();
+
+    await fireEvent.click(screen.getByTestId("welcome-mcp-settings"));
+
+    await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("MCP Server");
+    const settingsNav = within(screen.getByRole("navigation", { name: "Settings categories" }));
+    expect(settingsNav.getByRole("button", { name: "MCP Server" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.getByTestId("settings-panel-agent-access")).toBeVisible();
+    await waitFor(() => expect(screen.getByTestId("agent-access-toggle")).toBeVisible());
+    expect(screen.queryByTestId("agent-access-load-error")).not.toBeInTheDocument();
+
+    await fireEvent.click(screen.getByTestId("settings-back"));
+
+    await waitFor(() => expect(screen.queryByTestId("settings-view")).not.toBeInTheDocument());
+    expect(screen.getByTestId("welcome-add-project")).toBeInTheDocument();
+    expect(screen.getByTestId("welcome-mcp-settings")).toBeInTheDocument();
   });
 
   it("forces the projects sidebar open on startup when projects exist, even if it was left closed", async () => {

@@ -3693,6 +3693,72 @@ async fn queued_sends_keep_the_selection_captured_at_submission() {
 }
 
 #[tokio::test]
+async fn queries_to_an_idle_agent_emit_no_agent_idle() {
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let factory = TestFactory::new(
+        MockScenario::Streaming,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+
+    dispatcher
+        .send_message(
+            agent.id,
+            "first",
+            vec![],
+            Uuid::now_v7(),
+            Arc::clone(&factory) as Arc<dyn DispatchContextFactory>,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "first turn settled",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+
+    assert!(!dispatcher.has_pending_work(agent.id).await);
+    assert!(dispatcher.accepts_now(agent.id).await);
+    assert!(dispatcher.running_turn_kind(agent.id).await.is_none());
+    assert!(matches!(
+        dispatcher.wait_for_current_turn(agent.id).await,
+        CurrentTurnWait::Idle
+    ));
+
+    // The actor handles commands in order, so every event a query caused is
+    // recorded before the second turn's `agent_idle`.
+    dispatcher
+        .send_message(
+            agent.id,
+            "second",
+            vec![],
+            Uuid::now_v7(),
+            factory,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "second turn settled",
+        emitter.wait_for(|events| {
+            count_type(events, "turn_end") >= 2
+                && event_type(&events[events.len() - 1].1) == "agent_idle"
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        count_type(&emitter.snapshot(), "agent_idle"),
+        2,
+        "one agent_idle per turn, none for a query"
+    );
+}
+
+#[tokio::test]
 async fn pending_work_covers_the_running_turn_and_its_queue() {
     let dispatcher = Arc::new(Dispatcher::new());
     let emitter = Arc::new(RecordingEmitter::new());

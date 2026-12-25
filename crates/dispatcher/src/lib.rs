@@ -36,7 +36,8 @@
 //! the `TurnStart` event, which carries the originating `message_id` for
 //! correlation. A send that fails before any turn starts surfaces as
 //! `MessageFailed`. `AgentIdle` fires only when the actor parks with an empty
-//! backlog (genuine idle) — never between chained queued turns.
+//! backlog (genuine idle) — never between chained queued turns, and never for
+//! a query answered while idle.
 //!
 //! **Two kinds of work, one actor.** Besides sends, an agent can be asked to
 //! **compact its own conversation** ([`Dispatcher::compact_agent`]). A compaction
@@ -2150,9 +2151,24 @@ impl Default for Dispatcher {
     }
 }
 
+impl Command {
+    /// Whether the command only reads the actor's state.
+    fn is_query(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitForCurrentTurn { .. }
+                | Self::PeekCurrentTurn { .. }
+                | Self::PeekWorkPending { .. }
+                | Self::PeekSendPending { .. }
+                | Self::PeekAcceptsNow { .. }
+        )
+    }
+}
+
 /// One agent's actor: the sole owner of its backlog, running-turn cancel state,
 /// and dispatch-context builder. Parks on `recv` when idle; drains its backlog
-/// one turn at a time; emits `AgentIdle` only when the backlog empties.
+/// one turn at a time; emits `AgentIdle` when the backlog empties, unless all
+/// it handled since parking were queries.
 async fn agent_actor(
     agent_id: AgentId,
     factory: Arc<dyn DispatchContextFactory>,
@@ -2166,6 +2182,9 @@ async fn agent_actor(
         let Some(cmd) = commands.recv().await else {
             break 'main;
         };
+        // A query changes nothing, so answering one must not announce idle:
+        // a listener that queries on `AgentIdle` would otherwise never stop.
+        let mut announce_idle = !cmd.is_query();
         if let IdleAfter::Shutdown(reply) =
             apply_idle_command(cmd, agent_id, &mut backlog, idle_emitter.as_ref(), &channel)
         {
@@ -2188,6 +2207,7 @@ async fn agent_actor(
             loop {
                 match commands.try_recv() {
                     Ok(cmd) => {
+                        announce_idle |= !cmd.is_query();
                         if let IdleAfter::Shutdown(reply) = apply_between_turns_command(
                             cmd,
                             agent_id,
@@ -2241,12 +2261,14 @@ async fn agent_actor(
                 }
             }
         }
-        emit_event(
-            idle_emitter.as_ref(),
-            &channel,
-            &NormalizedEvent::AgentIdle { agent_id },
-            agent_id,
-        );
+        if announce_idle {
+            emit_event(
+                idle_emitter.as_ref(),
+                &channel,
+                &NormalizedEvent::AgentIdle { agent_id },
+                agent_id,
+            );
+        }
     }
 }
 

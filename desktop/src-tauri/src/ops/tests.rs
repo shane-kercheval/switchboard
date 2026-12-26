@@ -5509,30 +5509,40 @@ async fn window_send_whose_last_recipient_winds_down(
     park.notify_one();
     await_no_open_turn(env, last).await;
     assert!(
-        env.state.dispatcher.has_work_for_send(last, sent).await,
+        dispatcher_answer(env.state.dispatcher.has_work_for_send(last, sent)).await,
         "the last recipient's harness is still exiting"
     );
     (sent, exit)
 }
 
-/// Poll until `reached` answers true of the dispatcher, or panic.
+/// Poll until `reached` answers true of the dispatcher. Fails after
+/// [`STEP_WITHIN`], also when the dispatcher never answers.
 async fn await_dispatcher(
     env: &TestEnv,
     what: &str,
     reached: impl AsyncFn(&switchboard_dispatcher::Dispatcher) -> bool,
 ) {
-    for _ in 0..500 {
-        if reached(&env.state.dispatcher).await {
-            return;
+    within(STEP_WITHIN, what, async {
+        while !reached(&env.state.dispatcher).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("never happened: {what}");
+    })
+    .await;
+}
+
+/// The dispatcher's answer to `question`. Fails if none comes within
+/// [`STEP_WITHIN`].
+async fn dispatcher_answer(question: impl Future<Output = bool>) -> bool {
+    within(STEP_WITHIN, "the dispatcher answered", question).await
 }
 
 /// How long one step of a test may take. On a paused clock this passes at once
 /// when nothing is left to run.
 const STEP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a wait that may run to its own 30-second timeout is given. Only on
+/// a paused clock.
+const TIMED_OUT_WITHIN: Duration = Duration::from_mins(1);
 
 /// What `step` returns. Fails if it takes longer than `limit`.
 async fn within<U>(limit: Duration, what: &str, step: impl Future<Output = U>) -> U {
@@ -5642,10 +5652,15 @@ impl HeldOperation {
 
     async fn once_held(
         held: Arc<crate::state::MaintenanceBarrier>,
-        running: tokio::task::JoinHandle<Result<(), AppError>>,
+        mut running: tokio::task::JoinHandle<Result<(), AppError>>,
         folder: Option<tempfile::TempDir>,
     ) -> Self {
-        held.entered.notified().await;
+        step_of(
+            &mut running,
+            "the operation began its maintenance",
+            held.entered.notified(),
+        )
+        .await;
         Self {
             running,
             held,
@@ -5655,7 +5670,10 @@ impl HeldOperation {
 
     async fn finish(&mut self) {
         self.held.release.notify_one();
-        (&mut self.running).await.unwrap().unwrap();
+        within(STEP_WITHIN, "the operation ended", &mut self.running)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -5670,9 +5688,14 @@ async fn removal_held_before_its_claim(
 ) {
     let held = env.seam(TestSeam::AgentRemoval);
     let state = Arc::clone(&env.state);
-    let removal =
+    let mut removal =
         tokio::spawn(async move { crate::commands::remove_agent_impl(&state, agent).await });
-    held.entered.notified().await;
+    step_of(
+        &mut removal,
+        "the removal looked the agent up",
+        held.entered.notified(),
+    )
+    .await;
     env.clear_seam(TestSeam::AgentRemoval);
     (removal, held)
 }
@@ -5764,7 +5787,8 @@ async fn stop_as_its_harness_exits(
     });
     await_told_to_stop(env, agent_id).await;
     exit.notify_one();
-    (stopping.await.unwrap(), folder)
+    let stopped = within(STEP_WITHIN, "the operation ended", stopping).await;
+    (stopped.unwrap(), folder)
 }
 
 /// How long a woken wait is given to return: far short of its own timeout.
@@ -5986,16 +6010,23 @@ async fn a_wait_woken_by_a_removal_that_joined_another_returns_when_the_first_en
     await_told_to_stop(&env, agent).await;
     let question = env.seam(TestSeam::WorkQuestion);
 
-    crate::commands::remove_agent_impl(&env.state, agent)
-        .await
-        .unwrap();
+    within(
+        STEP_WITHIN,
+        "the removal ended",
+        crate::commands::remove_agent_impl(&env.state, agent),
+    )
+    .await
+    .unwrap();
 
     await_work_question(&env, &question).await;
     question.release.notify_one();
     every_task_parked().await;
     assert!(!waiting.is_finished(), "the wait parked again");
     exit.notify_one();
-    first.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the first removal ended", first)
+        .await
+        .unwrap()
+        .unwrap();
     let reply = tokio::time::timeout(WOKEN_WITHIN, waiting)
         .await
         .expect("the wait returned once the first removal had ended")
@@ -6011,11 +6042,15 @@ async fn wait_agent_on_an_agent_removed_while_it_waits_reports_the_agent_gone() 
     let (env, project_id, agents) = project_with_agents(&["a"]);
     let agent = agents[0];
     let drain = Arc::new(Notify::new());
-    let removal = removal_held_at_drain(&env, project_id, agent, &drain).await;
+    let held = removal_held_at_drain(&env, project_id, agent, &drain);
+    let removal = within(STEP_WITHIN, "the removal was held", held).await;
     let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
 
     drain.notify_one();
-    removal.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap()
+        .unwrap();
 
     let waited = woken(waiting).await;
     assert!(
@@ -6032,16 +6067,23 @@ async fn wait_agent_reports_the_project_gone_when_it_is_deleted_during_the_agent
     let (env, project_id, agents) = project_with_agents(&["a"]);
     let agent = agents[0];
     let drain = Arc::new(Notify::new());
-    let removal = removal_held_at_drain(&env, project_id, agent, &drain).await;
+    let held = removal_held_at_drain(&env, project_id, agent, &drain);
+    let removal = within(STEP_WITHIN, "the removal was held", held).await;
     let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
 
-    crate::commands::delete_project_impl(&env.state, project_id)
-        .await
-        .unwrap();
+    within(
+        STEP_WITHIN,
+        "the deletion ended",
+        crate::commands::delete_project_impl(&env.state, project_id),
+    )
+    .await
+    .unwrap();
 
     assert_project_not_found(&woken(waiting).await);
     drain.notify_one();
-    let removed = removal.await.unwrap();
+    let removed = within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap();
     assert!(
         matches!(removed, Err(AppError::AgentRemovalUnconfirmed { .. })),
         "{removed:?}"
@@ -6063,7 +6105,9 @@ async fn assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(wri
     let read_only = (write == StoreWrite::Fails)
         .then(|| ReadOnly::new(env.state.store.project_root(project_id)));
     removing.release.notify_one();
-    let removed = removal.await.unwrap();
+    let removed = within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap();
     drop(read_only);
     assert_eq!(
         removed.is_ok(),
@@ -6073,7 +6117,10 @@ async fn assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(wri
     every_task_parked().await;
     assert!(!waiting.is_finished(), "the project is still being deleted");
     exit.notify_one();
-    deletion.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the deletion ended", deletion)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_project_not_found(&woken(waiting).await);
 }
@@ -6093,7 +6140,8 @@ async fn wait_any_send_returns_when_one_sends_last_recipient_is_removed_as_its_h
     let (env, project_id, agents) = project_with_agents(&["removed", "running"]);
     let (removed, running) = (agents[0], agents[1]);
     let gate = Arc::new(Notify::new());
-    let unfinished = send_from_the_window_and_hold(&env, project_id, running, "go", &gate).await;
+    let held = send_from_the_window_and_hold(&env, project_id, running, "go", &gate);
+    let unfinished = within(STEP_WITHIN, "the turn was running", held).await;
     let (sent, exit) =
         window_send_whose_last_recipient_winds_down(&env, project_id, &[removed]).await;
     let waiting = parked({
@@ -6141,11 +6189,15 @@ async fn wait_any_send_returns_when_one_sends_last_recipient_is_removed_as_its_h
 async fn a_wait_reports_the_reply_a_folder_change_cancelled() {
     let (env, project_id, agents) = project_with_agents(&["running"]);
     let gate = Arc::new(Notify::new());
-    let sent = send_from_the_window_and_hold(&env, project_id, agents[0], "go", &gate).await;
+    let held = send_from_the_window_and_hold(&env, project_id, agents[0], "go", &gate);
+    let sent = within(STEP_WITHIN, "the turn was running", held).await;
     let waiting = parked(wait_send_on(&env, project_id, sent)).await;
 
     let (change, _folder) = change_folder(&env, project_id);
-    change.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
 
     let reply = woken(waiting).await.unwrap();
     assert_eq!(
@@ -6168,13 +6220,20 @@ async fn a_wait_woken_by_another_projects_removal_during_a_folder_change_reports
     let (change, _folder) = change_folder(&env, project_id);
     await_told_to_stop(&env, agent).await;
 
-    crate::commands::remove_agent_impl(&env.state, stranger)
-        .await
-        .unwrap();
+    within(
+        STEP_WITHIN,
+        "the removal ended",
+        crate::commands::remove_agent_impl(&env.state, stranger),
+    )
+    .await
+    .unwrap();
     every_task_parked().await;
     assert!(!waiting.is_finished(), "the folder is still changing");
     exit.notify_one();
-    change.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_reports_last_reply(&woken(waiting).await.unwrap(), agent);
 }
@@ -6193,11 +6252,17 @@ async fn a_wait_woken_by_a_removal_that_joined_a_folder_change_returns_when_the_
     await_told_to_stop(&env, agent).await;
 
     removing.release.notify_one();
-    removal.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap()
+        .unwrap();
     every_task_parked().await;
     assert!(!waiting.is_finished(), "the folder is still changing");
     exit.notify_one();
-    change.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
 
     let reply = woken(waiting).await.unwrap();
     assert_eq!(
@@ -6260,15 +6325,18 @@ async fn wait_agent_on_an_agent_a_folder_change_has_stopped_waits_for_the_change
         !dispatcher.accepts_now(agents[0]).await || !dispatcher.accepts_now(agents[1]).await
     })
     .await;
-    let first = usize::from(env.state.dispatcher.accepts_now(agents[0]).await);
+    let first = usize::from(dispatcher_answer(env.state.dispatcher.accepts_now(agents[0])).await);
     let (stopped, sibling) = (agents[first], agents[1 - first]);
     exits[first].notify_one();
     await_told_to_stop(&env, sibling).await;
-    assert!(env.state.dispatcher.accepts_now(stopped).await);
+    assert!(dispatcher_answer(env.state.dispatcher.accepts_now(stopped)).await);
 
     let waiting = parked(wait_agent_on(&env, project_id, stopped)).await;
     exits[1 - first].notify_one();
-    change.await.unwrap().unwrap();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_idle_with_last_reply(&woken(waiting).await.unwrap());
 }
@@ -6286,13 +6354,15 @@ async fn wait_any_send_during_a_folder_change_reports_the_send_the_ledger_holds(
     .await
     .unwrap()
     .send_id;
-    wait_done(&env, project_id, held).await;
+    let answered = wait_done(&env, project_id, held);
+    within(STEP_WITHIN, "the send was answered", answered).await;
     let from_the_window = answered_window_send(&env, project_id, agents[1]).await;
     let mut change = HeldOperation::folder_change(&env, project_id).await;
     tokio::time::pause();
     let started = tokio::time::Instant::now();
 
-    let reply = wait_any_send_on(&env, project_id, vec![from_the_window, held])
+    let wait = wait_any_send_on(&env, project_id, vec![from_the_window, held]);
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", wait)
         .await
         .unwrap();
 
@@ -6311,13 +6381,20 @@ async fn waits_whose_time_runs_out_during_a_folder_change_report_the_work_unfini
     tokio::time::pause();
     let started = tokio::time::Instant::now();
 
-    let one = wait_send_on(&env, project_id, sent).await.unwrap();
+    let wait = wait_send_on(&env, project_id, sent);
+    let one = within(TIMED_OUT_WITHIN, "wait_send returned", wait)
+        .await
+        .unwrap();
     assert!(!one.done, "{one:?}");
-    let any = wait_any_send_on(&env, project_id, vec![sent])
+    let wait = wait_any_send_on(&env, project_id, vec![sent]);
+    let any = within(TIMED_OUT_WITHIN, "wait_any_send returned", wait)
         .await
         .unwrap();
     assert!(!any.any_done, "{any:?}");
-    let agent = wait_agent_on(&env, project_id, agents[0]).await.unwrap();
+    let wait = wait_agent_on(&env, project_id, agents[0]);
+    let agent = within(TIMED_OUT_WITHIN, "wait_agent returned", wait)
+        .await
+        .unwrap();
     assert_eq!(agent.status, AgentWaitStatus::Running, "{agent:?}");
 
     assert_eq!(started.elapsed().as_secs(), 90, "each ran its 30 seconds");
@@ -6327,7 +6404,7 @@ async fn waits_whose_time_runs_out_during_a_folder_change_report_the_work_unfini
 /// Run `wait` in the background until it has found its work done and before it
 /// reads a reply. Each release lets one read begin, in the order the wait
 /// names its sends. Pauses the clock.
-async fn held_before_its_replies<T: Send + 'static>(
+async fn held_before_its_replies<T: std::fmt::Debug + Send + 'static>(
     env: &TestEnv,
     wait: impl Future<Output = T> + Send + 'static,
 ) -> (
@@ -6336,8 +6413,13 @@ async fn held_before_its_replies<T: Send + 'static>(
 ) {
     tokio::time::pause();
     let found_done = env.seam(TestSeam::WaitReply);
-    let waiting = tokio::spawn(wait);
-    found_done.entered.notified().await;
+    let mut waiting = tokio::spawn(wait);
+    step_of(
+        &mut waiting,
+        "it found its work done",
+        found_done.entered.notified(),
+    )
+    .await;
     every_task_parked().await;
     env.clear_seam(TestSeam::WaitReply);
     (waiting, found_done)
@@ -6346,7 +6428,7 @@ async fn held_before_its_replies<T: Send + 'static>(
 /// Start a folder change once `wait` has found its work done and before it
 /// reads the reply, let it read on `delay` into the wait, and return both once
 /// every task has parked. Pauses the clock.
-async fn overtaken_by_a_folder_change<T: Send + 'static>(
+async fn overtaken_by_a_folder_change<T: std::fmt::Debug + Send + 'static>(
     env: &TestEnv,
     project_id: ProjectId,
     delay: Duration,
@@ -6412,7 +6494,10 @@ async fn wait_send_overtaken_by_a_folder_change_still_ends_at_its_first_deadline
     let (waiting, mut change) =
         overtaken_by_a_folder_change(&env, project_id, Duration::from_secs(20), wait).await;
 
-    let reply = waiting.await.unwrap().unwrap();
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_eq!(started.elapsed().as_secs(), 30);
     assert!(!reply.done, "{reply:?}");
@@ -6428,7 +6513,10 @@ async fn wait_agent_overtaken_by_a_folder_change_still_ends_at_its_first_deadlin
     let (waiting, mut change) =
         overtaken_by_a_folder_change(&env, project_id, Duration::from_secs(20), wait).await;
 
-    let reply = waiting.await.unwrap().unwrap();
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_eq!(started.elapsed().as_secs(), 30);
     assert_eq!(reply.status, AgentWaitStatus::Running, "{reply:?}");
@@ -6670,19 +6758,33 @@ async fn a_send_read_without_waiting_reports_the_project_gone_when_a_deletion_em
 
 /// What `wait` returns when its project is deleted after it looked the project
 /// up to read the reply and before it opened the journal.
-async fn deleted_before_the_journal_is_read<T: Send + 'static>(
+async fn deleted_before_the_journal_is_read<T: std::fmt::Debug + Send + 'static>(
     env: &TestEnv,
     project_id: ProjectId,
     wait: impl Future<Output = T> + Send + 'static,
 ) -> T {
-    let (waiting, found_done) = held_before_its_replies(env, wait).await;
+    let (mut waiting, found_done) = held_before_its_replies(env, wait).await;
     let reading = env.seam(TestSeam::JournalRead);
     found_done.release.notify_one();
-    reading.entered.notified().await;
+    step_of(
+        &mut waiting,
+        "it began to read the journal",
+        reading.entered.notified(),
+    )
+    .await;
     env.clear_seam(TestSeam::JournalRead);
-    delete_project(env, project_id).await.unwrap().unwrap();
+    step_of(
+        &mut waiting,
+        "the project was deleted",
+        delete_project(env, project_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     reading.release.notify_one();
-    waiting.await.unwrap()
+    within(STEP_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -6731,19 +6833,28 @@ async fn wait_any_send_keeps_a_finished_reply_when_a_folder_change_and_a_slow_re
     .await
     .unwrap()
     .send_id;
-    wait_done(&env, project_id, held).await;
+    let answered = wait_done(&env, project_id, held);
+    within(STEP_WITHIN, "the send was answered", answered).await;
     let slow = answered_window_send(&env, project_id, agents[1]).await;
     let refused = answered_window_send(&env, project_id, agents[2]).await;
     let wait = wait_any_send_on(&env, project_id, vec![held, slow, refused]);
-    let (waiting, found_done) = held_before_its_replies(&env, wait).await;
+    let (mut waiting, found_done) = held_before_its_replies(&env, wait).await;
     let slow_read = env.seam(TestSeam::JournalRead);
     found_done.release.notify_one();
-    slow_read.entered.notified().await;
+    step_of(
+        &mut waiting,
+        "it began to read the journal",
+        slow_read.entered.notified(),
+    )
+    .await;
     env.clear_seam(TestSeam::JournalRead);
     let mut change = HeldOperation::folder_change(&env, project_id).await;
     found_done.release.notify_one();
 
-    let reply = waiting.await.unwrap().unwrap();
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
 
     assert!(reply.any_done, "{reply:?}");
     assert_reports_last_reply(&reply.sends[0], agents[0]);
@@ -6759,15 +6870,28 @@ async fn wait_any_send_reports_the_project_gone_when_a_deletion_and_a_slow_read_
     let slow = answered_window_send(&env, project_id, agents[0]).await;
     let refused = answered_window_send(&env, project_id, agents[1]).await;
     let wait = wait_any_send_on(&env, project_id, vec![slow, refused]);
-    let (waiting, found_done) = held_before_its_replies(&env, wait).await;
+    let (mut waiting, found_done) = held_before_its_replies(&env, wait).await;
     let slow_read = env.seam(TestSeam::JournalRead);
     found_done.release.notify_one();
-    slow_read.entered.notified().await;
+    step_of(
+        &mut waiting,
+        "it began to read the journal",
+        slow_read.entered.notified(),
+    )
+    .await;
     env.clear_seam(TestSeam::JournalRead);
-    delete_project(&env, project_id).await.unwrap().unwrap();
+    within(
+        STEP_WITHIN,
+        "the deletion ended",
+        delete_project(&env, project_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     found_done.release.notify_one();
 
-    assert_project_not_found(&waiting.await.unwrap());
+    let waited = within(TIMED_OUT_WITHIN, "the wait returned", waiting).await;
+    assert_project_not_found(&waited.unwrap());
 }
 
 /// `wait_any_send` on two answered messages from the window, which has read
@@ -6809,11 +6933,21 @@ async fn wait_any_send_returns_a_reply_it_has_read_when_a_folder_change_begins_b
 async fn wait_any_send_returns_a_reply_it_has_read_when_the_project_is_deleted_before_the_next() {
     let (env, project_id, agents) = project_with_agents(&["a", "b"]);
     let (waiting, found_done) = wait_any_send_between_two_replies(&env, project_id, &agents).await;
-    delete_project(&env, project_id).await.unwrap().unwrap();
+    within(
+        STEP_WITHIN,
+        "the deletion ended",
+        delete_project(&env, project_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     found_done.release.notify_one();
 
-    let reply = waiting.await.unwrap().unwrap();
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
     assert_reports_last_reply(&reply.sends[0], agents[0]);
     assert!(!reply.sends[1].done, "{reply:?}");
 }
@@ -9200,7 +9334,8 @@ async fn a_fork_whose_source_is_released_during_a_folder_change_waits_for_the_ch
     let (mut env, project_id, source) = forkable_source();
     let elsewhere = env.project("elsewhere");
     let stranger = env.agent(elsewhere, "stranger");
-    let drain = source_holding_its_session_after_a_reply(&env, project_id, source).await;
+    let held = source_holding_its_session_after_a_reply(&env, project_id, source);
+    let drain = within(STEP_WITHIN, "the source held its session", held).await;
     let task = spawn_fork(&env, fork_request(project_id, source, "branch", None));
     every_task_parked().await;
     assert!(!task.is_finished(), "waiting for the release");
@@ -9208,15 +9343,22 @@ async fn a_fork_whose_source_is_released_during_a_folder_change_waits_for_the_ch
     let mut change = HeldOperation::folder_change_in_place(&env, project_id).await;
 
     drain.notify_one();
-    crate::commands::remove_agent_impl(&env.state, stranger)
-        .await
-        .unwrap();
+    within(
+        STEP_WITHIN,
+        "the removal ended",
+        crate::commands::remove_agent_impl(&env.state, stranger),
+    )
+    .await
+    .unwrap();
     every_task_parked().await;
-    assert!(!env.state.dispatcher.has_pending_work(source).await);
+    assert!(!dispatcher_answer(env.state.dispatcher.has_pending_work(source)).await);
     assert!(!task.is_finished(), "the folder is still changing");
     change.finish().await;
 
-    let receipt = task.await.unwrap().unwrap();
+    let receipt = within(STEP_WITHIN, "the fork returned", task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(receipt.fork.is_some(), "{receipt:?}");
 }
 

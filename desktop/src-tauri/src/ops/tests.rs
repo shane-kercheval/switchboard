@@ -5530,6 +5530,33 @@ async fn await_dispatcher(
     panic!("never happened: {what}");
 }
 
+/// How long one step of a test may take. On a paused clock this passes at once
+/// when nothing is left to run.
+const STEP_WITHIN: Duration = Duration::from_secs(10);
+
+/// What `step` returns. Fails if it takes longer than `limit`.
+async fn within<U>(limit: Duration, what: &str, step: impl Future<Output = U>) -> U {
+    tokio::time::timeout(limit, step)
+        .await
+        .unwrap_or_else(|_| panic!("not in time: {what}"))
+}
+
+/// What `step` of the running `task` returns. Fails if the task returns before
+/// it, or if it takes longer than [`STEP_WITHIN`].
+async fn step_of<W, U>(task: &mut W, what: &str, step: impl Future<Output = U>) -> U
+where
+    W: Future<Output: std::fmt::Debug> + Unpin,
+{
+    within(STEP_WITHIN, what, async {
+        tokio::select! {
+            biased;
+            reached = step => reached,
+            returned = task => panic!("the task returned before {what}: {returned:?}"),
+        }
+    })
+    .await
+}
+
 /// Return once every task is parked. Only on a paused clock, which Tokio moves
 /// when no task can run and no blocking work is in progress: the timer cannot
 /// fire while a task still has something to do.
@@ -6406,6 +6433,192 @@ async fn wait_agent_overtaken_by_a_folder_change_still_ends_at_its_first_deadlin
     assert_eq!(started.elapsed().as_secs(), 30);
     assert_eq!(reply.status, AgentWaitStatus::Running, "{reply:?}");
     change.finish().await;
+}
+
+/// A named pipe in place of a project's registry: a read of the roster blocks on
+/// it until [`Self::end_read`].
+///
+/// The write end belongs to a thread of its own, which closes it after
+/// [`STEP_WITHIN`] even while a deletion blocks the test on a lock the read
+/// holds.
+struct RosterPipe {
+    path: PathBuf,
+    begun: tokio::sync::oneshot::Receiver<()>,
+    contents: std::sync::mpsc::Sender<Vec<u8>>,
+    ended: bool,
+    /// Outside the project, so that a deletion leaves the pipe for `drop`.
+    _dir: tempfile::TempDir,
+}
+
+impl RosterPipe {
+    fn in_place_of_the_registry(env: &TestEnv, project_id: ProjectId) -> Self {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed: {made}");
+        let registry = registry_path(env, project_id);
+        std::fs::remove_file(&registry).unwrap();
+        std::os::unix::fs::symlink(&path, &registry).unwrap();
+        let (opened, begun) = tokio::sync::oneshot::channel();
+        let (contents, given) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn({
+            let path = path.clone();
+            move || {
+                // Returns once a read of the roster opens the other end.
+                let mut pipe = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                let _ = opened.send(());
+                if let Ok(contents) = given.recv_timeout(STEP_WITHIN) {
+                    std::io::Write::write_all(&mut pipe, &contents).unwrap();
+                }
+            }
+        });
+        Self {
+            path,
+            begun,
+            contents,
+            ended: false,
+            _dir: dir,
+        }
+    }
+
+    /// End the read, which finds `contents` in the registry. Fails if the read
+    /// was not held until now.
+    fn end_read(mut self, contents: Vec<u8>) {
+        self.contents
+            .send(contents)
+            .expect("the read of the roster was held until now");
+        self.ended = true;
+    }
+}
+
+impl Drop for RosterPipe {
+    fn drop(&mut self) {
+        // On macOS, opening the pipe again as the writer closes it can make the
+        // read miss the end of the file and block for good.
+        if self.ended {
+            return;
+        }
+        // Opening both ends never blocks. It ends an open of either end that
+        // still waits for the other, as when no read of the roster began.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+    }
+}
+
+fn registry_path(env: &TestEnv, project_id: ProjectId) -> PathBuf {
+    let root = env.state.store.project_root(project_id);
+    root.join("registry.jsonl")
+}
+
+/// A wait on a thread and a runtime of its own, so that a read of the roster
+/// that blocks it holds up neither the test nor the test's end.
+struct WaitOnAThread<T>(tokio::sync::oneshot::Receiver<T>);
+
+impl<T: std::fmt::Debug + Send + 'static> WaitOnAThread<T> {
+    fn start(wait: impl Future<Output = T> + Send + 'static) -> Self {
+        let (returned, waited) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = returned.send(runtime.block_on(wait));
+        });
+        Self(waited)
+    }
+
+    /// [`step_of`] this wait.
+    async fn until<U>(&mut self, what: &str, step: impl Future<Output = U>) -> U {
+        step_of(&mut self.0, what, step).await
+    }
+
+    async fn returned(self) -> T {
+        within(STEP_WITHIN, "the wait returned", self.0)
+            .await
+            .unwrap()
+    }
+}
+
+/// What `waiting` returns when its project is deleted while it reads the roster
+/// from `pipe`, so that the read finds no agents.
+async fn deleted_during_the_roster_read<T: std::fmt::Debug + Send + 'static>(
+    env: &TestEnv,
+    project_id: ProjectId,
+    mut waiting: WaitOnAThread<T>,
+    mut pipe: RosterPipe,
+) -> T {
+    waiting
+        .until("it read the roster", &mut pipe.begun)
+        .await
+        .unwrap();
+    waiting
+        .until("the project was deleted", delete_project(env, project_id))
+        .await
+        .unwrap()
+        .unwrap();
+    pipe.end_read(Vec::new());
+    waiting.returned().await
+}
+
+/// Unload the project, as a deletion does when it begins, and leave out its
+/// maintenance mark: a wait that looked just before finds the project so. The
+/// roster of a loaded project is read under a lock the deletion needs.
+fn unload(env: &TestEnv, project_id: ProjectId) {
+    lock(&env.state.projects).remove(&project_id);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_it_looks_in() {
+    let (env, project_id, agents) = project_with_agents(&["running"]);
+    let gate = Arc::new(Notify::new());
+    let held = send_from_the_window_and_hold(&env, project_id, agents[0], "go", &gate);
+    within(STEP_WITHIN, "the turn was running", held).await;
+    unload(&env, project_id);
+    let registry = std::fs::read(registry_path(&env, project_id)).unwrap();
+    let mut first_read = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let mut waiting = WaitOnAThread::start(wait_agent_on(&env, project_id, agents[0]));
+    waiting
+        .until("it read the roster as it started", &mut first_read.begun)
+        .await
+        .unwrap();
+    let second_read = RosterPipe::in_place_of_the_registry(&env, project_id);
+    first_read.end_read(registry);
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, second_read).await;
+
+    assert_project_not_found(&waited);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_as_it_starts() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let waiting = WaitOnAThread::start(wait_agent_on(&env, project_id, agents[0]));
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_before_the_reply() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let found_idle = env.seam(TestSeam::WaitReply);
+    let mut waiting = WaitOnAThread::start(wait_agent_on(&env, project_id, agents[0]));
+    waiting
+        .until("it found the agent idle", found_idle.entered.notified())
+        .await;
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    found_idle.release.notify_one();
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
 }
 
 /// What `wait` returns when its project is deleted after it looked the project

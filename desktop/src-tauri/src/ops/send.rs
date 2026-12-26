@@ -2202,7 +2202,8 @@ async fn wait_agent_unreported(
     budget: &WaitBudget,
     home_dir: &Path,
 ) -> Result<WaitAgentReply, AppError> {
-    agent_in_project(state, project_id, agent_id)?;
+    let missing = |error| agent_or_project_gone(state, project_id, error);
+    agent_in_project(state, project_id, agent_id).map_err(missing)?;
     loop {
         let signal = state.ledger.subscribe_agent(project_id, agent_id);
         let idle = wait_until(
@@ -2217,7 +2218,7 @@ async fn wait_agent_unreported(
                 if state.dispatcher.accepts_now(agent_id).await {
                     return Observed::Done(Ok(true));
                 }
-                match agent_in_project(state, project_id, agent_id) {
+                match agent_in_project(state, project_id, agent_id).map_err(missing) {
                     Err(
                         gone @ (AppError::AgentNotInProject { .. }
                         | AppError::Core(CoreError::ProjectNotFound(_))),
@@ -2247,7 +2248,7 @@ async fn wait_agent_unreported(
             .await
         {
             Outcome::Done(Err(AppError::ProjectUnderMaintenance(_))) => continue,
-            Outcome::Done(output) => Some(output?),
+            Outcome::Done(output) => Some(output.map_err(missing)?),
             Outcome::Timeout | Outcome::Cancelled => None,
         };
         return Ok(WaitAgentReply {
@@ -2259,6 +2260,20 @@ async fn wait_agent_unreported(
             output_unavailable: output.is_none(),
             output,
         });
+    }
+}
+
+/// `error`, or `ProjectNotFound` when it says the agent is not on the roster
+/// because its project was deleted. A deletion that removes the registry while
+/// it is being read makes the roster read as empty, and has by then taken the
+/// project off the index.
+fn agent_or_project_gone(state: &AppState, project_id: ProjectId, error: AppError) -> AppError {
+    if !matches!(error, AppError::AgentNotInProject { .. }) {
+        return error;
+    }
+    match crate::admission::indexed_project(state, project_id) {
+        Ok(_) => error,
+        Err(project_error) => project_error,
     }
 }
 

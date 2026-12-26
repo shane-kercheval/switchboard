@@ -1492,15 +1492,14 @@ impl JournalLook {
 ///
 /// [`Dispatcher::has_work_for_send`]: switchboard_dispatcher::Dispatcher::has_work_for_send
 ///
-/// **Known limit.** An agent removed, moved to another folder, or deleted with
-/// its project during the wind-down is shut down without an event of its own,
-/// so the wait wakes only on another agent's lifecycle event anywhere in the
-/// app, or at its timeout, as `wait_agent` does across a shutdown. It then
-/// answers from what is left: a removed agent's message reads `started`, since
-/// the roster no longer holds the agent; a deleted project's wait returns an
-/// error; only after a folder change may it still read the reply. Removal goes
-/// through `Dispatcher::remove_agent`, not `shutdown_agent`, so a hook that
-/// wakes waits after a shutdown must cover removal explicitly.
+/// An agent removed, moved to another folder, or deleted with its project
+/// during the wind-down is shut down without an event of its own, so each of
+/// those operations wakes the waits as it ends
+/// ([`SendLedger::wake_waits`](super::ledger::SendLedger::wake_waits)). The
+/// wait then answers from what is left: a removed agent's message reads
+/// `started`, since the roster no longer holds the agent; a deleted project's
+/// wait returns an error; only after a folder change may it still read the
+/// reply.
 async fn unfinished_recipients(state: &AppState, look: &JournalLook, send_id: SendId) -> Judged {
     let journaled = JournaledRecipients::of(&look.records, send_id);
     let answers = journaled

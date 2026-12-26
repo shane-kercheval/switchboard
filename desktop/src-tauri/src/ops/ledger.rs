@@ -1411,6 +1411,16 @@ impl SendLedger {
             .subscribe()
     }
 
+    /// Wake every wait on a send or a run, and every wait on one of `agents`,
+    /// to look again. An agent stopped after its turn's end emits no event, so
+    /// whatever stopped it calls this once the stop is settled.
+    pub fn wake_waits(&self, agents: &[AgentId]) {
+        self.bump();
+        for &agent_id in agents {
+            self.bump_agent(agent_id);
+        }
+    }
+
     /// Drop every send and run older than `MAX_AGE` as of `now`. Called on
     /// insert with the current time; exposed so a test can age the ledger
     /// without a clock.

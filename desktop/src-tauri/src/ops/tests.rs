@@ -5463,6 +5463,419 @@ async fn an_agent_removed_or_moved_mid_turn_leaves_no_turn_open() {
     }
 }
 
+/// What stops an agent in the tests below.
+#[derive(Debug, Clone, Copy)]
+enum StoppedBy {
+    Removal,
+    FolderChange,
+    ProjectDeletion,
+}
+
+/// A message the window sent to every one of `recipients`, whose last
+/// recipient is winding down: its turn has ended and its harness stays open
+/// until the returned gate fires, so its actor holds work for the send and
+/// announces nothing more for it. The other recipients have answered.
+async fn window_send_whose_last_recipient_winds_down(
+    env: &TestEnv,
+    project_id: ProjectId,
+    recipients: &[AgentId],
+) -> (Uuid, Arc<Notify>) {
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    let (&last, answered) = recipients.split_last().unwrap();
+    let (park, exit) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    for &agent_id in answered {
+        env.adapter.push_for(agent_id, Script::reply("ack"));
+    }
+    env.adapter
+        .push_for(last, Script::parked("", &park).draining(&exit));
+    let sent = Uuid::now_v7();
+    for &agent_id in recipients {
+        send_message_impl(&env.state, agent_id, "go", Vec::new(), sent, &env.home())
+            .await
+            .unwrap();
+    }
+    await_open_turn(env, last, sent).await;
+    for &agent_id in answered {
+        await_journaled(env, project_id, sent, agent_id).await;
+        await_dispatcher(env, "the recipient finishes its turn", async |dispatcher| {
+            !dispatcher.has_work_for_send(agent_id, sent).await
+        })
+        .await;
+    }
+    park.notify_one();
+    await_no_open_turn(env, last).await;
+    assert!(
+        env.state.dispatcher.has_work_for_send(last, sent).await,
+        "the last recipient's harness is still exiting"
+    );
+    (sent, exit)
+}
+
+/// Poll until `reached` answers true of the dispatcher, or panic.
+async fn await_dispatcher(
+    env: &TestEnv,
+    what: &str,
+    reached: impl AsyncFn(&switchboard_dispatcher::Dispatcher) -> bool,
+) {
+    for _ in 0..500 {
+        if reached(&env.state.dispatcher).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// Run `wait` in the background and return once its first look has the
+/// dispatcher's answers about the `asked` recipients it asks about:
+/// `winding_down` still holds work for `sent`, so the wait parks.
+async fn parked<T: Send + 'static>(
+    env: &TestEnv,
+    asked: usize,
+    (winding_down, sent): (AgentId, Uuid),
+    wait: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let question = env.seam(TestSeam::WorkQuestion);
+    let waiting = tokio::spawn(wait);
+    await_work_question(env, &question).await;
+    for _ in 0..asked {
+        question.release.notify_one();
+    }
+    // The wait asks the actor when it next runs, and the actor answers in the
+    // order asked: once it has answered this question it has answered the
+    // wait's, before the test stops the agent.
+    tokio::task::yield_now().await;
+    assert!(
+        env.state
+            .dispatcher
+            .has_work_for_send(winding_down, sent)
+            .await,
+        "the wait's first look finds the recipient unfinished"
+    );
+    waiting
+}
+
+/// Whether the store write of the operation that stops an agent succeeds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StoreWrite {
+    Succeeds,
+    Fails,
+}
+
+/// A directory no file can be created in until this is dropped, so a store
+/// write there fails before it replaces anything.
+struct ReadOnly {
+    path: PathBuf,
+    writable: std::fs::Permissions,
+}
+
+impl ReadOnly {
+    fn new(path: PathBuf) -> Self {
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        Self { path, writable }
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, self.writable.clone());
+    }
+}
+
+/// Stop `agent_id` while its harness is still exiting, and return what the
+/// operation returned, with the folder a folder change moves the project to.
+/// The operation's shutdown waits for the harness, which exits once the actor
+/// has been told to stop.
+async fn stop_as_its_harness_exits(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    (how, write): (StoppedBy, StoreWrite),
+    exit: &Notify,
+) -> (Result<(), AppError>, tempfile::TempDir) {
+    let folder = tempfile::TempDir::new().unwrap();
+    let new_path = folder.path().to_str().unwrap().to_owned();
+    let _read_only = (write == StoreWrite::Fails).then(|| {
+        ReadOnly::new(match how {
+            // The agent's record is in the project's own registry.
+            StoppedBy::Removal => env.state.store.project_root(project_id),
+            // The project's folder, and the project itself, are in the index.
+            StoppedBy::FolderChange | StoppedBy::ProjectDeletion => {
+                env.state.store.root().to_path_buf()
+            }
+        })
+    });
+    let state = Arc::clone(&env.state);
+    let stopping = tokio::spawn(async move {
+        match how {
+            StoppedBy::Removal => crate::commands::remove_agent_impl(&state, agent_id).await,
+            StoppedBy::FolderChange => {
+                crate::commands::set_project_directory_impl(&state, project_id, &new_path).await
+            }
+            StoppedBy::ProjectDeletion => {
+                crate::commands::delete_project_impl(&state, project_id).await
+            }
+        }
+    });
+    // An agent whose turn has ended accepts a send until it is told to stop.
+    await_dispatcher(env, "the agent is told to stop", async |dispatcher| {
+        !dispatcher.accepts_now(agent_id).await
+    })
+    .await;
+    exit.notify_one();
+    (stopping.await.unwrap(), folder)
+}
+
+/// How long a woken wait is given to return: far short of its own timeout.
+const WOKEN_WITHIN: Duration = Duration::from_secs(5);
+
+/// `wait_send` on `sent` with a 30-second timeout, running in the background
+/// and parked on `winding_down`, the last of the send's `recipients`.
+async fn wait_send_parked(
+    env: &TestEnv,
+    project_id: ProjectId,
+    recipients: usize,
+    (winding_down, sent): (AgentId, Uuid),
+) -> tokio::task::JoinHandle<Result<super::send::WaitSendReply, AppError>> {
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    parked(env, recipients, (winding_down, sent), async move {
+        wait_send(
+            &state,
+            project_id,
+            sent,
+            &WaitBudget::new(Some(30), false),
+            &home,
+        )
+        .await
+    })
+    .await
+}
+
+/// A wait on a window send to `names`, parked on its last recipient's exiting
+/// harness, as it returns after an operation stops that recipient.
+struct WaitAcrossAStop {
+    waited: Result<super::send::WaitSendReply, AppError>,
+    stopped_agent: AgentId,
+    /// What the operation returned.
+    stopped: Result<(), AppError>,
+}
+
+async fn wait_parked_on_a_recipient_then_stopped(
+    how: (StoppedBy, StoreWrite),
+    names: &[&str],
+) -> WaitAcrossAStop {
+    let (env, project_id, agents) = project_with_agents(names);
+    let last = *agents.last().unwrap();
+    let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let waiting = wait_send_parked(&env, project_id, agents.len(), (last, sent)).await;
+
+    let (stopped, _folder) = stop_as_its_harness_exits(&env, project_id, last, how, &exit).await;
+
+    let waited = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .unwrap_or_else(|_| panic!("{how:?} of {names:?}: the wait ran on towards its timeout"))
+        .unwrap();
+    WaitAcrossAStop {
+        waited,
+        stopped_agent: last,
+        stopped,
+    }
+}
+
+/// The roster no longer holds a removed agent, so the wait cannot confirm its
+/// outcome and reports the turn it started.
+async fn assert_a_removal_ends_the_wait(names: &[&str]) {
+    let across =
+        wait_parked_on_a_recipient_then_stopped((StoppedBy::Removal, StoreWrite::Succeeds), names)
+            .await;
+    across.stopped.unwrap();
+    let reply = across.waited.unwrap();
+    let status = reply
+        .recipients
+        .iter()
+        .find(|recipient| recipient.agent_id == across.stopped_agent)
+        .map(|recipient| recipient.status);
+    assert_eq!(
+        (reply.done, status),
+        (true, Some(SendStatus::Started)),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_only_recipient_is_removed_as_its_harness_exits() {
+    assert_a_removal_ends_the_wait(&["only"]).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_last_unfinished_recipient_is_removed_as_its_harness_exits() {
+    assert_a_removal_ends_the_wait(&["answered", "removed"]).await;
+}
+
+async fn assert_a_folder_change_ends_the_wait(names: &[&str]) {
+    let across = wait_parked_on_a_recipient_then_stopped(
+        (StoppedBy::FolderChange, StoreWrite::Succeeds),
+        names,
+    )
+    .await;
+    across.stopped.unwrap();
+    let reply = across.waited.unwrap();
+    assert!(reply.done, "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_the_folder_changes_as_its_only_recipients_harness_exits() {
+    assert_a_folder_change_ends_the_wait(&["only"]).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_the_folder_changes_as_its_last_unfinished_recipients_harness_exits() {
+    assert_a_folder_change_ends_the_wait(&["answered", "moved"]).await;
+}
+
+/// The project is gone, so the wait has nothing to report.
+async fn assert_a_project_deletion_ends_the_wait(names: &[&str]) {
+    let across = wait_parked_on_a_recipient_then_stopped(
+        (StoppedBy::ProjectDeletion, StoreWrite::Succeeds),
+        names,
+    )
+    .await;
+    across.stopped.unwrap();
+    assert!(across.waited.is_err(), "{:?}", across.waited);
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_project_is_deleted_as_its_only_recipients_harness_exits() {
+    assert_a_project_deletion_ends_the_wait(&["only"]).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_project_is_deleted_as_its_last_unfinished_recipients_harness_exits()
+ {
+    assert_a_project_deletion_ends_the_wait(&["answered", "deleted"]).await;
+}
+
+/// Each operation stops the agent before its store write, so a write that
+/// fails leaves the agent stopped and the project as it was: the wait returns
+/// all the same, and reads the send as finished.
+async fn assert_a_failed_store_write_ends_the_wait(how: StoppedBy) {
+    let across = wait_parked_on_a_recipient_then_stopped((how, StoreWrite::Fails), &["only"]).await;
+    assert!(
+        matches!(across.stopped, Err(AppError::Core(_))),
+        "the store write failed: {:?}",
+        across.stopped
+    );
+    let reply = across.waited.unwrap();
+    assert!(reply.done, "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_a_removal_stops_its_recipient_and_fails_its_store_write() {
+    assert_a_failed_store_write_ends_the_wait(StoppedBy::Removal).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_a_folder_change_stops_its_recipient_and_fails_its_store_write() {
+    assert_a_failed_store_write_ends_the_wait(StoppedBy::FolderChange).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_a_project_deletion_stops_its_recipient_and_fails_its_store_write() {
+    assert_a_failed_store_write_ends_the_wait(StoppedBy::ProjectDeletion).await;
+}
+
+/// A second removal of an agent whose first removal still waits for the
+/// harness returns at once, while the actor still holds the send's work: the
+/// wait it wakes parks again, and returns when the first removal ends.
+#[tokio::test]
+async fn a_wait_woken_by_a_removal_that_joined_another_returns_when_the_first_ends() {
+    let (env, project_id, agents) = project_with_agents(&["only"]);
+    let agent = agents[0];
+    let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let waiting = wait_send_parked(&env, project_id, 1, (agent, sent)).await;
+    let first = tokio::spawn({
+        let state = Arc::clone(&env.state);
+        async move { crate::commands::remove_agent_impl(&state, agent).await }
+    });
+    await_dispatcher(&env, "the agent is told to stop", async |dispatcher| {
+        !dispatcher.accepts_now(agent).await
+    })
+    .await;
+    let question = env.seam(TestSeam::WorkQuestion);
+
+    crate::commands::remove_agent_impl(&env.state, agent)
+        .await
+        .unwrap();
+
+    await_work_question(&env, &question).await;
+    question.release.notify_one();
+    tokio::task::yield_now().await;
+    assert!(
+        env.state.dispatcher.has_work_for_send(agent, sent).await,
+        "the harness is still exiting"
+    );
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "the wait parked again");
+    exit.notify_one();
+    first.await.unwrap().unwrap();
+    let reply = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once the first removal had ended")
+        .unwrap()
+        .unwrap();
+    assert!(reply.done, "{reply:?}");
+}
+
+#[tokio::test]
+async fn wait_any_send_returns_when_one_sends_last_recipient_is_removed_as_its_harness_exits() {
+    let (env, project_id, agents) = project_with_agents(&["removed", "running"]);
+    let (removed, running) = (agents[0], agents[1]);
+    let gate = Arc::new(Notify::new());
+    let unfinished = send_from_the_window_and_hold(&env, project_id, running, "go", &gate).await;
+    let (sent, exit) =
+        window_send_whose_last_recipient_winds_down(&env, project_id, &[removed]).await;
+    let waiting = parked(&env, 1, (removed, sent), {
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move {
+            wait_any_send(
+                &state,
+                project_id,
+                vec![sent, unfinished],
+                &WaitBudget::new(Some(30), false),
+                &home,
+            )
+            .await
+        }
+    })
+    .await;
+
+    stop_as_its_harness_exits(
+        &env,
+        project_id,
+        removed,
+        (StoppedBy::Removal, StoreWrite::Succeeds),
+        &exit,
+    )
+    .await
+    .0
+    .unwrap();
+
+    let reply = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once the agent had stopped, not at its timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.any_done, reply.sends[0].done, reply.sends[1].done),
+        (true, true, false),
+        "{reply:?}"
+    );
+    gate.notify_one();
+}
+
 #[tokio::test]
 async fn wait_any_send_waits_on_a_window_send_beside_one_it_holds() {
     let (env, project_id, agents) = project_with_agents(&["a", "b"]);

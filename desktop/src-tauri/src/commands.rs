@@ -766,9 +766,11 @@ pub async fn set_project_directory_impl(
     project_id: ProjectId,
     new_path: &str,
 ) -> Result<(), AppError> {
+    let mut wake = WakeWaitsOnDrop::new(&state.ledger);
     let guard = begin_maintenance(state, &HashSet::from([project_id]))?;
     wait_at_maintenance_barrier(state).await;
     let agent_ids = guard.evicted_agents.clone();
+    wake.agents.clone_from(&agent_ids);
     crate::workflow_commands::cancel_runs_for_projects(state, &[project_id]).await;
     for agent_id in agent_ids {
         state
@@ -2324,8 +2326,10 @@ pub async fn delete_project_impl(state: &AppState, project_id: ProjectId) -> Res
     // a fresh actor for a project being deleted, and a racing open loads it back
     // in. Marking it under maintenance closes both; the mark is cleared on every
     // exit below.
+    let mut wake = WakeWaitsOnDrop::new(&state.ledger);
     let guard = begin_maintenance(state, &HashSet::from([project_id]))?;
     let agent_ids = guard.evicted_agents.clone();
+    wake.agents.clone_from(&agent_ids);
 
     // Cancel this project's workflow runs and let them settle to `cancelled`
     // BEFORE draining agents: a run that observes an out-of-band terminal
@@ -3109,6 +3113,8 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
     // before the irreversible shutdown so a non-existent agent fails fast —
     // nothing is torn down before we know the agent exists.
     let (project, _agent) = lookup_agent(state, agent_id)?;
+    let mut wake = WakeWaitsOnDrop::new(&state.ledger);
+    wake.agents.push(agent_id);
     state
         .dispatcher
         .remove_agent(agent_id, CancelSource::Shutdown, || {
@@ -3146,6 +3152,33 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
             }
         })
         .await
+}
+
+/// Wakes the waits on `agents` and on their sends when dropped, because an
+/// agent stopped after its turn's end emits no event to wake them. Declare it
+/// before the operation's other guards so it drops last, once the agents have
+/// stopped and the project is loaded again or gone: a wait woken earlier reads
+/// the old state and parks again.
+struct WakeWaitsOnDrop<'a> {
+    ledger: &'a crate::ops::ledger::SendLedger,
+    agents: Vec<AgentId>,
+}
+
+impl<'a> WakeWaitsOnDrop<'a> {
+    fn new(ledger: &'a crate::ops::ledger::SendLedger) -> Self {
+        Self {
+            ledger,
+            agents: Vec::new(),
+        }
+    }
+}
+
+impl Drop for WakeWaitsOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.agents.is_empty() {
+            self.ledger.wake_waits(&self.agents);
+        }
+    }
 }
 
 /// What a removal's registry deletion did.

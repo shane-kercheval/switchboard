@@ -1426,8 +1426,8 @@ impl SendLedger {
     }
 
     /// Wake the waits a removal of `agent_id` can end: every wait on a send or
-    /// a run, and those on the agent. An agent stopped after its turn's end
-    /// emits no event to wake them.
+    /// a run, and those on the agent. A shutdown emits no further event for a
+    /// turn that had already ended.
     pub fn wake_agent(&self, agent_id: AgentId) {
         self.bump();
         self.bump_agent(agent_id);

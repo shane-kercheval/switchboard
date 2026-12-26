@@ -466,8 +466,8 @@ pub(crate) fn under_maintenance(state: &AppState, project_id: ProjectId) -> bool
 /// therefore leaves projects unloaded but *openable*, never wedged.
 ///
 /// Every exit also wakes the waits: one on a project under maintenance parks
-/// until the mark clears, and an agent the operation stopped after its turn's
-/// end emitted no event.
+/// until the mark clears, and a shutdown emits no further event for a turn that
+/// had already ended.
 struct MaintenanceGuard<'a> {
     state: &'a AppState,
     marked: HashSet<ProjectId>,
@@ -3188,7 +3188,10 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
             }
         })
         .await;
-    // After a failed deletion too: the agent is stopped all the same.
+    // Even if the deletion failed: a shutdown emits no further event for a turn
+    // that had already ended. When another removal, a folder change or a project
+    // deletion owns the shutdown, the agent may still be stopping, and that
+    // operation wakes the waits again.
     state.ledger.wake_agent(agent_id);
     removed
 }

@@ -2122,10 +2122,13 @@ pub async fn wait_agent(
 /// Block until the dispatcher would accept a send to the agent, or the budget
 /// ends. Between checks it parks on the ledger's per-agent signal (an event on
 /// the agent's channel that can change admission: a turn's start or end, a
-/// failed or cancelled message, the agent going idle), never re-polling: while
-/// an agent shuts down both dispatcher queries answer instantly, so a polling
-/// loop would never yield. The output is read within the call's finishing
-/// allowance.
+/// failed or cancelled message, the agent going idle; or the end of an
+/// operation that stopped the agent), never re-polling: while an agent shuts
+/// down both dispatcher queries answer instantly, so a polling loop would
+/// never yield. The output is read within the call's finishing allowance.
+///
+/// An agent removed while the wait runs never accepts a send again, so the
+/// wait ends with the error a call made after the removal gets.
 async fn wait_agent_unreported(
     state: &AppState,
     project_id: ProjectId,
@@ -2140,14 +2143,18 @@ async fn wait_agent_unreported(
         signal,
         || async move {
             if state.dispatcher.accepts_now(agent_id).await {
-                Observed::Done(true)
-            } else {
-                Observed::NotYet(false)
+                return Observed::Done(Ok(true));
+            }
+            match agent_in_project(state, project_id, agent_id) {
+                Err(gone @ AppError::AgentNotInProject { .. }) => Observed::Done(Err(gone)),
+                // Still on the roster, or the roster could not be read, as
+                // while the project's folder changes: it may yet accept a send.
+                _ => Observed::NotYet(Ok(false)),
             }
         },
-        || false,
+        || Ok(false),
     )
-    .await;
+    .await?;
     if !idle {
         return Ok(WaitAgentReply {
             agent_id,

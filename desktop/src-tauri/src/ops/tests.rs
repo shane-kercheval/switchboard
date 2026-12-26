@@ -5829,6 +5829,45 @@ async fn a_wait_woken_by_a_removal_that_joined_another_returns_when_the_first_en
     assert!(reply.done, "{reply:?}");
 }
 
+/// A removed agent never accepts a send again, so a wait for it to be idle
+/// would otherwise run to its timeout.
+#[tokio::test]
+async fn wait_agent_on_an_agent_removed_while_it_waits_reports_the_agent_gone() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    let drain = Arc::new(Notify::new());
+    let removal = removal_held_at_drain(&env, project_id, agent, &drain).await;
+    let waiting = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move {
+            wait_agent(
+                &state,
+                project_id,
+                agent,
+                &WaitBudget::new(Some(30), false),
+                &home,
+            )
+            .await
+        }
+    });
+    // The wait's first look finds the agent on the roster and closing, and
+    // parks.
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+
+    drain.notify_one();
+    removal.await.unwrap().unwrap();
+
+    let waited = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once the agent was removed, not at its timeout")
+        .unwrap();
+    assert!(
+        matches!(&waited, Err(AppError::AgentNotInProject { agent_id, .. }) if *agent_id == agent),
+        "{waited:?}"
+    );
+}
+
 #[tokio::test]
 async fn wait_any_send_returns_when_one_sends_last_recipient_is_removed_as_its_harness_exits() {
     let (env, project_id, agents) = project_with_agents(&["removed", "running"]);

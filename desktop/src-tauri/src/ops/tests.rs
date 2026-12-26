@@ -6297,6 +6297,25 @@ async fn waits_whose_time_runs_out_during_a_folder_change_report_the_work_unfini
     change.finish().await;
 }
 
+/// Run `wait` in the background until it has found its work done and before it
+/// reads a reply. Each release lets one read begin, in the order the wait
+/// names its sends. Pauses the clock.
+async fn held_before_its_replies<T: Send + 'static>(
+    env: &TestEnv,
+    wait: impl Future<Output = T> + Send + 'static,
+) -> (
+    tokio::task::JoinHandle<T>,
+    Arc<crate::state::MaintenanceBarrier>,
+) {
+    tokio::time::pause();
+    let found_done = env.seam(TestSeam::WaitReply);
+    let waiting = tokio::spawn(wait);
+    found_done.entered.notified().await;
+    every_task_parked().await;
+    env.clear_seam(TestSeam::WaitReply);
+    (waiting, found_done)
+}
+
 /// Start a folder change once `wait` has found its work done and before it
 /// reads the reply, let it read on `delay` into the wait, and return both once
 /// every task has parked. Pauses the clock.
@@ -6306,11 +6325,7 @@ async fn overtaken_by_a_folder_change<T: Send + 'static>(
     delay: Duration,
     wait: impl Future<Output = T> + Send + 'static,
 ) -> (tokio::task::JoinHandle<T>, HeldOperation) {
-    tokio::time::pause();
-    let found_done = env.seam(TestSeam::WaitReply);
-    let waiting = tokio::spawn(wait);
-    found_done.entered.notified().await;
-    env.clear_seam(TestSeam::WaitReply);
+    let (waiting, found_done) = held_before_its_replies(env, wait).await;
     let change = HeldOperation::folder_change(env, project_id).await;
     tokio::time::sleep(delay).await;
     found_done.release.notify_one();
@@ -6391,6 +6406,55 @@ async fn wait_agent_overtaken_by_a_folder_change_still_ends_at_its_first_deadlin
     assert_eq!(started.elapsed().as_secs(), 30);
     assert_eq!(reply.status, AgentWaitStatus::Running, "{reply:?}");
     change.finish().await;
+}
+
+/// What `wait` returns when its project is deleted after it looked the project
+/// up to read the reply and before it opened the journal.
+async fn deleted_before_the_journal_is_read<T: Send + 'static>(
+    env: &TestEnv,
+    project_id: ProjectId,
+    wait: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let (waiting, found_done) = held_before_its_replies(env, wait).await;
+    let reading = env.seam(TestSeam::JournalRead);
+    found_done.release.notify_one();
+    reading.entered.notified().await;
+    env.clear_seam(TestSeam::JournalRead);
+    delete_project(env, project_id).await.unwrap().unwrap();
+    reading.release.notify_one();
+    waiting.await.unwrap()
+}
+
+#[tokio::test]
+async fn wait_send_reports_the_project_gone_when_it_is_deleted_before_the_journal_is_read() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_send_on(&env, project_id, sent);
+
+    let waited = deleted_before_the_journal_is_read(&env, project_id, wait).await;
+
+    assert_project_not_found(&waited);
+}
+
+/// Without its journal the agent's failed last turn is unknown, and the reply
+/// before it would pass for the latest.
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_it_is_deleted_before_the_journal_is_read() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    answered_window_send(&env, project_id, agent).await;
+    let failed =
+        send_from_the_window(&env, project_id, agent, "more", Script::failing("nope")).await;
+    await_journaled(&env, project_id, failed, agent).await;
+    await_dispatcher(&env, "the failed turn ends", async |dispatcher| {
+        !dispatcher.has_work_for_send(agent, failed).await
+    })
+    .await;
+    let wait = wait_agent_on(&env, project_id, agent);
+
+    let waited = deleted_before_the_journal_is_read(&env, project_id, wait).await;
+
+    assert_project_not_found(&waited);
 }
 
 /// A project nothing has opened: an operation on it has no agent to stop.

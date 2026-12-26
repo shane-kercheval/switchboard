@@ -189,6 +189,9 @@ pub enum TestSeam {
     /// after the reading's journal read. Holds the reading there so a test can
     /// change what the journal holds before the answer is built.
     WorkQuestion,
+    /// Inside `ops::read::read_journal`, before it opens the file. Lets a test
+    /// delete the project after the caller looked it up.
+    JournalRead,
     /// Inside a wait on an agent or on a send the ledger does not hold, after
     /// it found the work done and before it reads the reply. Lets a test start
     /// a folder change in between.

@@ -1474,7 +1474,7 @@ impl JournalLook {
     async fn read(state: &AppState, project_id: ProjectId) -> Result<Self, AppError> {
         let open_before = state.ledger.open_turns();
         let project = project_readonly(state, project_id)?;
-        let records = read_journal(&project).await?;
+        let records = read_journal(state, &project).await?;
         Ok(Self {
             open_before,
             project,

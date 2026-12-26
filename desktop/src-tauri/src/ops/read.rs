@@ -722,14 +722,24 @@ pub(crate) struct CorrelatedTurn {
 
 /// The project's journal, read off the async workers: a blocking read cannot
 /// be interrupted by a wait's deadline, so it must not hold a worker thread.
+/// Fails as [`project_readonly`] does when the project was deleted after the
+/// caller looked it up, rather than reading as a project with no sends.
 pub(crate) async fn read_journal(
+    state: &AppState,
     project: &Project,
 ) -> Result<Vec<switchboard_core::JournalRecord>, AppError> {
+    crate::commands::wait_at_journal_read_seam(state).await;
     let path = project.journal_path();
-    tokio::task::spawn_blocking(move || switchboard_core::journal::read_records(&path))
-        .await
-        .map_err(|e| AppError::Internal(format!("journal read task failed: {e}")))?
-        .map_err(AppError::from)
+    let records =
+        tokio::task::spawn_blocking(move || switchboard_core::journal::read_records(&path))
+            .await
+            .map_err(|e| AppError::Internal(format!("journal read task failed: {e}")))??;
+    if records.is_empty() {
+        // A missing journal reads as empty, and a deletion takes the project
+        // off the index before it removes the journal.
+        project_readonly(state, project.id)?;
+    }
+    Ok(records)
 }
 
 /// Read one agent's transcript and correlate its turns to its journaled
@@ -789,7 +799,7 @@ async fn correlate_agent(
     home_dir: &Path,
 ) -> Result<(AgentJournalView, Vec<CorrelatedTurn>), AppError> {
     let project = project_readonly(state, project_id)?;
-    let records = read_journal(&project).await?;
+    let records = read_journal(state, &project).await?;
     let view = AgentJournalView::from_records(&records, agent.id);
     let turns = correlate_turns(&project, agent, &view, home_dir, &state.context).await?;
     Ok((view, turns))
@@ -940,7 +950,7 @@ async fn latest_reply_alone(
         });
     }
     let project = project_readonly(state, project_id)?;
-    let records = read_journal(&project).await?;
+    let records = read_journal(state, &project).await?;
     // The view pairs the transcript's turns with every send, the running one
     // included. The outcome check reads the sends without it, so a turn
     // cancelled or failed just before it is reported as such, not read from

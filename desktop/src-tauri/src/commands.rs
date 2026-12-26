@@ -246,6 +246,17 @@ async fn wait_at_workflow_forwards_seam(state: &AppState) {
 #[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
 async fn wait_at_workflow_forwards_seam(_state: &AppState) {}
 
+/// Hold a journal read between its caller's lookup of the project and the file
+/// when a test asks. See [`crate::state::TestSeam::JournalRead`].
+#[cfg(test)]
+pub(crate) async fn wait_at_journal_read_seam(state: &AppState) {
+    wait_at_seam(test_seam(state, crate::state::TestSeam::JournalRead)).await;
+}
+
+#[cfg(not(test))]
+#[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
+pub(crate) async fn wait_at_journal_read_seam(_state: &AppState) {}
+
 /// Hold a wait between finding its work done and reading the reply when a test
 /// asks. See [`crate::state::TestSeam::WaitReply`].
 #[cfg(test)]

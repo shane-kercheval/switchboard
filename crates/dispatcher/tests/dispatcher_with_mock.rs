@@ -3693,6 +3693,138 @@ async fn queued_sends_keep_the_selection_captured_at_submission() {
 }
 
 #[tokio::test]
+async fn queries_to_an_idle_agent_emit_no_agent_idle() {
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let factory = TestFactory::new(
+        MockScenario::Streaming,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+
+    let first_send = Uuid::now_v7();
+    dispatcher
+        .send_message(
+            agent.id,
+            "first",
+            vec![],
+            first_send,
+            Arc::clone(&factory) as Arc<dyn DispatchContextFactory>,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "first turn settled",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+
+    assert!(!dispatcher.has_pending_work(agent.id).await);
+    assert!(!dispatcher.has_work_for_send(agent.id, first_send).await);
+    assert!(dispatcher.accepts_now(agent.id).await);
+    assert!(dispatcher.running_turn_kind(agent.id).await.is_none());
+    assert!(matches!(
+        dispatcher.wait_for_current_turn(agent.id).await,
+        CurrentTurnWait::Idle
+    ));
+
+    // The actor handles commands in order, so every event a query caused is
+    // recorded before the second turn's `agent_idle`.
+    dispatcher
+        .send_message(
+            agent.id,
+            "second",
+            vec![],
+            Uuid::now_v7(),
+            factory,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "second turn settled",
+        emitter.wait_for(|events| {
+            count_type(events, "turn_end") >= 2
+                && event_type(&events[events.len() - 1].1) == "agent_idle"
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        count_type(&emitter.snapshot(), "agent_idle"),
+        2,
+        "one agent_idle per turn, none for a query"
+    );
+}
+
+#[tokio::test]
+async fn a_send_queued_behind_a_query_to_an_idle_agent_still_ends_in_agent_idle() {
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let factory = TestFactory::new(
+        MockScenario::Streaming,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+
+    dispatcher
+        .send_message(
+            agent.id,
+            "first",
+            vec![],
+            Uuid::now_v7(),
+            Arc::clone(&factory) as Arc<dyn DispatchContextFactory>,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "first turn settled",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+
+    // The order is the point: the query wakes the parked actor with the send
+    // already behind it. The single poll puts the query in the mailbox, and an
+    // `Enqueue` send never yields, so on this one-thread runtime the actor
+    // cannot run until the query is awaited.
+    let mut query = std::pin::pin!(dispatcher.has_pending_work(agent.id));
+    assert!(futures::poll!(query.as_mut()).is_pending());
+    dispatcher
+        .send_message(
+            agent.id,
+            "second",
+            vec![],
+            Uuid::now_v7(),
+            factory,
+            OnBusy::Enqueue,
+        )
+        .await;
+    assert_eq!(
+        count_type(&emitter.snapshot(), "turn_start"),
+        1,
+        "the actor has not run since the query was sent"
+    );
+    assert!(!query.await, "answered before the send was admitted");
+
+    within(
+        &emitter,
+        "agent_idle after the second turn",
+        emitter.wait_for_type("agent_idle", 2),
+    )
+    .await;
+    let events = emitter.snapshot();
+    assert_eq!(count_type(&events, "turn_end"), 2);
+    assert_eq!(count_type(&events, "agent_idle"), 2);
+    assert_eq!(event_type(&events[events.len() - 1].1), "agent_idle");
+}
+
+#[tokio::test]
 async fn pending_work_covers_the_running_turn_and_its_queue() {
     let dispatcher = Arc::new(Dispatcher::new());
     let emitter = Arc::new(RecordingEmitter::new());

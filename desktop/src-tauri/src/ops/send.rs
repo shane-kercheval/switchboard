@@ -1642,9 +1642,11 @@ pub struct WaitAnySendReply {
 /// at once: a wait on one send would not notice another finishing first.
 /// While the project is under maintenance a send the ledger holds still ends
 /// the wait, and any other reads "not done", as in [`wait_send_unreported`].
-/// A send whose reply maintenance keeps from being read also reads "not done",
-/// even once a deletion has ended, and the wait looks again only when no other
-/// send is done.
+/// A send whose reply maintenance or a deletion keeps from being read also
+/// reads "not done" when another send is done. When none is, the wait looks
+/// again after maintenance and fails with `ProjectNotFound` after a deletion.
+/// A call that starts after the deletion fails with it too, even if the ledger
+/// holds one of its sends as done, unless the ledger holds them all.
 pub async fn wait_any_send(
     state: &AppState,
     project_id: ProjectId,
@@ -1692,20 +1694,29 @@ pub async fn wait_any_send(
         ))
         .await;
         let mut overtaken = false;
+        let mut gone = None;
         let mut sends = Vec::with_capacity(ids.len());
         for (&send_id, reply) in ids.iter().zip(replies) {
             sends.push(match reply {
-                Err(
-                    AppError::ProjectUnderMaintenance(_)
-                    | AppError::Core(CoreError::ProjectNotFound(_)),
-                ) => {
+                Err(AppError::ProjectUnderMaintenance(_)) => {
                     overtaken = true;
+                    unfinished_reply(send_id)
+                }
+                Err(deleted @ AppError::Core(CoreError::ProjectNotFound(_))) => {
+                    gone = Some(deleted);
                     unfinished_reply(send_id)
                 }
                 reply => reply?,
             });
         }
-        if !overtaken || sends.iter().any(|send| send.done) {
+        if sends.iter().any(|send| send.done) {
+            break sends;
+        }
+        // Not left to another look: the call may have no time for one.
+        if let Some(deleted) = gone {
+            return Err(deleted);
+        }
+        if !overtaken {
             break sends;
         }
     };
@@ -2182,8 +2193,8 @@ pub async fn wait_agent(
 /// maintenance that keeps the output from being read sends it back to look
 /// again, all within the call's budget, as in [`wait_send_unreported`]. Output
 /// read after the agent was found idle is returned even if maintenance has
-/// begun since, as the ledger's copy of a reply can be: it is the answer for
-/// the moment the wait looked.
+/// begun since, as the ledger's copy of a reply can be. The idle state is read
+/// first and the output second, so the output can be newer than the idle state.
 async fn wait_agent_unreported(
     state: &AppState,
     project_id: ProjectId,

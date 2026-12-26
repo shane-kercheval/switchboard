@@ -678,7 +678,8 @@ tools! {
              returns it: a done one carries its replies, the others their recipients' statuses, \
              activity, and recent_text, each recipient with the times wait_send describes. \
              now is once at the top level, and every send's spans count to it. any_done says \
-             whether one finished. Call again with the sends still running; a send already done \
+             whether one finished. Call again with every send that is not done; one of those \
+             with no recipients could not be read this time. A send already done \
              returns at once. Long replies share the \
              result evenly, each cut one listed in truncated with the read_reply call \
              that reads on. When any_done, the result also, once at its top level, \

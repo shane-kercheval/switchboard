@@ -6491,6 +6491,25 @@ async fn wait_any_send_keeps_a_finished_reply_when_a_folder_change_and_a_slow_re
     change.finish().await;
 }
 
+/// One read finds the project deleted and another takes all the time the call
+/// has left, so the call has none in which to look again.
+#[tokio::test]
+async fn wait_any_send_reports_the_project_gone_when_a_deletion_and_a_slow_read_end_the_call() {
+    let (env, project_id, agents) = project_with_agents(&["slow", "refused"]);
+    let slow = answered_window_send(&env, project_id, agents[0]).await;
+    let refused = answered_window_send(&env, project_id, agents[1]).await;
+    let wait = wait_any_send_on(&env, project_id, vec![slow, refused]);
+    let (waiting, found_done) = held_before_its_replies(&env, wait).await;
+    let slow_read = env.seam(TestSeam::JournalRead);
+    found_done.release.notify_one();
+    slow_read.entered.notified().await;
+    env.clear_seam(TestSeam::JournalRead);
+    delete_project(&env, project_id).await.unwrap().unwrap();
+    found_done.release.notify_one();
+
+    assert_project_not_found(&waiting.await.unwrap());
+}
+
 /// `wait_any_send` on two answered messages from the window, which has read
 /// the first's reply and is held before the second's.
 async fn wait_any_send_between_two_replies(

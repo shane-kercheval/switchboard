@@ -1642,6 +1642,9 @@ pub struct WaitAnySendReply {
 /// at once: a wait on one send would not notice another finishing first.
 /// While the project is under maintenance a send the ledger holds still ends
 /// the wait, and any other reads "not done", as in [`wait_send_unreported`].
+/// A send whose reply maintenance keeps from being read also reads "not done",
+/// even once a deletion has ended, and the wait looks again only when no other
+/// send is done.
 pub async fn wait_any_send(
     state: &AppState,
     project_id: ProjectId,
@@ -1687,12 +1690,23 @@ pub async fn wait_any_send(
                 Ok::<_, AppError>(reply)
             },
         ))
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>();
-        match replies {
-            Err(AppError::ProjectUnderMaintenance(_)) => {}
-            replies => break replies?,
+        .await;
+        let mut overtaken = false;
+        let mut sends = Vec::with_capacity(ids.len());
+        for (&send_id, reply) in ids.iter().zip(replies) {
+            sends.push(match reply {
+                Err(
+                    AppError::ProjectUnderMaintenance(_)
+                    | AppError::Core(CoreError::ProjectNotFound(_)),
+                ) => {
+                    overtaken = true;
+                    unfinished_reply(send_id)
+                }
+                reply => reply?,
+            });
+        }
+        if !overtaken || sends.iter().any(|send| send.done) {
+            break sends;
         }
     };
     let any_done = sends.iter().any(|send| send.done);
@@ -1855,8 +1869,8 @@ async fn unheld_reply(
     }
 }
 
-/// "Not done", with no recipients: a send the journal could not be read for
-/// in the time the call had.
+/// "Not done", with no recipients: a send the journal could not be read for,
+/// in the time the call had or because of maintenance.
 fn unfinished_reply(send_id: SendId) -> WaitSendReply {
     WaitSendReply {
         send_id,
@@ -2165,8 +2179,11 @@ pub async fn wait_agent(
 /// An agent removed while the wait runs, itself or with its project, never
 /// accepts a send again, so the wait ends with the error a call made after
 /// that gets. While the project is under maintenance the wait goes on, and
-/// maintenance that begins before the output is read sends it back to look
-/// again, all within the call's budget, as in [`wait_send_unreported`].
+/// maintenance that keeps the output from being read sends it back to look
+/// again, all within the call's budget, as in [`wait_send_unreported`]. Output
+/// read after the agent was found idle is returned even if maintenance has
+/// begun since, as the ledger's copy of a reply can be: it is the answer for
+/// the moment the wait looked.
 async fn wait_agent_unreported(
     state: &AppState,
     project_id: ProjectId,

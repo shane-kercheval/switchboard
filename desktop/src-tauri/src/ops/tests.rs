@@ -6457,6 +6457,88 @@ async fn wait_agent_reports_the_project_gone_when_it_is_deleted_before_the_journ
     assert_project_not_found(&waited);
 }
 
+/// One read is refused by the folder change and another takes all the time the
+/// call has left: neither costs the caller the reply that needed no read.
+#[tokio::test]
+async fn wait_any_send_keeps_a_finished_reply_when_a_folder_change_and_a_slow_read_end_the_call() {
+    let (env, project_id, agents) = project_with_agents(&["held", "slow", "refused"]);
+    env.adapter.push_for(agents[0], Script::reply(LAST_REPLY));
+    let held = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agents[0]], "go"),
+    )
+    .await
+    .unwrap()
+    .send_id;
+    wait_done(&env, project_id, held).await;
+    let slow = answered_window_send(&env, project_id, agents[1]).await;
+    let refused = answered_window_send(&env, project_id, agents[2]).await;
+    let wait = wait_any_send_on(&env, project_id, vec![held, slow, refused]);
+    let (waiting, found_done) = held_before_its_replies(&env, wait).await;
+    let slow_read = env.seam(TestSeam::JournalRead);
+    found_done.release.notify_one();
+    slow_read.entered.notified().await;
+    env.clear_seam(TestSeam::JournalRead);
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    found_done.release.notify_one();
+
+    let reply = waiting.await.unwrap().unwrap();
+
+    assert!(reply.any_done, "{reply:?}");
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+    assert!(!reply.sends[1].done && !reply.sends[2].done, "{reply:?}");
+    change.finish().await;
+}
+
+/// `wait_any_send` on two answered messages from the window, which has read
+/// the first's reply and is held before the second's.
+async fn wait_any_send_between_two_replies(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agents: &[AgentId],
+) -> (
+    tokio::task::JoinHandle<Result<super::send::WaitAnySendReply, AppError>>,
+    Arc<crate::state::MaintenanceBarrier>,
+) {
+    let first = answered_window_send(env, project_id, agents[0]).await;
+    let second = answered_window_send(env, project_id, agents[1]).await;
+    let wait = wait_any_send_on(env, project_id, vec![first, second]);
+    let (waiting, found_done) = held_before_its_replies(env, wait).await;
+    found_done.release.notify_one();
+    every_task_parked().await;
+    (waiting, found_done)
+}
+
+#[tokio::test]
+async fn wait_any_send_returns_a_reply_it_has_read_when_a_folder_change_begins_before_the_next() {
+    let (env, project_id, agents) = project_with_agents(&["a", "b"]);
+    let (waiting, found_done) = wait_any_send_between_two_replies(&env, project_id, &agents).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+
+    found_done.release.notify_one();
+    every_task_parked().await;
+
+    assert!(waiting.is_finished(), "it did not wait for the change");
+    let reply = waiting.await.unwrap().unwrap();
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+    assert!(!reply.sends[1].done, "{reply:?}");
+    change.finish().await;
+}
+
+#[tokio::test]
+async fn wait_any_send_returns_a_reply_it_has_read_when_the_project_is_deleted_before_the_next() {
+    let (env, project_id, agents) = project_with_agents(&["a", "b"]);
+    let (waiting, found_done) = wait_any_send_between_two_replies(&env, project_id, &agents).await;
+    delete_project(&env, project_id).await.unwrap().unwrap();
+
+    found_done.release.notify_one();
+
+    let reply = waiting.await.unwrap().unwrap();
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+    assert!(!reply.sends[1].done, "{reply:?}");
+}
+
 /// A project nothing has opened: an operation on it has no agent to stop.
 fn unopened_project() -> (TestEnv, ProjectId, AgentId) {
     let (env, project_id, agents) = project_with_agents(&["a"]);

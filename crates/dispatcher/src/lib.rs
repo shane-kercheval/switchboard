@@ -2154,14 +2154,19 @@ impl Default for Dispatcher {
 impl Command {
     /// Whether the command only reads the actor's state.
     fn is_query(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::WaitForCurrentTurn { .. }
-                | Self::PeekCurrentTurn { .. }
-                | Self::PeekWorkPending { .. }
-                | Self::PeekSendPending { .. }
-                | Self::PeekAcceptsNow { .. }
-        )
+            | Self::PeekCurrentTurn { .. }
+            | Self::PeekWorkPending { .. }
+            | Self::PeekSendPending { .. }
+            | Self::PeekAcceptsNow { .. } => true,
+            Self::Enqueue { .. }
+            | Self::Remove { .. }
+            | Self::Cancel(_)
+            | Self::CancelSend { .. }
+            | Self::CancelAgent { .. }
+            | Self::Shutdown { .. } => false,
+        }
     }
 }
 

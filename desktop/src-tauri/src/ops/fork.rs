@@ -56,7 +56,7 @@ use switchboard_core::{AgentId, AgentRecord, ProjectId, SendId, render_prompt_wi
 use switchboard_harness::check_prompt_size;
 
 use crate::commands::{
-    fork_agent_in_project, list_project_agents_readonly_impl, open_project_impl,
+    fork_agent_in_project, list_project_agents_readonly_impl, open_project_impl, under_maintenance,
 };
 use crate::error::AppError;
 use crate::state::{AppState, lock};
@@ -259,15 +259,19 @@ async fn run(
 /// `wait_agent`. The questions to the agent run under the call's finishing
 /// allowance, as the send's busy check does: an agent preparing a turn
 /// answers none for seconds, and a stop must not leave the call hanging.
+///
+/// A source stopped under maintenance has no work left either, but no agent
+/// of its project can be looked up until that ends, so the fork waits it out.
 async fn await_source_released(
     state: &AppState,
+    project_id: ProjectId,
     source: AgentId,
     source_name: &str,
     budget: &WaitBudget,
 ) -> Result<(), AppError> {
     // Subscribed before the checks, so a release between a check and the
     // park is seen.
-    let mut signal = state.ledger.subscribe_agent(source);
+    let mut signal = state.ledger.subscribe_agent(project_id, source);
     loop {
         let running = match budget
             .run_with_grace(state.dispatcher.running_turn_kind(source))
@@ -298,7 +302,7 @@ async fn await_source_released(
             }
             Outcome::Cancelled => return Err(AppError::Interrupted),
         };
-        if !pending {
+        if !pending && !under_maintenance(state, project_id) {
             return Ok(());
         }
         match budget.run(signal.changed()).await {
@@ -454,6 +458,6 @@ async fn create_fork(
             Outcome::Cancelled => return Err(AppError::Interrupted),
         }
     }
-    await_source_released(state, source, &source_name, budget).await?;
+    await_source_released(state, project_id, source, &source_name, budget).await?;
     fork_agent_in_project(state, admission, source, home_dir).await
 }

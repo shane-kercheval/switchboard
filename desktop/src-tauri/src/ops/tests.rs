@@ -5550,6 +5550,126 @@ async fn parked<T: Send + 'static>(
     waiting
 }
 
+/// Change `project_id`'s folder to the returned one, in the background.
+fn change_folder(
+    env: &TestEnv,
+    project_id: ProjectId,
+) -> (
+    tokio::task::JoinHandle<Result<(), AppError>>,
+    tempfile::TempDir,
+) {
+    let folder = tempfile::TempDir::new().unwrap();
+    (change_folder_to(env, project_id, folder.path()), folder)
+}
+
+fn change_folder_to(
+    env: &TestEnv,
+    project_id: ProjectId,
+    folder: &std::path::Path,
+) -> tokio::task::JoinHandle<Result<(), AppError>> {
+    let new_path = folder.to_str().unwrap().to_owned();
+    let state = Arc::clone(&env.state);
+    tokio::spawn(async move {
+        crate::commands::set_project_directory_impl(&state, project_id, &new_path).await
+    })
+}
+
+fn delete_project(
+    env: &TestEnv,
+    project_id: ProjectId,
+) -> tokio::task::JoinHandle<Result<(), AppError>> {
+    let state = Arc::clone(&env.state);
+    tokio::spawn(async move { crate::commands::delete_project_impl(&state, project_id).await })
+}
+
+/// A folder change or a deletion that has put its project under maintenance
+/// and stopped no agent yet.
+struct HeldOperation {
+    running: tokio::task::JoinHandle<Result<(), AppError>>,
+    held: Arc<crate::state::MaintenanceBarrier>,
+    /// The folder a change moves the project to, kept for the wait to read the
+    /// project in.
+    _folder: Option<tempfile::TempDir>,
+}
+
+impl HeldOperation {
+    async fn folder_change(env: &TestEnv, project_id: ProjectId) -> Self {
+        let held = env.seam(TestSeam::Maintenance);
+        let (running, folder) = change_folder(env, project_id);
+        Self::once_held(held, running, Some(folder)).await
+    }
+
+    /// A change to the folder the project is already in.
+    async fn folder_change_in_place(env: &TestEnv, project_id: ProjectId) -> Self {
+        let project = super::read::project_readonly(&env.state, project_id).unwrap();
+        let held = env.seam(TestSeam::Maintenance);
+        let running = change_folder_to(env, project_id, &project.directory);
+        Self::once_held(held, running, None).await
+    }
+
+    async fn deletion(env: &TestEnv, project_id: ProjectId) -> Self {
+        let held = env.seam(TestSeam::Maintenance);
+        let running = delete_project(env, project_id);
+        Self::once_held(held, running, None).await
+    }
+
+    async fn once_held(
+        held: Arc<crate::state::MaintenanceBarrier>,
+        running: tokio::task::JoinHandle<Result<(), AppError>>,
+        folder: Option<tempfile::TempDir>,
+    ) -> Self {
+        held.entered.notified().await;
+        Self {
+            running,
+            held,
+            _folder: folder,
+        }
+    }
+
+    async fn finish(&mut self) {
+        self.held.release.notify_one();
+        (&mut self.running).await.unwrap().unwrap();
+    }
+}
+
+/// A removal of `agent` that has looked it up and not yet claimed its slot, so
+/// an operation can start in between and own the shutdown the removal joins.
+async fn removal_held_before_its_claim(
+    env: &TestEnv,
+    agent: AgentId,
+) -> (
+    tokio::task::JoinHandle<Result<(), AppError>>,
+    Arc<crate::state::MaintenanceBarrier>,
+) {
+    let held = env.seam(TestSeam::AgentRemoval);
+    let state = Arc::clone(&env.state);
+    let removal =
+        tokio::spawn(async move { crate::commands::remove_agent_impl(&state, agent).await });
+    held.entered.notified().await;
+    env.clear_seam(TestSeam::AgentRemoval);
+    (removal, held)
+}
+
+/// An agent whose turn has ended accepts a send until it is told to stop.
+async fn await_told_to_stop(env: &TestEnv, agent: AgentId) {
+    await_dispatcher(env, "the agent is told to stop", async |dispatcher| {
+        !dispatcher.accepts_now(agent).await
+    })
+    .await;
+}
+
+/// A message the window sent to `agent`, answered with [`LAST_REPLY`], whose
+/// harness has exited.
+async fn answered_window_send(env: &TestEnv, project_id: ProjectId, agent: AgentId) -> Uuid {
+    let sent = send_from_the_window(env, project_id, agent, "go", Script::reply(LAST_REPLY)).await;
+    await_journaled(env, project_id, sent, agent).await;
+    await_dispatcher(env, "the recipient finishes its turn", async |dispatcher| {
+        !dispatcher.has_work_for_send(agent, sent).await
+    })
+    .await;
+    sent
+}
+
 /// Whether the store write of the operation that stops an agent succeeds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum StoreWrite {
@@ -5615,11 +5735,7 @@ async fn stop_as_its_harness_exits(
             }
         }
     });
-    // An agent whose turn has ended accepts a send until it is told to stop.
-    await_dispatcher(env, "the agent is told to stop", async |dispatcher| {
-        !dispatcher.accepts_now(agent_id).await
-    })
-    .await;
+    await_told_to_stop(env, agent_id).await;
     exit.notify_one();
     (stopping.await.unwrap(), folder)
 }
@@ -5627,24 +5743,51 @@ async fn stop_as_its_harness_exits(
 /// How long a woken wait is given to return: far short of its own timeout.
 const WOKEN_WITHIN: Duration = Duration::from_secs(5);
 
-/// `wait_send` on `sent` with a 30-second timeout, [`parked`].
-async fn wait_send_parked(
+/// What a woken wait returned.
+async fn woken<T>(waiting: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once woken, not at its timeout")
+        .unwrap()
+}
+
+/// `wait_send` on `sent` with a 30-second timeout.
+fn wait_send_on(
     env: &TestEnv,
     project_id: ProjectId,
     sent: Uuid,
-) -> tokio::task::JoinHandle<Result<super::send::WaitSendReply, AppError>> {
+) -> impl Future<Output = Result<super::send::WaitSendReply, AppError>> + Send + use<> {
     let (state, home) = (Arc::clone(&env.state), env.home());
-    parked(async move {
-        wait_send(
-            &state,
-            project_id,
-            sent,
-            &WaitBudget::new(Some(30), false),
-            &home,
-        )
-        .await
-    })
-    .await
+    async move {
+        let budget = WaitBudget::new(Some(30), false);
+        wait_send(&state, project_id, sent, &budget, &home).await
+    }
+}
+
+/// `wait_any_send` on `sends` with a 30-second timeout.
+fn wait_any_send_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    sends: Vec<Uuid>,
+) -> impl Future<Output = Result<super::send::WaitAnySendReply, AppError>> + Send + use<> {
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    async move {
+        let budget = WaitBudget::new(Some(30), false);
+        wait_any_send(&state, project_id, sends, &budget, &home).await
+    }
+}
+
+/// `wait_agent` on `agent` with a 30-second timeout.
+fn wait_agent_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent: AgentId,
+) -> impl Future<Output = Result<super::send::WaitAgentReply, AppError>> + Send + use<> {
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    async move {
+        let budget = WaitBudget::new(Some(30), false);
+        wait_agent(&state, project_id, agent, &budget, &home).await
+    }
 }
 
 /// A wait on a window send to `names`, parked on its last recipient's exiting
@@ -5656,22 +5799,26 @@ struct WaitAcrossAStop {
     stopped: Result<(), AppError>,
 }
 
-impl WaitAcrossAStop {
-    /// The agent's session outlasts what stopped it, so the wait reports the
-    /// reply.
-    fn assert_reports_the_reply(self) {
-        let reply = self.waited.unwrap();
-        let stopped = reply
-            .recipients
-            .iter()
-            .find(|recipient| recipient.agent_id == self.stopped_agent)
-            .map(|recipient| (recipient.status, recipient.text.as_deref()));
-        assert_eq!(
-            (reply.done, stopped),
-            (true, Some((SendStatus::Completed, Some(LAST_REPLY)))),
-            "{reply:?}"
-        );
-    }
+/// The wait reports `agent`'s reply: the agent's session outlasts whatever
+/// stopped it.
+fn assert_reports_last_reply(reply: &super::send::WaitSendReply, agent: AgentId) {
+    let recipient = reply
+        .recipients
+        .iter()
+        .find(|recipient| recipient.agent_id == agent)
+        .map(|recipient| (recipient.status, recipient.text.as_deref()));
+    assert_eq!(
+        (reply.done, recipient),
+        (true, Some((SendStatus::Completed, Some(LAST_REPLY)))),
+        "{reply:?}"
+    );
+}
+
+fn assert_project_not_found<T: std::fmt::Debug>(waited: &Result<T, AppError>) {
+    assert!(
+        matches!(waited, Err(AppError::Core(CoreError::ProjectNotFound(_)))),
+        "{waited:?}"
+    );
 }
 
 async fn wait_parked_on_a_recipient_then_stopped(
@@ -5681,7 +5828,7 @@ async fn wait_parked_on_a_recipient_then_stopped(
     let (env, project_id, agents) = project_with_agents(names);
     let last = *agents.last().unwrap();
     let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
-    let waiting = wait_send_parked(&env, project_id, sent).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
 
     let (stopped, _folder) = stop_as_its_harness_exits(&env, project_id, last, how, &exit).await;
 
@@ -5732,8 +5879,8 @@ async fn assert_a_folder_change_ends_the_wait(names: &[&str]) {
         names,
     )
     .await;
-    assert!(across.stopped.is_ok(), "{:?}", across.stopped);
-    across.assert_reports_the_reply();
+    across.stopped.unwrap();
+    assert_reports_last_reply(&across.waited.unwrap(), across.stopped_agent);
 }
 
 #[tokio::test]
@@ -5754,14 +5901,7 @@ async fn assert_a_project_deletion_ends_the_wait(names: &[&str]) {
     )
     .await;
     across.stopped.unwrap();
-    assert!(
-        matches!(
-            across.waited,
-            Err(AppError::Core(CoreError::ProjectNotFound(_)))
-        ),
-        "{:?}",
-        across.waited
-    );
+    assert_project_not_found(&across.waited);
 }
 
 #[tokio::test]
@@ -5785,7 +5925,7 @@ async fn assert_a_failed_store_write_ends_the_wait(how: StoppedBy) {
         "the store write failed: {:?}",
         across.stopped
     );
-    across.assert_reports_the_reply();
+    assert_reports_last_reply(&across.waited.unwrap(), across.stopped_agent);
 }
 
 #[tokio::test]
@@ -5811,15 +5951,12 @@ async fn a_wait_woken_by_a_removal_that_joined_another_returns_when_the_first_en
     let (env, project_id, agents) = project_with_agents(&["only"]);
     let agent = agents[0];
     let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
-    let waiting = wait_send_parked(&env, project_id, sent).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
     let first = tokio::spawn({
         let state = Arc::clone(&env.state);
         async move { crate::commands::remove_agent_impl(&state, agent).await }
     });
-    await_dispatcher(&env, "the agent is told to stop", async |dispatcher| {
-        !dispatcher.accepts_now(agent).await
-    })
-    .await;
+    await_told_to_stop(&env, agent).await;
     let question = env.seam(TestSeam::WorkQuestion);
 
     crate::commands::remove_agent_impl(&env.state, agent)
@@ -5840,26 +5977,6 @@ async fn a_wait_woken_by_a_removal_that_joined_another_returns_when_the_first_en
     assert!(reply.done, "{reply:?}");
 }
 
-/// `wait_agent` with a 30-second timeout, [`parked`].
-async fn wait_agent_parked(
-    env: &TestEnv,
-    project_id: ProjectId,
-    agent: AgentId,
-) -> tokio::task::JoinHandle<Result<super::send::WaitAgentReply, AppError>> {
-    let (state, home) = (Arc::clone(&env.state), env.home());
-    parked(async move {
-        wait_agent(
-            &state,
-            project_id,
-            agent,
-            &WaitBudget::new(Some(30), false),
-            &home,
-        )
-        .await
-    })
-    .await
-}
-
 /// A removed agent never accepts a send again, so a wait for it to be idle
 /// would otherwise run to its timeout.
 #[tokio::test]
@@ -5868,15 +5985,12 @@ async fn wait_agent_on_an_agent_removed_while_it_waits_reports_the_agent_gone() 
     let agent = agents[0];
     let drain = Arc::new(Notify::new());
     let removal = removal_held_at_drain(&env, project_id, agent, &drain).await;
-    let waiting = wait_agent_parked(&env, project_id, agent).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
 
     drain.notify_one();
     removal.await.unwrap().unwrap();
 
-    let waited = tokio::time::timeout(WOKEN_WITHIN, waiting)
-        .await
-        .expect("the wait returned once the agent was removed, not at its timeout")
-        .unwrap();
+    let waited = woken(waiting).await;
     assert!(
         matches!(&waited, Err(AppError::AgentNotInProject { agent_id, .. }) if *agent_id == agent),
         "{waited:?}"
@@ -5892,20 +6006,13 @@ async fn wait_agent_reports_the_project_gone_when_it_is_deleted_during_the_agent
     let agent = agents[0];
     let drain = Arc::new(Notify::new());
     let removal = removal_held_at_drain(&env, project_id, agent, &drain).await;
-    let waiting = wait_agent_parked(&env, project_id, agent).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
 
     crate::commands::delete_project_impl(&env.state, project_id)
         .await
         .unwrap();
 
-    let waited = tokio::time::timeout(WOKEN_WITHIN, waiting)
-        .await
-        .expect("the wait returned once the project was deleted, not at its timeout")
-        .unwrap();
-    assert!(
-        matches!(&waited, Err(AppError::Core(CoreError::ProjectNotFound(id))) if *id == project_id),
-        "{waited:?}"
-    );
+    assert_project_not_found(&woken(waiting).await);
     drain.notify_one();
     let removed = removal.await.unwrap();
     assert!(
@@ -5914,49 +6021,44 @@ async fn wait_agent_reports_the_project_gone_when_it_is_deleted_during_the_agent
     );
 }
 
-/// The removal joins a project deletion that is already stopping the agent,
-/// and fails to delete the record: the agent stays on the roster, never to
-/// accept a send, until the project goes.
-#[tokio::test]
-async fn wait_agent_reports_the_project_gone_when_a_failed_removal_joined_its_deletion() {
+/// `wait_agent` on an agent whose project's deletion is already stopping it
+/// when its removal, past its lookup, joins in.
+async fn assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(write: StoreWrite) {
     let (env, project_id, agents) = project_with_agents(&["a"]);
     let agent = agents[0];
     let (_sent, exit) =
         window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
-    let removing = env.seam(TestSeam::AgentRemoval);
-    let removal = tokio::spawn({
-        let state = Arc::clone(&env.state);
-        async move { crate::commands::remove_agent_impl(&state, agent).await }
-    });
-    removing.entered.notified().await;
-    let deletion = tokio::spawn({
-        let state = Arc::clone(&env.state);
-        async move { crate::commands::delete_project_impl(&state, project_id).await }
-    });
-    await_dispatcher(&env, "the agent is told to stop", async |dispatcher| {
-        !dispatcher.accepts_now(agent).await
-    })
-    .await;
-    let waiting = wait_agent_parked(&env, project_id, agent).await;
+    let (removal, removing) = removal_held_before_its_claim(&env, agent).await;
+    let deletion = delete_project(&env, project_id);
+    await_told_to_stop(&env, agent).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
 
-    let read_only = ReadOnly::new(env.state.store.project_root(project_id));
+    let read_only = (write == StoreWrite::Fails)
+        .then(|| ReadOnly::new(env.state.store.project_root(project_id)));
     removing.release.notify_one();
     let removed = removal.await.unwrap();
     drop(read_only);
-    assert!(matches!(removed, Err(AppError::Core(_))), "{removed:?}");
+    assert_eq!(
+        removed.is_ok(),
+        write == StoreWrite::Succeeds,
+        "{removed:?}"
+    );
     every_task_parked().await;
-    assert!(!waiting.is_finished(), "the agent is still on the roster");
+    assert!(!waiting.is_finished(), "the project is still being deleted");
     exit.notify_one();
     deletion.await.unwrap().unwrap();
 
-    let waited = tokio::time::timeout(WOKEN_WITHIN, waiting)
-        .await
-        .expect("the wait returned once the project was deleted, not at its timeout")
-        .unwrap();
-    assert!(
-        matches!(&waited, Err(AppError::Core(CoreError::ProjectNotFound(id))) if *id == project_id),
-        "{waited:?}"
-    );
+    assert_project_not_found(&woken(waiting).await);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_removal_joined_its_deletion() {
+    assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(StoreWrite::Succeeds).await;
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_failed_removal_joined_its_deletion() {
+    assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(StoreWrite::Fails).await;
 }
 
 #[tokio::test]
@@ -6004,6 +6106,345 @@ async fn wait_any_send_returns_when_one_sends_last_recipient_is_removed_as_its_h
         "{reply:?}"
     );
     gate.notify_one();
+}
+
+/// The change cancels the reply, whose end wakes the wait before the change is
+/// over.
+#[tokio::test]
+async fn a_wait_reports_the_reply_a_folder_change_cancelled() {
+    let (env, project_id, agents) = project_with_agents(&["running"]);
+    let gate = Arc::new(Notify::new());
+    let sent = send_from_the_window_and_hold(&env, project_id, agents[0], "go", &gate).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+
+    let (change, _folder) = change_folder(&env, project_id);
+    change.await.unwrap().unwrap();
+
+    let reply = woken(waiting).await.unwrap();
+    assert_eq!(
+        (reply.done, reply.recipients[0].status),
+        (true, SendStatus::Cancelled),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_woken_by_another_projects_removal_during_a_folder_change_reports_the_reply() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("moved");
+    let agent = env.agent(project_id, "a");
+    let elsewhere = env.project("elsewhere");
+    let stranger = env.agent(elsewhere, "stranger");
+    let (sent, exit) =
+        window_send_whose_last_recipient_winds_down(&env, project_id, &[agent]).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+    let (change, _folder) = change_folder(&env, project_id);
+    await_told_to_stop(&env, agent).await;
+
+    crate::commands::remove_agent_impl(&env.state, stranger)
+        .await
+        .unwrap();
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+    exit.notify_one();
+    change.await.unwrap().unwrap();
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap(), agent);
+}
+
+/// The removal takes the agent off the roster at once and leaves the harness
+/// to the folder change, so the wait reads the turn as started, as after any
+/// removal.
+#[tokio::test]
+async fn a_wait_woken_by_a_removal_that_joined_a_folder_change_returns_when_the_change_ends() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+    let (removal, removing) = removal_held_before_its_claim(&env, agent).await;
+    let (change, _folder) = change_folder(&env, project_id);
+    await_told_to_stop(&env, agent).await;
+
+    removing.release.notify_one();
+    removal.await.unwrap().unwrap();
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+    exit.notify_one();
+    change.await.unwrap().unwrap();
+
+    let reply = woken(waiting).await.unwrap();
+    assert_eq!(
+        (reply.done, reply.recipients[0].status),
+        (true, SendStatus::Started),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn wait_send_called_during_a_folder_change_reports_the_reply_after_it() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+
+    change.finish().await;
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap(), agents[0]);
+}
+
+#[tokio::test]
+async fn wait_any_send_called_during_a_folder_change_reports_the_reply_after_it() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_any_send_on(&env, project_id, vec![sent])).await;
+
+    change.finish().await;
+
+    let reply = woken(waiting).await.unwrap();
+    assert!(reply.any_done, "{reply:?}");
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+}
+
+fn assert_idle_with_last_reply(reply: &super::send::WaitAgentReply) {
+    let output = reply.output.as_ref().and_then(|o| o.text.as_deref());
+    assert_eq!(
+        (reply.status, output),
+        (AgentWaitStatus::Idle, Some(LAST_REPLY)),
+        "{reply:?}"
+    );
+}
+
+/// The change has already stopped this agent, which would therefore accept a
+/// send, and is still stopping its sibling.
+#[tokio::test]
+async fn wait_agent_on_an_agent_a_folder_change_has_stopped_waits_for_the_change_to_end() {
+    let (env, project_id, agents) = project_with_agents(&["one", "two"]);
+    let mut exits = Vec::new();
+    for agent in &agents {
+        let recipient = std::slice::from_ref(agent);
+        let (_, exit) =
+            window_send_whose_last_recipient_winds_down(&env, project_id, recipient).await;
+        exits.push(exit);
+    }
+    let (change, _folder) = change_folder(&env, project_id);
+    // The change stops one agent at a time, in no set order.
+    await_dispatcher(&env, "an agent is told to stop", async |dispatcher| {
+        !dispatcher.accepts_now(agents[0]).await || !dispatcher.accepts_now(agents[1]).await
+    })
+    .await;
+    let first = usize::from(env.state.dispatcher.accepts_now(agents[0]).await);
+    let (stopped, sibling) = (agents[first], agents[1 - first]);
+    exits[first].notify_one();
+    await_told_to_stop(&env, sibling).await;
+    assert!(env.state.dispatcher.accepts_now(stopped).await);
+
+    let waiting = parked(wait_agent_on(&env, project_id, stopped)).await;
+    exits[1 - first].notify_one();
+    change.await.unwrap().unwrap();
+
+    assert_idle_with_last_reply(&woken(waiting).await.unwrap());
+}
+
+/// A send the ledger holds needs no journal, so it still ends the wait.
+#[tokio::test]
+async fn wait_any_send_during_a_folder_change_reports_the_send_the_ledger_holds() {
+    let (env, project_id, agents) = project_with_agents(&["a", "b"]);
+    env.adapter.push_for(agents[0], Script::reply(LAST_REPLY));
+    let held = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agents[0]], "go"),
+    )
+    .await
+    .unwrap()
+    .send_id;
+    wait_done(&env, project_id, held).await;
+    let from_the_window = answered_window_send(&env, project_id, agents[1]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+
+    let reply = wait_any_send_on(&env, project_id, vec![from_the_window, held])
+        .await
+        .unwrap();
+
+    assert_eq!(started.elapsed(), Duration::ZERO, "it did not wait");
+    assert!(reply.any_done);
+    assert!(!reply.sends[0].done, "{reply:?}");
+    assert_reports_last_reply(&reply.sends[1], agents[0]);
+    change.finish().await;
+}
+
+#[tokio::test]
+async fn waits_whose_time_runs_out_during_a_folder_change_report_the_work_unfinished() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+
+    let one = wait_send_on(&env, project_id, sent).await.unwrap();
+    assert!(!one.done, "{one:?}");
+    let any = wait_any_send_on(&env, project_id, vec![sent])
+        .await
+        .unwrap();
+    assert!(!any.any_done, "{any:?}");
+    let agent = wait_agent_on(&env, project_id, agents[0]).await.unwrap();
+    assert_eq!(agent.status, AgentWaitStatus::Running, "{agent:?}");
+
+    assert_eq!(started.elapsed().as_secs(), 90, "each ran its 30 seconds");
+    change.finish().await;
+}
+
+/// Start a folder change once `wait` has found its work done and before it
+/// reads the reply, let it read on `delay` into the wait, and return both once
+/// every task has parked. Pauses the clock.
+async fn overtaken_by_a_folder_change<T: Send + 'static>(
+    env: &TestEnv,
+    project_id: ProjectId,
+    delay: Duration,
+    wait: impl Future<Output = T> + Send + 'static,
+) -> (tokio::task::JoinHandle<T>, HeldOperation) {
+    tokio::time::pause();
+    let found_done = env.seam(TestSeam::WaitReply);
+    let waiting = tokio::spawn(wait);
+    found_done.entered.notified().await;
+    env.clear_seam(TestSeam::WaitReply);
+    let change = HeldOperation::folder_change(env, project_id).await;
+    tokio::time::sleep(delay).await;
+    found_done.release.notify_one();
+    every_task_parked().await;
+    (waiting, change)
+}
+
+#[tokio::test]
+async fn wait_send_overtaken_by_a_folder_change_before_its_reply_reports_it_after_the_change() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_send_on(&env, project_id, sent);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::ZERO, wait).await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+
+    change.finish().await;
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap(), agents[0]);
+}
+
+#[tokio::test]
+async fn wait_any_send_overtaken_by_a_folder_change_before_its_reply_reports_it_after_the_change() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_any_send_on(&env, project_id, vec![sent]);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::ZERO, wait).await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+
+    change.finish().await;
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap().sends[0], agents[0]);
+}
+
+#[tokio::test]
+async fn wait_agent_overtaken_by_a_folder_change_before_its_output_reports_it_after_the_change() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_agent_on(&env, project_id, agents[0]);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::ZERO, wait).await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+
+    change.finish().await;
+
+    assert_idle_with_last_reply(&woken(waiting).await.unwrap());
+}
+
+/// Going back to look again keeps the deadline the call started with.
+#[tokio::test]
+async fn wait_send_overtaken_by_a_folder_change_still_ends_at_its_first_deadline() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let started = tokio::time::Instant::now();
+    let wait = wait_send_on(&env, project_id, sent);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::from_secs(20), wait).await;
+
+    let reply = waiting.await.unwrap().unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 30);
+    assert!(!reply.done, "{reply:?}");
+    change.finish().await;
+}
+
+#[tokio::test]
+async fn wait_agent_overtaken_by_a_folder_change_still_ends_at_its_first_deadline() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    answered_window_send(&env, project_id, agents[0]).await;
+    let started = tokio::time::Instant::now();
+    let wait = wait_agent_on(&env, project_id, agents[0]);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::from_secs(20), wait).await;
+
+    let reply = waiting.await.unwrap().unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 30);
+    assert_eq!(reply.status, AgentWaitStatus::Running, "{reply:?}");
+    change.finish().await;
+}
+
+/// A project nothing has opened: an operation on it has no agent to stop.
+fn unopened_project() -> (TestEnv, ProjectId, AgentId) {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    assert!(lock(&env.state.projects).is_empty());
+    assert!(lock(&env.state.agents_by_id).is_empty());
+    (env, project_id, agents[0])
+}
+
+#[tokio::test]
+async fn wait_send_on_an_unopened_project_returns_when_its_folder_has_changed() {
+    let (env, project_id, _) = unopened_project();
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_send_on(&env, project_id, Uuid::now_v7())).await;
+
+    change.finish().await;
+
+    let reply = woken(waiting).await.unwrap();
+    assert!(reply.done, "no send by that id: {reply:?}");
+}
+
+#[tokio::test]
+async fn wait_agent_on_an_unopened_project_returns_when_its_folder_has_changed() {
+    let (env, project_id, agent) = unopened_project();
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    change.finish().await;
+
+    let reply = woken(waiting).await.unwrap();
+    assert_eq!(reply.status, AgentWaitStatus::Idle, "{reply:?}");
+}
+
+#[tokio::test]
+async fn wait_send_on_an_unopened_project_returns_when_it_is_deleted() {
+    let (env, project_id, _) = unopened_project();
+    let mut deletion = HeldOperation::deletion(&env, project_id).await;
+    let waiting = parked(wait_send_on(&env, project_id, Uuid::now_v7())).await;
+
+    deletion.finish().await;
+
+    assert_project_not_found(&woken(waiting).await);
+}
+
+#[tokio::test]
+async fn wait_agent_on_an_unopened_project_returns_when_it_is_deleted() {
+    let (env, project_id, agent) = unopened_project();
+    let mut deletion = HeldOperation::deletion(&env, project_id).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    deletion.finish().await;
+
+    assert_project_not_found(&woken(waiting).await);
 }
 
 #[tokio::test]
@@ -8325,6 +8766,33 @@ async fn a_fork_requested_while_the_source_still_holds_its_session_waits_for_the
     let done = wait_done(&env, project_id, receipt.send.send_id).await;
     assert_eq!(done.recipients[0].text.as_deref(), Some("ack: branch"));
     assert_eq!(roster(&env, project_id).len(), 2);
+}
+
+/// The source lets go of its session while its project is under maintenance,
+/// which wakes the fork when no agent of the project can be looked up.
+#[tokio::test(start_paused = true)]
+async fn a_fork_whose_source_is_released_during_a_folder_change_waits_for_the_change_to_end() {
+    let (mut env, project_id, source) = forkable_source();
+    let elsewhere = env.project("elsewhere");
+    let stranger = env.agent(elsewhere, "stranger");
+    let drain = source_holding_its_session_after_a_reply(&env, project_id, source).await;
+    let task = spawn_fork(&env, fork_request(project_id, source, "branch", None));
+    every_task_parked().await;
+    assert!(!task.is_finished(), "waiting for the release");
+    // In place, because Claude forks a session only in the folder it ran in.
+    let mut change = HeldOperation::folder_change_in_place(&env, project_id).await;
+
+    drain.notify_one();
+    crate::commands::remove_agent_impl(&env.state, stranger)
+        .await
+        .unwrap();
+    every_task_parked().await;
+    assert!(!env.state.dispatcher.has_pending_work(source).await);
+    assert!(!task.is_finished(), "the folder is still changing");
+    change.finish().await;
+
+    let receipt = task.await.unwrap().unwrap();
+    assert!(receipt.fork.is_some(), "{receipt:?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -686,8 +686,13 @@ pub struct SendLedger {
     /// lifecycle event; waits on sends and runs park here.
     changed: watch::Sender<u64>,
     /// Bumped on any event on an agent's channel; `wait_agent` parks here.
-    agent_signals: Mutex<HashMap<AgentId, watch::Sender<u64>>>,
+    agent_signals: Mutex<HashMap<AgentId, AgentSignal>>,
     clock: Clock,
+}
+
+struct AgentSignal {
+    project_id: ProjectId,
+    changed: watch::Sender<u64>,
 }
 
 impl Default for SendLedger {
@@ -1401,23 +1406,42 @@ impl SendLedger {
         self.changed.subscribe()
     }
 
-    /// Subscribe to any event on `agent_id`'s channel. Same ordering rule as
-    /// [`Self::subscribe`].
+    /// Subscribe to any event on the channel of `agent_id`, an agent of
+    /// `project_id`, and to [`Self::wake_agent`] and [`Self::wake_project`].
+    /// Same ordering rule as [`Self::subscribe`].
     #[must_use]
-    pub fn subscribe_agent(&self, agent_id: AgentId) -> watch::Receiver<u64> {
+    pub fn subscribe_agent(
+        &self,
+        project_id: ProjectId,
+        agent_id: AgentId,
+    ) -> watch::Receiver<u64> {
         lock(&self.agent_signals)
             .entry(agent_id)
-            .or_insert_with(|| watch::Sender::new(0))
+            .or_insert_with(|| AgentSignal {
+                project_id,
+                changed: watch::Sender::new(0),
+            })
+            .changed
             .subscribe()
     }
 
-    /// Wake every wait on a send or a run, and every wait on one of `agents`,
-    /// to look again. An agent stopped after its turn's end emits no event, so
-    /// whatever stopped it calls this once the stop is settled.
-    pub fn wake_waits(&self, agents: &[AgentId]) {
+    /// Wake the waits a removal of `agent_id` can end: every wait on a send or
+    /// a run, and those on the agent. An agent stopped after its turn's end
+    /// emits no event to wake them.
+    pub fn wake_agent(&self, agent_id: AgentId) {
         self.bump();
-        for &agent_id in agents {
-            self.bump_agent(agent_id);
+        self.bump_agent(agent_id);
+    }
+
+    /// Wake the waits an operation on `project_id` holds up or can end: every
+    /// wait on a send or a run, and those on the project's agents, loaded or
+    /// not.
+    pub fn wake_project(&self, project_id: ProjectId) {
+        self.bump();
+        for signal in lock(&self.agent_signals).values() {
+            if signal.project_id == project_id {
+                signal.changed.send_modify(|v| *v += 1);
+            }
         }
     }
 
@@ -1751,7 +1775,7 @@ impl SendLedger {
 
     fn bump_agent(&self, agent_id: AgentId) {
         if let Some(signal) = lock(&self.agent_signals).get(&agent_id) {
-            signal.send_modify(|v| *v += 1);
+            signal.changed.send_modify(|v| *v += 1);
         }
     }
 }
@@ -2785,7 +2809,7 @@ mod tests {
         let ledger = SendLedger::new();
         let agent_id = Uuid::now_v7();
         let other = Uuid::now_v7();
-        let mut signal = ledger.subscribe_agent(agent_id);
+        let mut signal = ledger.subscribe_agent(Uuid::now_v7(), agent_id);
         ledger.observe(
             &channel(other),
             &json!({ "type": "agent_idle", "agent_id": other }),
@@ -2810,6 +2834,34 @@ mod tests {
             &turn_start(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()),
         );
         assert!(signal.has_changed().unwrap(), "a turn boundary does");
+    }
+
+    #[tokio::test]
+    async fn a_wake_reaches_every_send_wait_but_only_the_agents_it_concerns() {
+        let ledger = SendLedger::new();
+        let (project_id, elsewhere) = (Uuid::now_v7(), Uuid::now_v7());
+        let (agent, sibling, stranger) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut sends = ledger.subscribe();
+        let mut agents = [
+            ledger.subscribe_agent(project_id, agent),
+            ledger.subscribe_agent(project_id, sibling),
+            ledger.subscribe_agent(elsewhere, stranger),
+        ];
+        let mut woken = || {
+            let agents = agents.each_mut().map(|signal| {
+                let changed = signal.has_changed().unwrap();
+                signal.mark_unchanged();
+                changed
+            });
+            let sends_changed = sends.has_changed().unwrap();
+            sends.mark_unchanged();
+            (sends_changed, agents)
+        };
+
+        ledger.wake_agent(agent);
+        assert_eq!(woken(), (true, [true, false, false]), "a removal");
+        ledger.wake_project(project_id);
+        assert_eq!(woken(), (true, [true, true, false]), "a project operation");
     }
 
     #[tokio::test]

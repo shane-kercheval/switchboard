@@ -246,6 +246,17 @@ async fn wait_at_workflow_forwards_seam(state: &AppState) {
 #[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
 async fn wait_at_workflow_forwards_seam(_state: &AppState) {}
 
+/// Hold a wait between finding its work done and reading the reply when a test
+/// asks. See [`crate::state::TestSeam::WaitReply`].
+#[cfg(test)]
+pub(crate) async fn wait_at_wait_reply_seam(state: &AppState) {
+    wait_at_seam(test_seam(state, crate::state::TestSeam::WaitReply)).await;
+}
+
+#[cfg(not(test))]
+#[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
+pub(crate) async fn wait_at_wait_reply_seam(_state: &AppState) {}
+
 /// Hold a reading of a send the ledger does not hold at its dispatcher
 /// question when a test asks. See [`crate::state::TestSeam::WorkQuestion`].
 #[cfg(test)]
@@ -413,10 +424,16 @@ pub(crate) fn reject_if_generation_changed(
 /// delete opens between evicting routable state and rebuilding it — opening,
 /// creating, and dispatching. See [`AppState::maintenance`].
 fn reject_if_under_maintenance(state: &AppState, project_id: ProjectId) -> Result<(), AppError> {
-    if lock(&state.maintenance).contains(&project_id) {
+    if under_maintenance(state, project_id) {
         return Err(AppError::ProjectUnderMaintenance(project_id));
     }
     Ok(())
+}
+
+/// Whether a lifecycle operation holds `project_id` ([`MaintenanceGuard`]),
+/// which wakes the waits when it lets go.
+pub(crate) fn under_maintenance(state: &AppState, project_id: ProjectId) -> bool {
+    lock(&state.maintenance).contains(&project_id)
 }
 
 /// Owns one lifecycle operation's claim on a set of projects: their maintenance
@@ -436,6 +453,10 @@ fn reject_if_under_maintenance(state: &AppState, project_id: ProjectId) -> Resul
 /// [`Self::finish_restored`], [`Self::finish_discarded`], or `Drop` — which
 /// conservatively discards, releasing locks and clearing marks. An early `?`
 /// therefore leaves projects unloaded but *openable*, never wedged.
+///
+/// Every exit also wakes the waits: one on a project under maintenance parks
+/// until the mark clears, and an agent the operation stopped after its turn's
+/// end emitted no event.
 struct MaintenanceGuard<'a> {
     state: &'a AppState,
     marked: HashSet<ProjectId>,
@@ -478,10 +499,17 @@ impl MaintenanceGuard<'_> {
         lock(&self.state.needs_session_meta).retain(|id| !dropped.contains(id));
     }
 
+    /// Callers have put the store and the routable state in their final shape:
+    /// a wait woken here reads them at once, and without `registry_write`,
+    /// which the caller may still hold.
     fn release(&mut self) {
         self.finished = true;
         let marked = &self.marked;
         lock(&self.state.maintenance).retain(|id| !marked.contains(id));
+        // After the marks: a wait that looks while one is set parks again.
+        for &project_id in marked {
+            self.state.ledger.wake_project(project_id);
+        }
     }
 }
 
@@ -766,11 +794,9 @@ pub async fn set_project_directory_impl(
     project_id: ProjectId,
     new_path: &str,
 ) -> Result<(), AppError> {
-    let mut wake = WakeWaitsOnDrop::new(&state.ledger);
     let guard = begin_maintenance(state, &HashSet::from([project_id]))?;
     wait_at_maintenance_barrier(state).await;
     let agent_ids = guard.evicted_agents.clone();
-    wake.agents.clone_from(&agent_ids);
     crate::workflow_commands::cancel_runs_for_projects(state, &[project_id]).await;
     for agent_id in agent_ids {
         state
@@ -2326,10 +2352,9 @@ pub async fn delete_project_impl(state: &AppState, project_id: ProjectId) -> Res
     // a fresh actor for a project being deleted, and a racing open loads it back
     // in. Marking it under maintenance closes both; the mark is cleared on every
     // exit below.
-    let mut wake = WakeWaitsOnDrop::new(&state.ledger);
     let guard = begin_maintenance(state, &HashSet::from([project_id]))?;
+    wait_at_maintenance_barrier(state).await;
     let agent_ids = guard.evicted_agents.clone();
-    wake.agents.clone_from(&agent_ids);
 
     // Cancel this project's workflow runs and let them settle to `cancelled`
     // BEFORE draining agents: a run that observes an out-of-band terminal
@@ -3115,9 +3140,7 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
     let (project, _agent) = lookup_agent(state, agent_id)?;
     #[cfg(test)]
     wait_at_seam(test_seam(state, crate::state::TestSeam::AgentRemoval)).await;
-    let mut wake = WakeWaitsOnDrop::new(&state.ledger);
-    wake.agents.push(agent_id);
-    state
+    let removed = state
         .dispatcher
         .remove_agent(agent_id, CancelSource::Shutdown, || {
             let _write = lock(&state.registry_write);
@@ -3153,34 +3176,10 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
                 }
             }
         })
-        .await
-}
-
-/// Wakes the waits on `agents` and on their sends when dropped, because an
-/// agent stopped after its turn's end emits no event to wake them. Declare it
-/// before the operation's other guards so it drops last, once the agents have
-/// stopped and the project is loaded again or gone: a wait woken earlier reads
-/// the old state and parks again.
-struct WakeWaitsOnDrop<'a> {
-    ledger: &'a crate::ops::ledger::SendLedger,
-    agents: Vec<AgentId>,
-}
-
-impl<'a> WakeWaitsOnDrop<'a> {
-    fn new(ledger: &'a crate::ops::ledger::SendLedger) -> Self {
-        Self {
-            ledger,
-            agents: Vec::new(),
-        }
-    }
-}
-
-impl Drop for WakeWaitsOnDrop<'_> {
-    fn drop(&mut self) {
-        if !self.agents.is_empty() {
-            self.ledger.wake_waits(&self.agents);
-        }
-    }
+        .await;
+    // After a failed deletion too: the agent is stopped all the same.
+    state.ledger.wake_agent(agent_id);
+    removed
 }
 
 /// What a removal's registry deletion did.

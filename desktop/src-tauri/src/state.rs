@@ -160,6 +160,11 @@ pub enum TestSeam {
     /// two concurrent selection changes open so a test can prove the second
     /// waits for it and merges onto its result rather than a stale read.
     SelectionUpdate,
+    /// Inside `remove_agent_impl`, after its lookup and before it claims the
+    /// agent's slot. Lets a test start a project deletion there, so that the
+    /// removal joins the deletion's shutdown: after a deletion starts, the
+    /// lookup refuses.
+    AgentRemoval,
     /// Signals arrival at the selection write lock without parking the caller.
     BeforeSelectionLock,
     /// Inside the attachment-reclaim worker, before it scans. Holds the worker

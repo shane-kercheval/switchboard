@@ -55,7 +55,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use switchboard_core::{
-    AgentId, AgentRecord, Attachment, Project, ProjectId, SendId, render_prompt_with_attachments,
+    AgentId, AgentRecord, Attachment, CoreError, Project, ProjectId, SendId,
+    render_prompt_with_attachments,
 };
 use switchboard_dispatcher::{OnBusy, SendOptions};
 use switchboard_harness::{TurnStatus, check_prompt_size};
@@ -2127,8 +2128,9 @@ pub async fn wait_agent(
 /// down both dispatcher queries answer instantly, so a polling loop would
 /// never yield. The output is read within the call's finishing allowance.
 ///
-/// An agent removed while the wait runs never accepts a send again, so the
-/// wait ends with the error a call made after the removal gets.
+/// An agent removed while the wait runs, itself or with its project, never
+/// accepts a send again, so the wait ends with the error a call made after
+/// that gets.
 async fn wait_agent_unreported(
     state: &AppState,
     project_id: ProjectId,
@@ -2146,9 +2148,12 @@ async fn wait_agent_unreported(
                 return Observed::Done(Ok(true));
             }
             match agent_in_project(state, project_id, agent_id) {
-                Err(gone @ AppError::AgentNotInProject { .. }) => Observed::Done(Err(gone)),
-                // Still on the roster, or the roster could not be read, as
-                // while the project's folder changes: it may yet accept a send.
+                Err(
+                    gone @ (AppError::AgentNotInProject { .. }
+                    | AppError::Core(CoreError::ProjectNotFound(_))),
+                ) => Observed::Done(Err(gone)),
+                // Still on the roster, or a read failed, which does not show
+                // the agent gone: it may yet accept a send.
                 _ => Observed::NotYet(Ok(false)),
             }
         },

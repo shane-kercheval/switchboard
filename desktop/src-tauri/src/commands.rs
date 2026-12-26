@@ -3113,6 +3113,8 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
     // before the irreversible shutdown so a non-existent agent fails fast —
     // nothing is torn down before we know the agent exists.
     let (project, _agent) = lookup_agent(state, agent_id)?;
+    #[cfg(test)]
+    wait_at_seam(test_seam(state, crate::state::TestSeam::AgentRemoval)).await;
     let mut wake = WakeWaitsOnDrop::new(&state.ledger);
     wake.agents.push(agent_id);
     state

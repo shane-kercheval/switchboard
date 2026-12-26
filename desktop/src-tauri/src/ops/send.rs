@@ -1989,7 +1989,7 @@ async fn journal_fallback(
             recipients: Vec::new(),
         });
     }
-    let roster = list_project_agents_readonly_impl(state, project_id)?;
+    let roster = roster_for(state, project_id, &order)?;
     let mut recipients = futures::future::join_all(order.into_iter().map(|agent_id| {
         let view = views.get(&agent_id);
         let agent = roster.iter().find(|a| a.id == agent_id);
@@ -2033,6 +2033,22 @@ async fn journal_fallback(
         source: WaitSource::Journal,
         recipients,
     })
+}
+
+/// The project's roster, in which a recipient removed from the project is
+/// missing. Fails with `ProjectNotFound` when one is missing because the project
+/// was deleted, during the read included (see [`agent_or_project_gone`]).
+fn roster_for(
+    state: &AppState,
+    project_id: ProjectId,
+    recipients: &[AgentId],
+) -> Result<Vec<AgentRecord>, AppError> {
+    let roster = list_project_agents_readonly_impl(state, project_id)?;
+    let listed = |id: &AgentId| roster.iter().any(|agent| agent.id == *id);
+    if !recipients.iter().all(listed) {
+        crate::admission::indexed_project(state, project_id)?;
+    }
+    Ok(roster)
 }
 
 /// Each recipient's start of its turn for `send_id`, and the end of one that

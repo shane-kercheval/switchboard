@@ -6621,6 +6621,53 @@ async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_
     assert_project_not_found(&waited);
 }
 
+/// Without the roster the finished reply cannot be read, and the message would
+/// pass for one whose outcome is unknown.
+#[tokio::test]
+async fn wait_send_reports_the_project_gone_when_a_deletion_empties_the_roster() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    unload(&env, project_id);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let waiting = WaitOnAThread::start(wait_send_on(&env, project_id, sent));
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+#[tokio::test]
+async fn wait_any_send_reports_the_project_gone_when_a_deletion_empties_the_roster() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    unload(&env, project_id);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let waiting = WaitOnAThread::start(wait_any_send_on(&env, project_id, vec![sent]));
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+/// The reading behind a forward that names a reply and `read_workflow_run`.
+#[tokio::test]
+async fn a_send_read_without_waiting_reports_the_project_gone_when_a_deletion_empties_the_roster() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    unload(&env, project_id);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    let reading = WaitOnAThread::start(async move {
+        super::send::current_send(&state, project_id, sent, &home)
+            .await
+            .map(|current| current.reply)
+    });
+
+    let read = deleted_during_the_roster_read(&env, project_id, reading, pipe).await;
+
+    assert_project_not_found(&read);
+}
+
 /// What `wait` returns when its project is deleted after it looked the project
 /// up to read the reply and before it opened the journal.
 async fn deleted_before_the_journal_is_read<T: Send + 'static>(

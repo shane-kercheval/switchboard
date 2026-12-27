@@ -195,6 +195,32 @@ async fn failed_turn_fixture_yields_harness_error() {
     );
 }
 
+/// Claude refuses to resume another account's session with a `result` that has no
+/// `result` text and exit 1, and prints the same reason on stderr. The turn shows
+/// that reason once. Recorded @ 2.1.358 with the account details replaced.
+#[tokio::test]
+async fn a_refused_resume_shows_claudes_own_reason() {
+    let agent = fake_agent();
+    let events = collect_events(&adapter(), &agent, &fixture("resume-refused")).await;
+
+    let outcomes: Vec<&TurnOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::TurnEnd { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    let [TurnOutcome::Failed { kind, message }] = outcomes.as_slice() else {
+        panic!("expected one failed terminal, got {outcomes:?}");
+    };
+    assert_eq!(*kind, FailureKind::HarnessError);
+    assert!(
+        message.starts_with("Failed to resume session: This session wasn't opened."),
+        "{message}"
+    );
+    assert_eq!(message.matches("It belongs to another account").count(), 1);
+}
+
 #[tokio::test]
 async fn truncated_stream_synthesizes_adapter_failure() {
     let agent = fake_agent();

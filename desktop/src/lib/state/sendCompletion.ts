@@ -29,7 +29,7 @@
 //
 // So settlement stays **event-driven**: a send is registered with its full
 // recipient set before any IPC call, each outcome is retained, and delivery waits
-// for the dispatcher's authoritative queue-drained `agent_idle`. Project scope
+// for `agent_idle` after the agent's work drains. Project scope
 // changed *what* accumulates and *when the accumulation is complete* — it did not
 // change what triggers settlement. Do not reintroduce a liveness diff.
 //
@@ -109,8 +109,7 @@ type TrackedSend = {
 type ProjectActivity = {
   sends: Set<SendId>;
   recipients: Map<AgentId, string>;
-  /// Agents with a turn that started and have not yet emitted the dispatcher's
-  /// authoritative queue-drained `agent_idle` event.
+  /// Agents with a started turn still awaiting `agent_idle`.
   waitingForIdle: Set<AgentId>;
   workflows: { workflow: string; status: WorkflowTerminalStatus }[];
 };
@@ -219,10 +218,8 @@ export function registerAnnouncedRecipient(
   project.recipients.set(recipient.id, recipient.name);
 }
 
-/// Record that a recipient's turn actually started. The project's notification
-/// now waits for `agent_idle`, which the dispatcher emits only after that agent's
-/// queued backlog drains — a terminal turn alone is insufficient, since another
-/// queued turn can start immediately after it with no idle event in between.
+/// The notification waits for `agent_idle` after a recipient starts because
+/// another queued turn can start as soon as the current one ends.
 export function markRecipientStarted(
   sendId: SendId | undefined,
   agentId: AgentId,

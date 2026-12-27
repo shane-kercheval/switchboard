@@ -614,12 +614,8 @@ pub enum MessageFailureKind {
 
 /// Wire format across the IPC boundary to the frontend.
 ///
-/// **Variant sources.** `TurnStart` and `AgentIdle` are dispatcher-owned —
-/// neither exists on [`AdapterEvent`]. The dispatcher synthesizes them at
-/// well-defined lifecycle points: `TurnStart` before the adapter stream is
-/// established, `AgentIdle` after the stream drains and immediately before
-/// the dispatcher's `AgentIdleGuard` drops. Adapter events lift into the
-/// remaining variants via `From<AdapterEvent>`.
+/// Switchboard synthesizes lifecycle events such as `TurnStart` and `AgentIdle`.
+/// Harness stream events are converted from [`AdapterEvent`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -833,23 +829,9 @@ pub enum NormalizedEvent {
         agent_id: AgentId,
         at: DateTime<Utc>,
     },
-    /// Emitted by the dispatcher as the **last event on the per-agent
-    /// channel** for a dispatch — immediately before `AgentIdleGuard`
-    /// drops.
-    ///
-    /// Frontend consumers may rely on two contracts:
-    ///
-    /// 1. **Channel-ordering**: no further events arrive on this channel
-    ///    for this dispatch.
-    /// 2. **Sendability**: by the time the frontend processes `AgentIdle`,
-    ///    the dispatcher accepts a new send to this agent without
-    ///    returning `Busy`.
-    ///
-    /// Distinct from `TurnEnd`: `TurnEnd` is terminal for a turn,
-    /// `AgentIdle` is terminal for the per-agent channel for this dispatch.
-    /// For Codex agents, post-`TurnEnd` enrichment events
-    /// (`RateLimitEvent`, `SessionMeta`) flow between `TurnEnd` and
-    /// `AgentIdle`.
+    /// The dispatcher emits this after an actor's work drains. The host also
+    /// emits it after a folder change stops the actor and restores the agent.
+    /// Events for the drained work, including any after `TurnEnd`, precede it.
     AgentIdle { agent_id: AgentId },
 }
 

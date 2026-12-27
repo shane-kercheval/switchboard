@@ -879,18 +879,8 @@ export function runtimeReducer(runtime: AgentRuntime, input: ReducerInput): Agen
       };
 
     case "agent_idle":
-      // Authoritative signal that the dispatcher's `AgentIdleGuard` has
-      // dropped → the channel is fully drained and a new send won't
-      // return `Busy`.
-      //
-      // **Guarded transition: processing → idle only.** A stray
-      // `agent_idle` arriving while `run_status === "starting"` (out of
-      // protocol; the dispatcher shouldn't emit `AgentIdle` for a turn
-      // that never got a `TurnStart`) would race the sendability gate
-      // back open before the legitimate `TurnStart` arrived. `starting`
-      // ends when its last queued entry is resolved (`turn_start`,
-      // `message_failed`, `message_cancelled`, or `failSendStart`), never
-      // here. See the state-machine docstring on `AgentRuntime.run_status`.
+      // An idle event can arrive before a pending send's first event. Keep
+      // `starting` until a correlated event or dispatch failure resolves it.
       if (runtime.run_status !== "processing") return runtime;
       return {
         ...runtime,

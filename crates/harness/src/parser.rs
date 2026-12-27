@@ -473,20 +473,23 @@ impl ParserState {
 ///
 /// **Probed @ 2.1.241 with Switchboard's exact `-p` flags** (`claude-fable-5-1`
 /// added @ 2.1.257, `claude-opus-5-5` @ 2.1.280, `claude-sonnet-5-5` @ 2.1.284,
-/// `claude-haiku-5-5` @ 2.1.296 and `claude-fable-5-2` @ 2.1.321, each when its
-/// alias moved to it) — the requested level is written back verbatim for
-/// exactly these eight:
+/// `claude-haiku-5-5` @ 2.1.296, `claude-fable-5-2` @ 2.1.321, and
+/// `claude-opus-5-6` and `claude-sonnet-5-6` @ 2.1.358, each when its alias
+/// moved to it) — the requested level is written back verbatim for exactly
+/// these ten:
 ///
 /// | id | `--effort` sent | recorded |
 /// |---|---|---|
 /// | `claude-opus-5` | `high` | `"high"` |
-/// | `claude-opus-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with thinking disabled — no clamp) |
+/// | `claude-opus-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
+/// | `claude-opus-5-6` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
 /// | `claude-sonnet-5` | `max` / `low` | `"max"` / `"low"` |
-/// | `claude-sonnet-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with thinking disabled — no clamp) |
+/// | `claude-sonnet-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
+/// | `claude-sonnet-5-6` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
 /// | `claude-fable-5` | `low` | `"low"` (upper bound on disk unprobed; full-id pinning only) |
 /// | `claude-fable-5-1` | `low` / `max` | `"low"` / `"max"` (full-id pinning only since 2.1.321) |
 /// | `claude-fable-5-2` | `low` / `max` | `"low"` / `"max"` (`max` is the live loop's standing check) |
-/// | `claude-haiku-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with thinking disabled — no clamp) |
+/// | `claude-haiku-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
 /// | `claude-haiku-4-5-20251001` | `max` / `low` | *no key written* |
 ///
 /// Every other id — older, newer, or third-party — is **withheld because it is
@@ -501,11 +504,13 @@ impl ParserState {
 /// live-vs-disk mismatch — which is the signal to probe the new id and add it.
 /// See the "Model catalog" step in `harness-update-review.md`.
 fn model_records_effort(model: &str) -> bool {
-    const EFFORT_RECORDING_MODELS: [&str; 8] = [
+    const EFFORT_RECORDING_MODELS: [&str; 10] = [
         "claude-opus-5",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-fable-5-1",
         "claude-fable-5-2",
@@ -801,17 +806,13 @@ fn parse_result(obj: &Value, turn_id: TurnId, state: &mut ParserState) -> ParseO
             kind: FailureKind::AuthFailure,
             message: auth_message,
         })
-    } else if let Some(compaction_failure) = compaction_failure(state, result_diagnostic(obj)) {
+    } else if let Some(compaction_failure) = compaction_failure(state, obj) {
         Some(compaction_failure)
     } else if is_error || has_api_error {
-        let message = obj
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or("harness reported an error")
-            .to_owned();
         Some(TurnOutcome::Failed {
             kind: FailureKind::HarnessError,
-            message,
+            message: result_diagnostic(obj)
+                .unwrap_or_else(|| "harness reported an error".to_owned()),
         })
     } else {
         None
@@ -849,14 +850,34 @@ fn parse_result(obj: &Value, turn_id: TurnId, state: &mut ParserState) -> ParseO
     ParseOutcome::Event(AdapterEvent::Liveness { turn_id })
 }
 
-/// The `result` record's own human-readable text, when it carries one. The
-/// second-choice diagnostic for a failed compaction, behind `compact_error`.
-fn result_diagnostic(result: &Value) -> Option<&str> {
-    result
+/// The harness's own explanation on a failed `result`: its `result` text, or
+/// else its `errors` entries, one per line. `None` when neither says anything.
+///
+/// A turn refused before it ran, such as a resume the current sign-in may not
+/// make, has no `result` field and explains itself only in `errors`. A run that
+/// fails partway leads `errors` with an `[ede_diagnostic]` entry, the CLI's
+/// internal state dump, which means nothing to a user.
+///
+/// Display text only. `FailureKind` comes from structured fields, so no wording
+/// that arrives here can change how a failure is classified.
+fn result_diagnostic(result: &Value) -> Option<String> {
+    let text = result
         .get("result")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|text| !text.is_empty())
+        .filter(|text| !text.is_empty());
+    if let Some(text) = text {
+        return Some(text.to_owned());
+    }
+    let errors: Vec<&str> = result
+        .get("errors")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|error| !error.is_empty() && !error.starts_with("[ede_diagnostic]"))
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
 /// The terminal a compaction's verdict demands at `result`, or `None` when this
@@ -878,7 +899,7 @@ fn result_diagnostic(result: &Value) -> Option<&str> {
 ///
 /// **Classification is fail-closed; the *message* is best-available.** Those are
 /// separate concerns and the precedence exists so the second never weakens the
-/// first: Claude's own `compact_error`, then `diagnostic` (the `result` text),
+/// first: Claude's own `compact_error`, then [`result_diagnostic`],
 /// then authored wording only when the harness said nothing at all. Without the
 /// middle step every cause outside the two captured shapes — an API error, a
 /// quota exhaustion, an environment that disabled the command — collapsed to a
@@ -889,7 +910,7 @@ fn result_diagnostic(result: &Value) -> Option<&str> {
 /// handling, so an API error that kills a compaction before its verdict reads
 /// "compaction did not run: API Error …" — the same `HarnessError` kind the
 /// generic path would give, plus the fact that nothing was compacted.
-fn compaction_failure(state: &ParserState, diagnostic: Option<&str>) -> Option<TurnOutcome> {
+fn compaction_failure(state: &ParserState, result: &Value) -> Option<TurnOutcome> {
     if !state.compacting() {
         return None;
     }
@@ -897,9 +918,9 @@ fn compaction_failure(state: &ParserState, diagnostic: Option<&str>) -> Option<T
         Some(CompactionVerdict::Succeeded) => return None,
         Some(CompactionVerdict::Failed { message }) => message
             .clone()
-            .or_else(|| diagnostic.map(str::to_owned))
+            .or_else(|| result_diagnostic(result))
             .unwrap_or_else(|| "the harness declined to compact this conversation".to_owned()),
-        None => match diagnostic {
+        None => match result_diagnostic(result) {
             Some(diagnostic) => format!("compaction did not run: {diagnostic}"),
             None => "compaction did not run".to_owned(),
         },
@@ -1918,8 +1939,10 @@ mod tests {
         for model in [
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-fable-5-2",
@@ -2092,6 +2115,146 @@ mod tests {
             }
             other => panic!("expected Failed terminal carrying telemetry, got {other:?}"),
         }
+    }
+
+    /// The outcome of a send whose stream is `lines`, ending in a failed `result`.
+    fn failed_send_outcome(lines: &[&str]) -> TurnOutcome {
+        let mut state = ParserState::default();
+        let turn = tid();
+        let mut last = ParseOutcome::Skip;
+        for line in lines {
+            last = parse_line(line, turn, aid(), &mut state);
+        }
+        match last {
+            ParseOutcome::Event(AdapterEvent::TurnEnd { outcome, .. }) => outcome,
+            other => panic!("expected TurnEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_result_without_text_shows_its_errors() {
+        const FALLBACK: &str = "harness reported an error";
+        let cases = [
+            (
+                "one error",
+                r#","errors":["No conversation found"]"#,
+                "No conversation found",
+            ),
+            (
+                "several errors",
+                r#","errors":["first","second"]"#,
+                "first\nsecond",
+            ),
+            (
+                "the CLI's internal line beside a real error",
+                r#","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use","Request timed out"]"#,
+                "Request timed out",
+            ),
+            (
+                "only the CLI's internal line, as an interrupted run sends",
+                r#","errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"]"#,
+                FALLBACK,
+            ),
+            ("an empty list", r#","errors":[]"#, FALLBACK),
+            ("no list", "", FALLBACK),
+            (
+                "a value that is not a list",
+                r#","errors":"boom""#,
+                FALLBACK,
+            ),
+            (
+                "entries that are not strings",
+                r#","errors":[null,7,{"message":"boom"},["boom"],"  "]"#,
+                FALLBACK,
+            ),
+            (
+                "a usable entry among others that are not strings",
+                r#","errors":[7,"usable",null]"#,
+                "usable",
+            ),
+            (
+                "a blank result beside an error",
+                r#","result":"  ","errors":["from errors"]"#,
+                "from errors",
+            ),
+            (
+                "result text beside an error",
+                r#","result":"from result","errors":["from errors"]"#,
+                "from result",
+            ),
+        ];
+        for (case, fields, message) in cases {
+            let line = format!(
+                r#"{{"type":"result","subtype":"error_during_execution","is_error":true{fields}}}"#
+            );
+            assert_eq!(
+                failed_send_outcome(&[&line]),
+                TurnOutcome::Failed {
+                    kind: FailureKind::HarnessError,
+                    message: message.to_owned(),
+                },
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_text_never_changes_the_failure_kind() {
+        // The kind comes from the assistant envelope's `error` field, never from
+        // wording, so text that reads like a sign-in or quota failure stays a
+        // `HarnessError`.
+        for text in [
+            "authentication_failed",
+            "Not logged in · Please run /login",
+            "You've hit your usage limit · resets 3pm",
+        ] {
+            let line = serde_json::json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "errors": [text],
+            })
+            .to_string();
+            assert_eq!(
+                failed_send_outcome(&[&line]),
+                TurnOutcome::Failed {
+                    kind: FailureKind::HarnessError,
+                    message: text.to_owned(),
+                }
+            );
+        }
+        // And a flagged sign-in failure keeps its kind and its authored text.
+        assert_eq!(
+            failed_send_outcome(&[
+                r#"{"type":"assistant","error":"authentication_failed","message":{"id":"msg_auth","model":"<synthetic>","content":[{"type":"text","text":"Not logged in"}]}}"#,
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["some other error"]}"#,
+            ]),
+            TurnOutcome::Failed {
+                kind: FailureKind::AuthFailure,
+                message: CLAUDE_AUTH_MESSAGE.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_successful_result_with_errors_still_completes() {
+        let mut state = ParserState::default();
+        let turn = tid();
+        let outcome = parse_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ack","errors":["a tool timed out"],"modelUsage":{}}"#,
+            turn,
+            aid(),
+            &mut state,
+        );
+        assert!(
+            matches!(outcome, ParseOutcome::Event(AdapterEvent::Liveness { .. })),
+            "a successful result must not end the turn as a failure, got {outcome:?}"
+        );
+        assert!(matches!(
+            state.take_final_turn_end(turn, TurnOutcome::Completed),
+            Some(AdapterEvent::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -4120,6 +4283,24 @@ mod compaction_tests {
     }
 
     #[test]
+    fn a_compaction_refused_before_it_ran_shows_the_errors_text() {
+        let events = compact(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Failed to resume session"],"modelUsage":{}}"#,
+        );
+        let AdapterEvent::TurnEnd { outcome, usage, .. } = sole_terminal(&events) else {
+            unreachable!("filtered to TurnEnd");
+        };
+        assert_eq!(
+            *outcome,
+            TurnOutcome::Failed {
+                kind: FailureKind::HarnessError,
+                message: "compaction did not run: Failed to resume session".to_owned(),
+            }
+        );
+        assert_eq!(*usage, None);
+    }
+
+    #[test]
     fn an_unrecognized_verdict_is_treated_as_a_failure() {
         let stream = r#"{"type":"system","subtype":"status","status":null,"compact_result":"something_new"}
 {"type":"result","subtype":"success","is_error":false,"result":"","modelUsage":{}}"#;
@@ -4343,6 +4524,44 @@ mod compaction_tests {
                 message: "Quota exhausted.".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn a_successful_compaction_with_errors_still_completes() {
+        let events = compact(
+            r#"{"type":"system","subtype":"status","status":null,"compact_result":"success"}
+{"type":"result","subtype":"success","is_error":false,"result":"","errors":["a hook timed out"],"modelUsage":{}}"#,
+        );
+        let AdapterEvent::TurnEnd { outcome, .. } = sole_terminal(&events) else {
+            unreachable!("filtered to TurnEnd");
+        };
+        assert_eq!(*outcome, TurnOutcome::Completed);
+    }
+
+    #[test]
+    fn a_failed_verdict_without_compact_error_falls_back_to_the_errors_text() {
+        for (errors, message) in [
+            (r#"["Request timed out"]"#, "Request timed out"),
+            (
+                r#"["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]"#,
+                "the harness declined to compact this conversation",
+            ),
+        ] {
+            let events = compact(&format!(
+                r#"{{"type":"system","subtype":"status","status":null,"compact_result":"failed"}}
+{{"type":"result","subtype":"error_during_execution","is_error":true,"errors":{errors},"modelUsage":{{}}}}"#
+            ));
+            let AdapterEvent::TurnEnd { outcome, .. } = sole_terminal(&events) else {
+                unreachable!("filtered to TurnEnd");
+            };
+            assert_eq!(
+                *outcome,
+                TurnOutcome::Failed {
+                    kind: FailureKind::HarnessError,
+                    message: message.to_owned(),
+                }
+            );
+        }
     }
 
     #[test]

@@ -1134,7 +1134,10 @@
           <span class="sr-only">: {activity.reason}</span>
         </div>
       {/snippet}
-      <p class="max-w-xs text-[13px] break-words" data-testid="agent-status-failure-reason">
+      <p
+        class="max-w-xs text-[13px] break-words whitespace-pre-line"
+        data-testid="agent-status-failure-reason"
+      >
         {activity.reason}
       </p>
     </Tooltip>

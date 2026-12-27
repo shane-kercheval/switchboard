@@ -208,7 +208,10 @@
     {/if}
 
     {#if requestNote !== null}
-      <p class="text-status-failed text-[11px]" data-testid="context-breakdown-request-note">
+      <p
+        class="text-status-failed text-[11px] break-words whitespace-pre-line"
+        data-testid="context-breakdown-request-note"
+      >
         {requestNote}
       </p>
     {/if}

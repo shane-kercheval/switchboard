@@ -351,3 +351,33 @@ Tests would start a wait, delete the agent while its process is exiting, and ass
 - The "Known limit" comment on `unfinished_recipients` in `desktop/src-tauri/src/ops/send.rs`, and `wait_until` in `desktop/src-tauri/src/ops/wait.rs`.
 - `remove_agent_impl`, `set_project_directory_impl` and `delete_project_impl` in `desktop/src-tauri/src/commands.rs`.
 - `Dispatcher::remove_agent`, `Dispatcher::shutdown_agent` and `Dispatcher::accepts_now` in `crates/dispatcher/src/lib.rs`.
+
+## A Claude agent's context gauge does not show how close it is to compacting
+
+Claude Code compacts a conversation when it nears its auto-compact window, which can be smaller than the model's context window. On current models with a 1M window, Anthropic is rolling out a default auto-compact window of 400,000 tokens. Switchboard's gauge divides by the model's context window.
+
+**What a user would get.** The gauge on a Claude agent's card would show how close the conversation is to being compacted. An Opus 5.6 agent holding 350,000 tokens would read about 88% of 400K instead of 35% of 1M, so a compaction would no longer come as a surprise at 37%.
+
+**What we know.** Measured on Claude Code 2.1.358 on 2026-12-26, except where a source is named.
+
+- With a 400,000 window, compaction starts at about 367,000 tokens. A Haiku 5.5 session that grew past it compacted at 366,075. Copies of small sessions with an edited token count compacted at 380,000 on Opus 5.6 and at 367,200 on Haiku 5.5, and did not at 340,000 on Opus or 366,800 on Haiku. Anthropic documents the same 367,000.
+- A conversation already past 400,000 tokens keeps the 1,000,000 window until it compacts. Anthropic documents this, and copies at 450,000 on Opus 5.6 and at 401,000 on Haiku 5.5 did not compact.
+- The user's own setting overrides the default for each model. With `autoCompactWindow` set to 1,000,000 for `claude-opus-5-6`, the 380,000 copy did not compact.
+- The gauge's window is `modelUsage.contextWindow` from each turn's `result` event, and it stays 1,000,000. Nothing else Switchboard reads on an ordinary turn carries the smaller window.
+- `/context` reports the smaller window as `raw_max_tokens`, but only for a conversation under 200,000 tokens. Above that it reports 1,000,000, although the conversation still compacts at 367,000. The context breakdown comes from `/context`, so for the same agent it shows 400K while the gauge shows 1M below 200,000 tokens, and both show 1M above.
+- Run in an empty throwaway session (`--no-session-persistence`), `/context` took about 1.7 seconds, made no model call, cost nothing and left no session file.
+
+**Why it waits.** An early compaction loses no session, and Switchboard marks it in the transcript when it happens. The gauge would have to repeat Claude's rules for choosing the window, and those are still changing. Until this is built, `docs/limitations.md` tells users about the 37% reading.
+
+**A candidate approach.** This is recorded, not decided. The Claude adapter would run `/context` in an empty throwaway session once for each model and project folder, because a project's settings can set the window too, and keep the window it reports. A turn's `context_window` would then be that window while the conversation fits in it, and the model's context window once the conversation is larger or when the read fails. The gauge, the figures the MCP server returns and the compaction marker already use `context_window`, so they would follow without a change of their own. It has three risks:
+
+- **The stored window goes stale** when Anthropic changes the default, or the user changes the setting, while Switchboard is running. The gauge is then wrong until the next read.
+- **Switchboard would copy rules that Claude owns.** The rule for conversations past 400,000 tokens is one. Another is that Claude raises the window for a conversation whose system prompt, tools and instruction files exceed about 180,000 tokens, which a read in an empty session may not show. A change to either makes the gauge wrong with no error.
+- **The gauge and the breakdown would disagree above 200,000 tokens instead of below**, because `/context` reports 1,000,000 there. The breakdown would need the same correction.
+
+**Where the detail is.**
+
+- `docs/harness-behavior.md` §3.3, for the measurements, what decides the window, and the other places that do not report it.
+- [Compaction near 400K on a 1M model](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model) in Claude Code's documentation, for the default, the models it covers and the exceptions.
+- `crates/harness/src/parser.rs`, where the adapter selects `contextWindow` from `result.modelUsage`, and `crates/harness/src/context_report.rs`, which reads `raw_max_tokens`.
+- `desktop/src/lib/contextOccupancy.ts` and `desktop/src-tauri/src/ops/context.rs`, the two copies of the gauge's rule, with their shared cases in `desktop/tests/fixtures/context-occupancy.json`.

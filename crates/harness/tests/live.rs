@@ -183,9 +183,9 @@ async fn live_claude_model_table_matches_the_cli_model_list() {
 fn recorded_claude_catalog_json() -> serde_json::Value {
     serde_json::from_str(
         r#"{"models":[
-            {"value":"opus","resolvedModel":"claude-opus-5-5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"opus","resolvedModel":"claude-opus-5-6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
             {"value":"fable[1m]","resolvedModel":"claude-fable-5-2","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
-            {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
             {"value":"haiku","resolvedModel":"claude-haiku-5-5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
             {"value":"claude-sonnet-4-6","resolvedModel":"claude-sonnet-4-6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","max"]},
             {"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001"}
@@ -239,7 +239,7 @@ fn claude_catalog_requires_alias_rows_and_metadata() {
     );
     assert!(
         differences.iter().any(|line| line
-            == "opus: expected target \"claude-opus-5-5\", observed target \"<missing>\"")
+            == "opus: expected target \"claude-opus-5-6\", observed target \"<missing>\"")
     );
     assert!(
         differences

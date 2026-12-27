@@ -71,7 +71,12 @@
         · {run.status}{/if}
     </p>
     {#if run.reason}
-      <p class="text-status-failed mt-1 text-xs">{run.reason}</p>
+      <p
+        class="text-status-failed mt-1 text-xs break-words whitespace-pre-line"
+        data-testid="workflow-run-reason"
+      >
+        {run.reason}
+      </p>
     {/if}
   {/if}
   {#if workflowRunError}

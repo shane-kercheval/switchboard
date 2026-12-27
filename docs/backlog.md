@@ -314,6 +314,44 @@ Since Claude Code 2.1.277, the cost and token totals on a resumed turn's `result
 
 - `docs/harness-behavior.md` §3.10, for the `host_skills` format and how the reader parses it.
 
+## Deleting an agent as its reply ends can leave a wait running until its timeout
+
+**What a user would get.** An agent that waits on a message the user typed in the window gets its answer as soon as the last unfinished recipient is deleted, instead of possibly staying blocked until the wait times out.
+
+**What we know.**
+
+- The delay needs three things: a message typed in the window to one or several agents, a `wait_send` or `wait_any_send` call waiting on it, and the last unfinished recipient deleted after a completed `turn_end` and before its `agent_idle`, while its harness process is still exiting. The wait must already have found that recipient unfinished. For `wait_any_send`, every other message it waits on must be unfinished too.
+- A failed or cancelled turn does not cause the delay, provided its outcome was journaled. The dispatcher writes the outcome before it emits `turn_end`, so the wait that `turn_end` wakes already counts that recipient as finished.
+- The deletion itself does not wake the wait. The wait checks again only when `SendLedger` (the host's record of sends and workflow runs, in `desktop/src-tauri/src/ops/ledger.rs`) changes, and an agent stopped at that point emits no event for the turn that ended. Any other change does wake it, such as another agent's lifecycle event, a workflow's progress, another send recorded in the ledger, or the `message_failed` events the deleted agent emits for messages it still had queued.
+- If nothing else changes the ledger, the wait runs to its timeout: at most 50 seconds, or an hour when the client can be kept waiting. The last check and the reading of the replies then share up to 5 more seconds. If the journal is read in that time, the wait reports the send as done and the deleted recipient as `started`, which means its outcome could not be confirmed. Otherwise it reports the send as not done, with no recipients.
+- Measured on 2026-12-26 with a temporary host test: a wait with a 5-second timeout, and the agent deleted about 0.41 seconds in.
+
+  | Dispatcher                                                             | Several recipients | One recipient      |
+  | ---------------------------------------------------------------------- | ------------------ | ------------------ |
+  | Before the `agent_idle` fix                                            | returned at 0.41 s | returned at 5.00 s |
+  | With the `agent_idle` fix                                              | returned at 5.01 s | returned at 5.01 s |
+  | With the fix, and `SendLedger` notified after `remove_agent_impl` ends | returned at 0.42 s | returned at 0.42 s |
+
+- The `agent_idle` fix is [Stop archiving a project from hanging the app](https://github.com/shane-kercheval/switchboard/pull/195). Before it, a query to an idle agent emitted `agent_idle`. With several recipients, the wait's own query to a finished recipient woke the wait again without pause, so it noticed the deletion by accident. With one recipient, the delay is older than that fix.
+- Changing the project's folder or deleting the project stops agents the same way, so the same delay is expected there. Read from source, not measured.
+
+**Why it waits.** The delay needs a deletion within the short time a harness takes to exit, and it ends by itself. The fix changes three host operations (removing an agent, changing a project's folder, and deleting a project), which needs its own review, and the pull request that found it fixes a hang in ordinary archiving.
+
+**A candidate approach.** This is recorded, not decided. Add a `SendLedger` method that wakes its waits, and call it from `remove_agent_impl`, `set_project_directory_impl` and `delete_project_impl`. The review of the `agent_idle` fix set these requirements:
+
+- Notify only after the actor has stopped and the stored record is settled. A wait woken earlier rereads the old state and goes back to waiting.
+- Once the actor has stopped, notify whether the store write succeeded or failed. A failed write does not restart the actor's work, so without the notification the wait would stay blocked.
+- Don't treat the return of `Dispatcher::shutdown_agent` or `Dispatcher::remove_agent`, or the result of the store write, as proof that the actor has stopped. When another caller is already stopping the agent, `shutdown_agent` returns at once, and `remove_agent` deletes the record and returns without waiting for the actor.
+- Fix `wait_agent` on a deleted agent separately. `Dispatcher::accepts_now` answers `false` for a removed agent, so that wait keeps waiting even when woken.
+
+Tests would start a wait, delete the agent while its process is exiting, and assert that the wait returns before its timeout, with one recipient and with several, and do the same for a folder change and a project deletion.
+
+**Where the detail is.**
+
+- The "Known limit" comment on `unfinished_recipients` in `desktop/src-tauri/src/ops/send.rs`, and `wait_until` in `desktop/src-tauri/src/ops/wait.rs`.
+- `remove_agent_impl`, `set_project_directory_impl` and `delete_project_impl` in `desktop/src-tauri/src/commands.rs`.
+- `Dispatcher::remove_agent`, `Dispatcher::shutdown_agent` and `Dispatcher::accepts_now` in `crates/dispatcher/src/lib.rs`.
+
 ## A Claude agent's context gauge does not show how close it is to compacting
 
 Claude Code compacts a conversation when it nears its auto-compact window, which can be smaller than the model's context window. On current models with a 1M window, Anthropic is rolling out a default auto-compact window of 400,000 tokens. Switchboard's gauge divides by the model's context window.

@@ -813,7 +813,7 @@ pub async fn set_project_directory_impl(
     for agent_id in agent_ids {
         if state
             .dispatcher
-            .shutdown_agent_for_reuse(agent_id, CancelSource::Shutdown)
+            .shutdown_agent(agent_id, CancelSource::Shutdown)
             .await
         {
             stopped.push(agent_id);

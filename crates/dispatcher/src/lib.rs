@@ -749,8 +749,8 @@ enum RemovalClaim {
 }
 
 /// Settle a `Closing` slot once its actor has stopped: cleared, so a later
-/// send starts a fresh actor, or `Removed` when a removal deleted the agent
-/// meanwhile. Return whether the slot was cleared for reuse.
+/// send starts a fresh actor, or `Removed` if a removal marked the slot during
+/// shutdown. Return whether the slot was cleared for reuse.
 fn finish_closing(agents: &Mutex<HashMap<AgentId, AgentSlot>>, agent_id: AgentId) -> bool {
     let mut agents = lock(agents);
     match agents.get(&agent_id) {
@@ -1981,24 +1981,17 @@ impl Dispatcher {
     /// the slot only after the reply lets a *later* send (e.g. project re-open)
     /// create a new actor normally.
     ///
+    /// Returns `true` if this call stopped an actor and cleared its slot for reuse.
+    ///
     /// Cancel-safe: dropped before the actor stops, the slot is still cleared
     /// once it has (see [`Closing`]).
-    pub async fn shutdown_agent(&self, agent_id: AgentId, source: CancelSource) {
-        self.shutdown_agent_for_reuse(agent_id, source).await;
-    }
-
-    /// Shut down as [`Self::shutdown_agent`] does. Return `true` only if this
-    /// call stopped an actor and cleared its slot so a later send can recreate it.
-    pub async fn shutdown_agent_for_reuse(&self, agent_id: AgentId, source: CancelSource) -> bool {
+    pub async fn shutdown_agent(&self, agent_id: AgentId, source: CancelSource) -> bool {
         // No actor, or already `Closing` (a concurrent shutdown owns the drain
         // and the clearing) or `Removed` — nothing for this call to do.
         let Some(mut closing) = self.begin_close(agent_id, source) else {
             return false;
         };
         closing.stopped().await;
-        // Actor has stopped — drop the `Closing` slot so the agent can be
-        // re-created by a later send (or mark it removed, if a removal deleted
-        // it meanwhile).
         finish_closing(&self.agents, agent_id)
     }
 

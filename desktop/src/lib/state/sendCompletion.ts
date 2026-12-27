@@ -109,8 +109,7 @@ type TrackedSend = {
 type ProjectActivity = {
   sends: Set<SendId>;
   recipients: Map<AgentId, string>;
-  /// Agents with a turn that started and have not yet emitted the dispatcher's
-  /// authoritative queue-drained `agent_idle` event.
+  /// Agents with a started turn still awaiting `agent_idle`.
   waitingForIdle: Set<AgentId>;
   workflows: { workflow: string; status: WorkflowTerminalStatus }[];
 };

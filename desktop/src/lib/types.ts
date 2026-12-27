@@ -401,17 +401,8 @@ export type NormalizedEvent =
       inventory: SessionInventory;
       raw: unknown;
     }
-  // Emitted by the dispatcher as the last event on the per-agent channel
-  // for a dispatch — immediately before the dispatcher's internal idle
-  // guard drops. Two contracts the frontend may rely on:
-  //   1. Channel-ordering: no further events arrive for this dispatch.
-  //   2. Sendability: when this event is processed, a fresh send to the
-  //      same agent will not return `Busy`.
-  // The frontend's compose-bar gates Send enablement on
-  // `runtimes[recipient].run_status === "idle"`; `agent_idle` is the
-  // sole event that flips `run_status` from `processing` back to `idle`
-  // (the only path out of `processing` — see `AgentRuntime.run_status`
-  // docstring in `src/lib/state/types.ts` for the full state machine).
+  // The dispatcher emits this after the agent's work drains. The host also
+  // emits it after a folder change stops the actor and restores the agent.
   | { type: "agent_idle"; agent_id: AgentId }
   // A send failed before any turn started (journal write failed, or the
   // adapter failed to launch pre-`turn_start`). Keyed by `message_id` — there

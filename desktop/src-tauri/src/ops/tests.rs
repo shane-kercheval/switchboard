@@ -5760,6 +5760,13 @@ impl switchboard_dispatcher::EventEmitter for FolderChangeEmitter {
         if payload["type"] == "agent_idle"
             && let Some(state) = self.state.upgrade()
         {
+            assert!(
+                matches!(
+                    state.registry_write.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "registry_write must still be held when the folder change emits agent_idle"
+            );
             let agent_id = serde_json::from_value(payload["agent_id"].clone()).unwrap();
             crate::commands::lookup_agent(&state, agent_id)
                 .expect("the agent can be routed when agent_idle is emitted");

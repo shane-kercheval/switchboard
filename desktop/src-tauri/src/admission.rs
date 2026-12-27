@@ -51,7 +51,7 @@ impl Drop for Reservation<'_> {
     }
 }
 
-fn indexed_project(state: &AppState, id: ProjectId) -> Result<ProjectEntry, AppError> {
+pub(crate) fn indexed_project(state: &AppState, id: ProjectId) -> Result<ProjectEntry, AppError> {
     state
         .store
         .list_projects()?

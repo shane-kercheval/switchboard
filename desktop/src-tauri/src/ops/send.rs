@@ -55,7 +55,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use switchboard_core::{
-    AgentId, AgentRecord, Attachment, Project, ProjectId, SendId, render_prompt_with_attachments,
+    AgentId, AgentRecord, Attachment, CoreError, Project, ProjectId, SendId,
+    render_prompt_with_attachments,
 };
 use switchboard_dispatcher::{OnBusy, SendOptions};
 use switchboard_harness::{TurnStatus, check_prompt_size};
@@ -1362,7 +1363,13 @@ impl WaitSendReply {
 /// Block until every recipient of the send is terminal or the budget ends,
 /// and return the current state either way. A send the ledger does not hold
 /// is waited on while any recipient's turn for it is not over
-/// ([`unfinished_recipients`]).
+/// ([`unfinished_recipients`]), and while its project is under maintenance: a
+/// folder change or a deletion holds the project then, and wakes the wait as
+/// it ends.
+///
+/// Maintenance that begins between the look that found the send done and the
+/// reading of its reply sends the wait back to look again. Every look and
+/// reading runs under `budget`, so going back never extends the call.
 async fn wait_send_unreported(
     state: &AppState,
     project_id: ProjectId,
@@ -1370,24 +1377,29 @@ async fn wait_send_unreported(
     budget: &WaitBudget,
     home_dir: &Path,
 ) -> Result<WaitSendReply, AppError> {
-    let signal = state.ledger.subscribe();
-    let watched = wait_until(
-        budget,
-        signal,
-        || async move {
-            let watched = watch_sends(state, project_id, &[send_id])
-                .await
-                .and_then(|sends| {
-                    sends.into_iter().next().ok_or_else(|| {
-                        AppError::Internal(format!("a look at send {send_id} returned nothing"))
-                    })
-                });
-            as_observed(watched)
-        },
-        || Ok(Watched::Unobserved),
-    )
-    .await?;
-    watched_reply(state, project_id, send_id, watched, budget, home_dir).await
+    loop {
+        let signal = state.ledger.subscribe();
+        let watched = wait_until(
+            budget,
+            signal,
+            || async move {
+                let watched = watch_sends(state, project_id, &[send_id])
+                    .await
+                    .and_then(|sends| {
+                        sends.into_iter().next().ok_or_else(|| {
+                            AppError::Internal(format!("a look at send {send_id} returned nothing"))
+                        })
+                    });
+                as_observed(watched)
+            },
+            || Ok(Watched::Unobserved),
+        )
+        .await?;
+        match watched_reply(state, project_id, send_id, watched, budget, home_dir).await {
+            Err(AppError::ProjectUnderMaintenance(_)) => {}
+            reply => return reply,
+        }
+    }
 }
 
 /// A send as a wait observes it.
@@ -1397,10 +1409,12 @@ enum Watched {
     /// A send the ledger does not hold: the recipients whose turns for it
     /// were not over at the look.
     Unheld(HashSet<AgentId>),
-    /// No look finished. A wait's looks run until its finishing deadline (the
-    /// timeout plus [`super::wait::FINAL_OBSERVATION_GRACE`]) or its
-    /// cancellation, so one reaching this has no time left to read the
-    /// journal: it answers "not done", and the caller calls again.
+    /// A send the ledger does not hold, and no look could say more: its
+    /// project was under maintenance, or no look finished. A wait keeps
+    /// looking until its finishing deadline (the timeout plus
+    /// [`super::wait::FINAL_OBSERVATION_GRACE`]) or its cancellation, so one
+    /// that ends on this has no time left to read the journal: it answers
+    /// "not done", and the caller calls again.
     Unobserved,
 }
 
@@ -1460,7 +1474,7 @@ impl JournalLook {
     async fn read(state: &AppState, project_id: ProjectId) -> Result<Self, AppError> {
         let open_before = state.ledger.open_turns();
         let project = project_readonly(state, project_id)?;
-        let records = read_journal(&project).await?;
+        let records = read_journal(state, &project).await?;
         Ok(Self {
             open_before,
             project,
@@ -1492,15 +1506,14 @@ impl JournalLook {
 ///
 /// [`Dispatcher::has_work_for_send`]: switchboard_dispatcher::Dispatcher::has_work_for_send
 ///
-/// **Known limit.** An agent removed, moved to another folder, or deleted with
-/// its project during the wind-down is shut down without an event of its own,
-/// so the wait wakes only on another agent's lifecycle event anywhere in the
-/// app, or at its timeout, as `wait_agent` does across a shutdown. It then
-/// answers from what is left: a removed agent's message reads `started`, since
-/// the roster no longer holds the agent; a deleted project's wait returns an
-/// error; only after a folder change may it still read the reply. Removal goes
-/// through `Dispatcher::remove_agent`, not `shutdown_agent`, so a hook that
-/// wakes waits after a shutdown must cover removal explicitly.
+/// An agent removed, moved to another folder, or deleted with its project
+/// during the wind-down is shut down without an event of its own, so each of
+/// those operations wakes the waits as it ends
+/// ([`SendLedger::wake_agent`](super::ledger::SendLedger::wake_agent),
+/// [`SendLedger::wake_project`](super::ledger::SendLedger::wake_project)). The
+/// wait then answers from what is left: a removed agent's message reads
+/// `started`, since the roster no longer holds the agent; a deleted project's
+/// wait returns `ProjectNotFound`; after a folder change it reads the reply.
 async fn unfinished_recipients(state: &AppState, look: &JournalLook, send_id: SendId) -> Judged {
     let journaled = JournaledRecipients::of(&look.records, send_id);
     let answers = journaled
@@ -1627,6 +1640,13 @@ pub struct WaitAnySendReply {
 /// Block until any one of `send_ids` is done or the budget ends, and return
 /// every one's current state either way. For work running on several agents
 /// at once: a wait on one send would not notice another finishing first.
+/// While the project is under maintenance a send the ledger holds still ends
+/// the wait, and any other reads "not done", as in [`wait_send_unreported`].
+/// A send whose reply maintenance or a deletion keeps from being read also
+/// reads "not done" when another send is done. When none is, the wait looks
+/// again after maintenance and fails with `ProjectNotFound` after a deletion.
+/// A call that starts after the deletion fails with it too, even if the ledger
+/// holds one of its sends as done, unless the ledger holds them all.
 pub async fn wait_any_send(
     state: &AppState,
     project_id: ProjectId,
@@ -1645,35 +1665,61 @@ pub async fn wait_any_send(
             "send_ids must name at least one send".to_owned(),
         ));
     }
-    let signal = state.ledger.subscribe();
-    let observed = wait_until(
-        budget,
-        signal,
-        || {
-            let ids = ids.clone();
-            async move {
-                match watch_sends(state, project_id, &ids).await {
-                    Ok(watched) if !watched.iter().any(Watched::is_done) => {
-                        Observed::NotYet(Ok(watched))
+    let mut sends = loop {
+        let signal = state.ledger.subscribe();
+        let observed = wait_until(
+            budget,
+            signal,
+            || {
+                let ids = ids.clone();
+                async move {
+                    match watch_sends(state, project_id, &ids).await {
+                        Ok(watched) if !watched.iter().any(Watched::is_done) => {
+                            Observed::NotYet(Ok(watched))
+                        }
+                        watched => Observed::Done(watched),
                     }
-                    watched => Observed::Done(watched),
                 }
-            }
-        },
-        || Ok(ids.iter().map(|_| Watched::Unobserved).collect()),
-    )
-    .await?;
-    let mut sends = futures::future::join_all(ids.iter().zip(observed).map(
-        |(&send_id, watched)| async move {
-            let mut reply =
-                watched_reply(state, project_id, send_id, watched, budget, home_dir).await?;
-            add_context(state, &mut reply);
-            Ok::<_, AppError>(reply)
-        },
-    ))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+            },
+            || Ok(ids.iter().map(|_| Watched::Unobserved).collect()),
+        )
+        .await?;
+        let replies = futures::future::join_all(ids.iter().zip(observed).map(
+            |(&send_id, watched)| async move {
+                let mut reply =
+                    watched_reply(state, project_id, send_id, watched, budget, home_dir).await?;
+                add_context(state, &mut reply);
+                Ok::<_, AppError>(reply)
+            },
+        ))
+        .await;
+        let mut overtaken = false;
+        let mut gone = None;
+        let mut sends = Vec::with_capacity(ids.len());
+        for (&send_id, reply) in ids.iter().zip(replies) {
+            sends.push(match reply {
+                Err(AppError::ProjectUnderMaintenance(_)) => {
+                    overtaken = true;
+                    unfinished_reply(send_id)
+                }
+                Err(deleted @ AppError::Core(CoreError::ProjectNotFound(_))) => {
+                    gone = Some(deleted);
+                    unfinished_reply(send_id)
+                }
+                reply => reply?,
+            });
+        }
+        if sends.iter().any(|send| send.done) {
+            break sends;
+        }
+        // Not left to another look: the call may have no time for one.
+        if let Some(deleted) = gone {
+            return Err(deleted);
+        }
+        if !overtaken {
+            break sends;
+        }
+    };
     let any_done = sends.iter().any(|send| send.done);
     let now = Utc::now();
     for send in &mut sends {
@@ -1689,7 +1735,9 @@ pub async fn wait_any_send(
 }
 
 /// One look at several sends: the journal is read once for all the sends the
-/// ledger does not hold, and their recipients are checked together.
+/// ledger does not hold, and their recipients are checked together. The
+/// journal cannot be read while the project is under maintenance, so those
+/// sends are then [`Watched::Unobserved`].
 async fn watch_sends(
     state: &AppState,
     project_id: ProjectId,
@@ -1702,7 +1750,15 @@ async fn watch_sends(
     if held.iter().all(Option::is_some) {
         return Ok(held.into_iter().flatten().map(Watched::Held).collect());
     }
-    let look = &JournalLook::read(state, project_id).await?;
+    let look = &match JournalLook::read(state, project_id).await {
+        Err(AppError::ProjectUnderMaintenance(_)) => {
+            return Ok(held
+                .into_iter()
+                .map(|held| held.map_or(Watched::Unobserved, Watched::Held))
+                .collect());
+        }
+        look => look?,
+    };
     Ok(
         futures::future::join_all(ids.iter().zip(held).map(|(&send_id, held)| async move {
             match held {
@@ -1804,7 +1860,9 @@ fn live_reply(send_id: SendId, snapshot: SendSnapshot) -> WaitSendReply {
 /// call's finishing allowance: the fallback reads the journal and
 /// transcripts, and a caller that cannot be kept alive must still get an
 /// answer before its client gives up. Unfinished, the reply is "not done"
-/// with no recipients, and the caller calls again.
+/// with no recipients, and the caller calls again. Fails with
+/// `ProjectUnderMaintenance` when that began after the wait's last look, and
+/// the wait looks again.
 async fn unheld_reply(
     state: &AppState,
     project_id: ProjectId,
@@ -1812,6 +1870,7 @@ async fn unheld_reply(
     budget: &WaitBudget,
     home_dir: &Path,
 ) -> Result<WaitSendReply, AppError> {
+    crate::commands::wait_at_wait_reply_seam(state).await;
     match budget
         .run_with_grace(journal_fallback(state, project_id, send_id, home_dir))
         .await
@@ -1821,8 +1880,8 @@ async fn unheld_reply(
     }
 }
 
-/// "Not done", with no recipients: a send the journal could not be read for
-/// in the time the call had.
+/// "Not done", with no recipients: a send the journal could not be read for,
+/// in the time the call had or because of maintenance.
 fn unfinished_reply(send_id: SendId) -> WaitSendReply {
     WaitSendReply {
         send_id,
@@ -1930,7 +1989,7 @@ async fn journal_fallback(
             recipients: Vec::new(),
         });
     }
-    let roster = list_project_agents_readonly_impl(state, project_id)?;
+    let roster = roster_for(state, project_id, &order)?;
     let mut recipients = futures::future::join_all(order.into_iter().map(|agent_id| {
         let view = views.get(&agent_id);
         let agent = roster.iter().find(|a| a.id == agent_id);
@@ -1974,6 +2033,22 @@ async fn journal_fallback(
         source: WaitSource::Journal,
         recipients,
     })
+}
+
+/// The project's roster, in which a recipient removed from the project is
+/// missing. Fails with `ProjectNotFound` when one is missing because the project
+/// was deleted, during the read included (see [`agent_or_project_gone`]).
+fn roster_for(
+    state: &AppState,
+    project_id: ProjectId,
+    recipients: &[AgentId],
+) -> Result<Vec<AgentRecord>, AppError> {
+    let roster = list_project_agents_readonly_impl(state, project_id)?;
+    let listed = |id: &AgentId| roster.iter().any(|agent| agent.id == *id);
+    if !recipients.iter().all(listed) {
+        crate::admission::indexed_project(state, project_id)?;
+    }
+    Ok(roster)
 }
 
 /// Each recipient's start of its turn for `send_id`, and the end of one that
@@ -2123,10 +2198,19 @@ pub async fn wait_agent(
 /// Block until the dispatcher would accept a send to the agent, or the budget
 /// ends. Between checks it parks on the ledger's per-agent signal (an event on
 /// the agent's channel that can change admission: a turn's start or end, a
-/// failed or cancelled message, the agent going idle), never re-polling: while
-/// an agent shuts down both dispatcher queries answer instantly, so a polling
-/// loop would never yield. The output is read within the call's finishing
-/// allowance.
+/// failed or cancelled message, the agent going idle; or the end of an
+/// operation that stopped the agent), never re-polling: while an agent shuts
+/// down both dispatcher queries answer instantly, so a polling loop would
+/// never yield. The output is read within the call's finishing allowance.
+///
+/// An agent removed while the wait runs, itself or with its project, never
+/// accepts a send again, so the wait ends with the error a call made after
+/// that gets. While the project is under maintenance the wait goes on, and
+/// maintenance that keeps the output from being read sends it back to look
+/// again, all within the call's budget, as in [`wait_send_unreported`]. Output
+/// read after the agent was found idle is returned even if maintenance has
+/// begun since, as the ledger's copy of a reply can be. The idle state is read
+/// first and the output second, so the output can be newer than the idle state.
 async fn wait_agent_unreported(
     state: &AppState,
     project_id: ProjectId,
@@ -2134,48 +2218,79 @@ async fn wait_agent_unreported(
     budget: &WaitBudget,
     home_dir: &Path,
 ) -> Result<WaitAgentReply, AppError> {
-    agent_in_project(state, project_id, agent_id)?;
-    let signal = state.ledger.subscribe_agent(agent_id);
-    let idle = wait_until(
-        budget,
-        signal,
-        || async move {
-            if state.dispatcher.accepts_now(agent_id).await {
-                Observed::Done(true)
-            } else {
-                Observed::NotYet(false)
-            }
-        },
-        || false,
-    )
-    .await;
-    if !idle {
+    let missing = |error| agent_or_project_gone(state, project_id, error);
+    agent_in_project(state, project_id, agent_id).map_err(missing)?;
+    loop {
+        let signal = state.ledger.subscribe_agent(project_id, agent_id);
+        let idle = wait_until(
+            budget,
+            signal,
+            || async move {
+                // Before the dispatcher's answer, which is yes for an agent
+                // the operation has already stopped: it has no actor left.
+                if crate::commands::under_maintenance(state, project_id) {
+                    return Observed::NotYet(Ok(false));
+                }
+                if state.dispatcher.accepts_now(agent_id).await {
+                    return Observed::Done(Ok(true));
+                }
+                match agent_in_project(state, project_id, agent_id).map_err(missing) {
+                    Err(
+                        gone @ (AppError::AgentNotInProject { .. }
+                        | AppError::Core(CoreError::ProjectNotFound(_))),
+                    ) => Observed::Done(Err(gone)),
+                    // Still on the roster, or a read failed, which does not
+                    // show the agent gone: it may yet accept a send.
+                    _ => Observed::NotYet(Ok(false)),
+                }
+            },
+            || Ok(false),
+        )
+        .await?;
+        if !idle {
+            return Ok(WaitAgentReply {
+                agent_id,
+                activity: state.ledger.activity(agent_id),
+                capped_to_seconds: None,
+                usage: None,
+                status: AgentWaitStatus::Running,
+                output: None,
+                output_unavailable: false,
+            });
+        }
+        crate::commands::wait_at_wait_reply_seam(state).await;
+        let output = match budget
+            .run_with_grace(read_latest_reply(state, project_id, agent_id, home_dir))
+            .await
+        {
+            Outcome::Done(Err(AppError::ProjectUnderMaintenance(_))) => continue,
+            Outcome::Done(output) => Some(output.map_err(missing)?),
+            Outcome::Timeout | Outcome::Cancelled => None,
+        };
         return Ok(WaitAgentReply {
             agent_id,
             activity: state.ledger.activity(agent_id),
             capped_to_seconds: None,
             usage: None,
-            status: AgentWaitStatus::Running,
-            output: None,
-            output_unavailable: false,
+            status: AgentWaitStatus::Idle,
+            output_unavailable: output.is_none(),
+            output,
         });
     }
-    let output = match budget
-        .run_with_grace(read_latest_reply(state, project_id, agent_id, home_dir))
-        .await
-    {
-        Outcome::Done(output) => Some(output?),
-        Outcome::Timeout | Outcome::Cancelled => None,
-    };
-    Ok(WaitAgentReply {
-        agent_id,
-        activity: state.ledger.activity(agent_id),
-        capped_to_seconds: None,
-        usage: None,
-        status: AgentWaitStatus::Idle,
-        output_unavailable: output.is_none(),
-        output,
-    })
+}
+
+/// `error`, or `ProjectNotFound` when it says the agent is not on the roster
+/// because its project was deleted. A deletion that removes the registry while
+/// it is being read makes the roster read as empty, and has by then taken the
+/// project off the index.
+fn agent_or_project_gone(state: &AppState, project_id: ProjectId, error: AppError) -> AppError {
+    if !matches!(error, AppError::AgentNotInProject { .. }) {
+        return error;
+    }
+    match crate::admission::indexed_project(state, project_id) {
+        Ok(_) => error,
+        Err(project_error) => project_error,
+    }
 }
 
 /// The budget rules for a [`WaitAnySendReply`]: those of [`wait_send_budget`],

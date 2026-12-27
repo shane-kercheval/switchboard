@@ -5750,6 +5750,97 @@ impl Drop for ReadOnly {
     }
 }
 
+struct FolderChangeEmitter {
+    inner: Arc<dyn switchboard_dispatcher::EventEmitter>,
+    state: std::sync::Weak<crate::state::AppState>,
+}
+
+impl switchboard_dispatcher::EventEmitter for FolderChangeEmitter {
+    fn emit(&self, name: &str, payload: serde_json::Value) {
+        if payload["type"] == "agent_idle"
+            && let Some(state) = self.state.upgrade()
+        {
+            let agent_id = serde_json::from_value(payload["agent_id"].clone()).unwrap();
+            crate::commands::lookup_agent(&state, agent_id)
+                .expect("the agent can be routed when agent_idle is emitted");
+        }
+        self.inner.emit(name, payload);
+    }
+}
+
+async fn assert_folder_change_announces_idle(write: StoreWrite) {
+    let (mut env, project_id, agents) = project_with_agents(&["working", "never-started"]);
+    let mut state = Arc::try_unwrap(env.state).ok().unwrap();
+    env.state = Arc::new_cyclic(|weak| {
+        state.emitter = Arc::new(FolderChangeEmitter {
+            inner: Arc::clone(&state.emitter),
+            state: weak.clone(),
+        });
+        state
+    });
+    let agent_id = agents[0];
+    let channel = format!("agent:{agent_id}");
+    send_from_the_window_and_hold(&env, project_id, agent_id, "go", &Arc::new(Notify::new())).await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let _read_only =
+        (write == StoreWrite::Fails).then(|| ReadOnly::new(env.state.store.root().to_path_buf()));
+
+    let moved = crate::commands::set_project_directory_impl(
+        &env.state,
+        project_id,
+        folder.path().to_str().unwrap(),
+    )
+    .await;
+    match write {
+        StoreWrite::Succeeds => moved.unwrap(),
+        StoreWrite::Fails => assert!(matches!(moved, Err(AppError::Core(_))), "{moved:?}"),
+    }
+
+    let expected: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/folder-change-agent-events.json"
+    ))
+    .unwrap();
+    let mut lifecycle = Vec::new();
+    for (name, event) in env.emitter.snapshot() {
+        match event["type"].as_str() {
+            Some("turn_end") => {
+                assert_eq!(name, channel);
+                lifecycle
+                    .push(serde_json::json!({ "type": "turn_end", "outcome": event["outcome"] }));
+            }
+            Some("agent_idle") => {
+                assert_eq!(name, channel);
+                assert_eq!(event["agent_id"], agent_id.to_string());
+                lifecycle.push(serde_json::json!({ "type": "agent_idle" }));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lifecycle, expected, "folder change event sequence");
+
+    env.adapter.push_for(agent_id, Script::reply("ack"));
+    send_message_impl(
+        &env.state,
+        agent_id,
+        "again",
+        Vec::new(),
+        Uuid::now_v7(),
+        &env.home(),
+    )
+    .await
+    .expect("the project accepts a send after agent_idle without reopening");
+}
+
+#[tokio::test]
+async fn folder_change_announces_idle_after_cancelling_a_turn() {
+    assert_folder_change_announces_idle(StoreWrite::Succeeds).await;
+}
+
+#[tokio::test]
+async fn folder_change_announces_idle_after_cancelling_a_turn_even_if_the_store_write_fails() {
+    assert_folder_change_announces_idle(StoreWrite::Fails).await;
+}
+
 /// Stop `agent_id` while its harness is still exiting, and return what the
 /// operation returned, with the folder a folder change moves the project to.
 /// The operation's shutdown waits for the harness, which exits once the actor

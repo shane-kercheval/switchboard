@@ -26,7 +26,7 @@ use switchboard_harness::antigravity::account_usage::{
     read_usage_response,
 };
 use switchboard_harness::{
-    CancelSource, ForwardedBlock, HarnessAdapter, MessageId, TurnOutcome,
+    CancelSource, ForwardedBlock, HarnessAdapter, MessageId, NormalizedEvent, TurnOutcome,
     compose_forwarded_message, empty_sources_reason, is_forwardable_text,
     latest_completed_agent_text, subprocess::PathSource,
 };
@@ -809,11 +809,15 @@ pub async fn set_project_directory_impl(
     wait_at_maintenance_barrier(state).await;
     let agent_ids = guard.evicted_agents.clone();
     crate::workflow_commands::cancel_runs_for_projects(state, &[project_id]).await;
+    let mut stopped = Vec::new();
     for agent_id in agent_ids {
-        state
+        if state
             .dispatcher
-            .shutdown_agent(agent_id, CancelSource::Shutdown)
-            .await;
+            .shutdown_agent_for_reuse(agent_id, CancelSource::Shutdown)
+            .await
+        {
+            stopped.push(agent_id);
+        }
     }
 
     // Synchronous from here — no `.await` while `registry_write` is held.
@@ -825,6 +829,16 @@ pub async fn set_project_directory_impl(
     // The restore reads the index itself, so it rebuilds from whichever side of
     // the write actually landed — never from `new_path` as an assumption.
     guard.finish_restored(&[project_id]);
+    // Emit while holding registry_write so a fresh dispatch cannot publish its
+    // turn_start ahead of this idle event.
+    for agent_id in stopped {
+        if lookup_agent(state, agent_id).is_ok() {
+            state.emitter.emit(
+                &format!("agent:{agent_id}"),
+                serde_json::json!(NormalizedEvent::AgentIdle { agent_id }),
+            );
+        }
+    }
     write_result.map_err(AppError::from)
 }
 

@@ -1506,9 +1506,9 @@ impl JournalLook {
 ///
 /// [`Dispatcher::has_work_for_send`]: switchboard_dispatcher::Dispatcher::has_work_for_send
 ///
-/// An agent removed, moved to another folder, or deleted with its project
-/// during the wind-down is shut down without an event of its own, so each of
-/// those operations wakes the waits as it ends
+/// Shutting down an actor during wind-down emits no further event for its turn.
+/// Removing the agent, changing its folder, or deleting its project wakes the
+/// waits as the operation ends
 /// ([`SendLedger::wake_agent`](super::ledger::SendLedger::wake_agent),
 /// [`SendLedger::wake_project`](super::ledger::SendLedger::wake_project)). The
 /// wait then answers from what is left: a removed agent's message reads

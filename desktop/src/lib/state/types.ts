@@ -301,8 +301,8 @@ export type AgentRuntime = {
   ///   dispatcher. An idle recipient leaves this state almost immediately
   ///   (TurnStart arrives at once); a busy recipient's send is queued
   ///   server-side and stays in `"starting"` until its turn later dispatches.
-  /// - `"processing"` — the correlated `TurnStart` has arrived; the backend's
-  ///   `AgentIdleGuard` is held. Compose-bar Send disabled.
+  /// - `"processing"` is the state between `TurnStart` and `agent_idle`.
+  ///   Compose-bar Send is disabled.
   ///
   /// **`message_id` correlation.** `send_message` returns a `message_id`
   /// (the accepted-send receipt), recorded in `pending_message_id` while

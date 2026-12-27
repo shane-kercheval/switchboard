@@ -22,8 +22,8 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust lint + test (macos-15)
-    runs-on: macos-15
+    name: Rust lint + test (macos-26)
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -36,9 +36,11 @@ jobs:
       # Keep manifests in rust-cache's fallback-able key suffix so dependency
       # changes can reuse prior artifacts. Pin the action because its key
       # derivation determines whether otherwise valid caches remain reachable.
+      # The key names the runner because rust-cache's own key leaves out the
+      # macOS version, and C dependencies are compiled against its SDK.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: check
+          shared-key: check-macos-26
 
       - name: make check-rust
         run: make check-rust
@@ -66,8 +68,8 @@ jobs:
   # These share a job because each is short and every Mac job waits for a scarce
   # hosted runner.
   browser-and-scripts:
-    name: Browser + dev script tests (macos-15)
-    runs-on: macos-15
+    name: Browser + dev script tests (macos-26)
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -108,8 +110,8 @@ jobs:
         run: make test-scripts
 
   ios:
-    name: iOS build + test (macos-15)
-    runs-on: macos-15
+    name: iOS build + test (macos-26)
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -121,7 +123,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: ios
+          shared-key: ios-macos-26
 
       - name: Xcode version
         run: xcodebuild -version

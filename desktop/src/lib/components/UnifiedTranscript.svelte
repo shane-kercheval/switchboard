@@ -1896,7 +1896,9 @@
         <StatusChip status="cancelled" testid="outcome-cancelled" />
       {:else}
         <StatusChip status="failed" testid="outcome-failed" />
-        {#if r.reason}<span class="text-muted text-xs"> — {r.reason}</span>{/if}
+        {#if r.reason}<span class="text-muted text-xs break-words whitespace-pre-line">
+            — {r.reason}</span
+          >{/if}
       {/if}
     {/if}
     <!-- system_marker rows never enter a fan-out column (no send_id), so they
@@ -2259,7 +2261,9 @@
         <StatusChip status="cancelled" testid="outcome-cancelled" />
       {:else}
         <StatusChip status="failed" testid="outcome-failed" />
-        {#if row.reason}<span class="text-muted text-xs"> — {row.reason}</span>{/if}
+        {#if row.reason}<span class="text-muted text-xs break-words whitespace-pre-line">
+            — {row.reason}</span
+          >{/if}
       {/if}
     </div>
     {@render messageMeta({ at: row.at, mt: "mt-2.5" })}

@@ -11,7 +11,7 @@
   /// Ungrouped by construction — a compaction has no prompt above it, because it
   /// is not something the user said.
   import { History } from "@lucide/svelte";
-  import { formatTokens } from "$lib/utils";
+  import { cn, formatTokens } from "$lib/utils";
 
   let {
     status,
@@ -31,6 +31,8 @@
     /// The harness's own explanation, when it declined or broke.
     error?: string;
   } = $props();
+
+  const failed = $derived(status === "failed");
 
   const counts = $derived(
     before !== undefined && after !== undefined
@@ -55,18 +57,34 @@
 </script>
 
 <div
-  class="flex min-h-7 items-center gap-2 px-1.5 py-1 text-xs"
+  class={cn(
+    "flex min-h-7 gap-2 px-1.5 text-xs",
+    failed ? "items-start py-1.5" : "items-center py-1",
+  )}
   data-testid="compaction-turn"
   data-status={status}
 >
-  <History class="text-muted h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-  <span
-    class={status === "failed"
-      ? "text-status-failed shrink-0 font-medium"
-      : "text-fg shrink-0 font-medium"}
-    data-testid="compaction-turn-label">{label}</span
-  >
-  {#if counts !== undefined}
-    <span class="text-muted min-w-0 truncate" data-testid="compaction-turn-counts">· {counts}</span>
+  <History class={cn("text-muted h-3.5 w-3.5 shrink-0", failed && "mt-px")} aria-hidden="true" />
+  {#if failed}
+    <!-- The reason can be a paragraph, so the counts take their own line instead
+         of competing with it for width. -->
+    <div class="min-w-0">
+      <div
+        class="text-status-failed font-medium break-words whitespace-pre-line"
+        data-testid="compaction-turn-label"
+      >
+        {label}
+      </div>
+      {#if counts !== undefined}
+        <div class="text-muted" data-testid="compaction-turn-counts">{counts}</div>
+      {/if}
+    </div>
+  {:else}
+    <span class="text-fg shrink-0 font-medium" data-testid="compaction-turn-label">{label}</span>
+    {#if counts !== undefined}
+      <span class="text-muted min-w-0 truncate" data-testid="compaction-turn-counts"
+        >· {counts}</span
+      >
+    {/if}
   {/if}
 </div>

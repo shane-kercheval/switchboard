@@ -1,6 +1,6 @@
 <script lang="ts">
   import UnifiedTranscript from "$lib/components/UnifiedTranscript.svelte";
-  import type { AgentRecord } from "$lib/types";
+  import type { AgentRecord, ConversationItem } from "$lib/types";
 
   // The transcript is `flex-1` and only overflows/scrolls inside a parent with a
   // definite height. jsdom never needed this (it has no layout); in real WebKit
@@ -9,8 +9,19 @@
   // long message reliably overflows the transcript area under test.
   // `width` constrains the mount for layout cases that only manifest in a narrow
   // container (e.g. fan-out columns / a small window); unset = full width.
-  let { projectId, agents, width }: { projectId: string; agents: AgentRecord[]; width?: number } =
-    $props();
+  // `overlay` is what reopening a project loads from its journal: saved failures
+  // and cancellations.
+  let {
+    projectId,
+    agents,
+    width,
+    overlay,
+  }: {
+    projectId: string;
+    agents: AgentRecord[];
+    width?: number;
+    overlay?: ConversationItem[];
+  } = $props();
 </script>
 
 <div
@@ -18,5 +29,5 @@
     ? ` width: ${width}px;`
     : ''}"
 >
-  <UnifiedTranscript {projectId} {agents} />
+  <UnifiedTranscript {projectId} {agents} {overlay} />
 </div>

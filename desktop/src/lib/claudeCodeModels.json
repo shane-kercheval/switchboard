@@ -9,12 +9,12 @@
     {
       "value": "opus",
       "label": "Opus",
-      "target": "claude-opus-5-5"
+      "target": "claude-opus-5-6"
     },
     {
       "value": "sonnet",
       "label": "Sonnet",
-      "target": "claude-sonnet-5-5"
+      "target": "claude-sonnet-5-6"
     },
     {
       "value": "haiku",
@@ -37,6 +37,11 @@
     {
       "value": "claude-fable-5",
       "label": "Fable 5",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "value": "claude-opus-5-6",
+      "label": "Opus 5.6",
       "efforts": ["low", "medium", "high", "xhigh", "max"]
     },
     {
@@ -63,6 +68,11 @@
       "value": "claude-opus-4-6",
       "label": "Opus 4.6",
       "efforts": ["low", "medium", "high", "max"]
+    },
+    {
+      "value": "claude-sonnet-5-6",
+      "label": "Sonnet 5.6",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
     },
     {
       "value": "claude-sonnet-5-5",

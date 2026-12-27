@@ -473,20 +473,23 @@ impl ParserState {
 ///
 /// **Probed @ 2.1.241 with Switchboard's exact `-p` flags** (`claude-fable-5-1`
 /// added @ 2.1.257, `claude-opus-5-5` @ 2.1.280, `claude-sonnet-5-5` @ 2.1.284,
-/// `claude-haiku-5-5` @ 2.1.296 and `claude-fable-5-2` @ 2.1.321, each when its
-/// alias moved to it) — the requested level is written back verbatim for
-/// exactly these eight:
+/// `claude-haiku-5-5` @ 2.1.296, `claude-fable-5-2` @ 2.1.321, and
+/// `claude-opus-5-6` and `claude-sonnet-5-6` @ 2.1.358, each when its alias
+/// moved to it) — the requested level is written back verbatim for exactly
+/// these ten:
 ///
 /// | id | `--effort` sent | recorded |
 /// |---|---|---|
 /// | `claude-opus-5` | `high` | `"high"` |
-/// | `claude-opus-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with thinking disabled — no clamp) |
+/// | `claude-opus-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
+/// | `claude-opus-5-6` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
 /// | `claude-sonnet-5` | `max` / `low` | `"max"` / `"low"` |
-/// | `claude-sonnet-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with thinking disabled — no clamp) |
+/// | `claude-sonnet-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
+/// | `claude-sonnet-5-6` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
 /// | `claude-fable-5` | `low` | `"low"` (upper bound on disk unprobed; full-id pinning only) |
 /// | `claude-fable-5-1` | `low` / `max` | `"low"` / `"max"` (full-id pinning only since 2.1.321) |
 /// | `claude-fable-5-2` | `low` / `max` | `"low"` / `"max"` (`max` is the live loop's standing check) |
-/// | `claude-haiku-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with thinking disabled — no clamp) |
+/// | `claude-haiku-5-5` | `low` / `max` | `"low"` / `"max"` (`max` recorded even with a thinking-disable setting, which the model ignores) |
 /// | `claude-haiku-4-5-20251001` | `max` / `low` | *no key written* |
 ///
 /// Every other id — older, newer, or third-party — is **withheld because it is
@@ -501,11 +504,13 @@ impl ParserState {
 /// live-vs-disk mismatch — which is the signal to probe the new id and add it.
 /// See the "Model catalog" step in `harness-update-review.md`.
 fn model_records_effort(model: &str) -> bool {
-    const EFFORT_RECORDING_MODELS: [&str; 8] = [
+    const EFFORT_RECORDING_MODELS: [&str; 10] = [
         "claude-opus-5",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-fable-5-1",
         "claude-fable-5-2",
@@ -1918,8 +1923,10 @@ mod tests {
         for model in [
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-fable-5-2",

@@ -24,6 +24,7 @@ use crate::commands::{create_project_impl, set_agent_session_locator_impl};
 use crate::error::AppError;
 use crate::state::{ActiveRun, AppState, RunSnapshot, lock};
 
+use super::change::{SelectionChange, SelectionChanges};
 use super::desktop_sync::{DesktopSync, Hearing, ReadyReport, SyncFork, WindowSync};
 
 /// One scripted turn.
@@ -493,6 +494,22 @@ impl EventEmitter for TestWindow {
     }
 }
 
+/// The usage a turn's end reports: tokens after the turn, and the window when
+/// the harness named one.
+pub fn turn_usage(after: u64, window: Option<u32>) -> TurnUsage {
+    TurnUsage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_input_tokens: None,
+        cache_creation_input_tokens: None,
+        context_input_tokens: None,
+        context_tokens_after_turn: Some(after),
+        reasoning_output_tokens: None,
+        context_window: window,
+        total_cost_usd: None,
+    }
+}
+
 /// A store root and an `AppState` over it. `restart` builds a fresh state
 /// over the same store, which is how a test starts from "a project the window
 /// has not opened": the project exists on disk and nothing in memory knows it.
@@ -736,6 +753,20 @@ impl TestEnv {
         )
         .unwrap()
         .id
+    }
+
+    /// Put a Claude agent on Sonnet and on Auto, whose limit the tables hold.
+    pub fn put_on_sonnet_auto(&self, agent_id: AgentId) {
+        crate::commands::change_agent_selection_impl(
+            &self.state,
+            agent_id,
+            &SelectionChanges {
+                model: SelectionChange::set("sonnet"),
+                compaction_limit: SelectionChange::set("auto"),
+                ..SelectionChanges::default()
+            },
+        )
+        .unwrap();
     }
 
     /// Point the agent at a new Claude session and return its file's path,

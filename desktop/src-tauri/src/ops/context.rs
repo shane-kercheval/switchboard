@@ -1,15 +1,19 @@
-//! Each agent's context fullness for callers that are not the window: the
-//! figures of its newest finished turn, or of a newer compaction, as the
-//! sidebar's context bar shows them.
+//! Each agent's context fullness for callers that are not the window: what its
+//! newest finished turn, or a newer compaction, reported, and the figures the
+//! sidebar's context bar shows for it.
 //!
-//! **One rule, copied from the sidebar** (`contextOccupancy` in
-//! `Sidebar.svelte`): the newest finished turn with a usage record, whatever
-//! its status, superseded by a newer compaction's compacted size (with the
-//! compaction's own window, or the superseded turn's when it has none). The
-//! figures are `None` when that turn's are missing or impossible (used above
-//! the window), with no fall back to an older turn, exactly when the sidebar
-//! hides its bar. Both copies run the cases in
-//! `desktop/tests/fixtures/context-occupancy.json`.
+//! **One rule, copied from the window**
+//! (`desktop/src/lib/contextOccupancy.ts`): the newest finished turn with a
+//! usage record, whatever its status, superseded by a newer compaction's
+//! compacted size (with the compaction's own window, or the superseded turn's
+//! when it has none). The figures are `None` when that turn's are missing or
+//! impossible (used above the window), with no fall back to an older turn.
+//! They divide by the window and by the agent's compaction limit, which
+//! depends on the agent's record, so the store keeps only what was reported
+//! and a reader passes the record ([`ContextReading::figures`]). The sidebar
+//! hides its bar when there are no figures, and also when the size is above
+//! the limit, which a caller here receives as a share above 1. Both copies run
+//! the cases in `desktop/tests/fixtures/context-occupancy.json`.
 //!
 //! **Two sources, one store point each.** Live figures come from every
 //! `turn_end` the ledger's emitter decorator sees, for every turn whatever its
@@ -39,7 +43,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use switchboard_core::AgentId;
+use switchboard_core::{AgentId, AgentRecord, HarnessKind};
+use switchboard_harness::model_list::{effective_compaction_limit, for_harness};
 use switchboard_harness::{
     CompactedContext, LoadedTranscript, NormalizedEvent, SystemMarker, Turn, TurnStatus, TurnUsage,
 };
@@ -53,12 +58,67 @@ use crate::state::lock;
 /// to spare, and stays well inside every client's shortest call limit.
 pub const CONTEXT_READ_WAIT: Duration = Duration::from_secs(5);
 
-/// An agent's context fullness: tokens in use, the window, and the share.
+/// An agent's context fullness: tokens in use, and the share of the context
+/// window and of the agent's compaction limit they take.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ContextFigures {
     pub used_tokens: u64,
     pub window_tokens: u32,
-    pub fraction: f64,
+    pub window_fraction: f64,
+    pub compaction_limit_tokens: u32,
+    /// Above 1 when the conversation is larger than the limit, as it can be
+    /// after a switch to a model with a smaller one.
+    pub compaction_limit_fraction: f64,
+}
+
+/// What an agent's newest usage-bearing turn or compaction reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextReading {
+    /// The conversation's current size. Known without a window for a reopened
+    /// Claude conversation whose saved window is of another turn.
+    pub used_tokens: Option<u64>,
+    /// The context window the harness ran with.
+    pub window_tokens: Option<u32>,
+}
+
+impl ContextReading {
+    /// The figures for `agent` as its model and limit are now, not as they were
+    /// for the turn.
+    #[must_use]
+    pub fn figures(self, agent: &AgentRecord) -> Option<ContextFigures> {
+        let window = self.window_tokens.filter(|w| *w != 0)?;
+        let used = self.used_tokens?;
+        if used > u64::from(window) {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)] // Token counts are far below 2^53.
+        let share_of = |tokens: u32| used as f64 / f64::from(tokens);
+        let limit = compaction_limit_tokens(agent, window);
+        Some(ContextFigures {
+            used_tokens: used,
+            window_tokens: window,
+            window_fraction: share_of(window),
+            compaction_limit_tokens: limit,
+            compaction_limit_fraction: share_of(limit),
+        })
+    }
+}
+
+/// The limit an agent's gauge divides by, given the window its harness last
+/// reported. Codex's limit is that window. A listed Claude model takes its
+/// limit from the tables, because the window is that of the model the last
+/// turn ran on; on any other Claude model the window stands in for `auto`,
+/// which has no known number, and caps a size.
+fn compaction_limit_tokens(agent: &AgentRecord, window: u32) -> u32 {
+    let (HarnessKind::ClaudeCode, Some(list)) = (agent.harness, for_harness(agent.harness)) else {
+        return window;
+    };
+    let model = agent.model.as_deref();
+    let limit = effective_compaction_limit(agent.harness, model, agent.compaction_limit.as_deref())
+        .and_then(|effective| list.compaction_limit_tokens(effective, model))
+        .unwrap_or(window);
+    let listed = list.auto_compaction_limit(model).is_some();
+    if listed { limit } else { limit.min(window) }
 }
 
 /// What the store knows about an agent.
@@ -67,36 +127,18 @@ pub enum ContextState {
     /// Nothing has reported for the agent since launch and no read has
     /// finished.
     Unknown,
-    /// The newest figures, or `None` when the newest usage-bearing turn has no
-    /// usable figures (or the file holds no turn with usage).
-    Known(Option<ContextFigures>),
+    /// The newest reading, or `None` when the file holds no turn with usage or
+    /// could not be read.
+    Known(Option<ContextReading>),
 }
 
 /// The newest usage-bearing turn or compaction for an agent.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fact {
     at: DateTime<Utc>,
-    used: Option<u64>,
-    window: Option<u32>,
+    reading: ContextReading,
     /// From the live event stream rather than a file; wins a tie on `at`.
     live: bool,
-}
-
-impl Fact {
-    fn figures(self) -> Option<ContextFigures> {
-        let window = self.window.filter(|w| *w != 0)?;
-        let used = self.used?;
-        if used > u64::from(window) {
-            return None;
-        }
-        #[allow(clippy::cast_precision_loss)] // Token counts are far below 2^53.
-        let fraction = used as f64 / f64::from(window);
-        Some(ContextFigures {
-            used_tokens: used,
-            window_tokens: window,
-            fraction,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,7 +199,7 @@ impl ContextStore {
     pub fn lookup(&self, agent_id: AgentId) -> ContextState {
         match lock(&self.agents).get(&agent_id).map(|a| a.known) {
             None | Some(Known::Unknown) => ContextState::Unknown,
-            Some(Known::Settled(fact)) => ContextState::Known(fact.and_then(Fact::figures)),
+            Some(Known::Settled(fact)) => ContextState::Known(fact.map(|fact| fact.reading)),
         }
     }
 
@@ -190,8 +232,10 @@ impl ContextStore {
         entry.generation += 1;
         entry.known = Known::Settled(Some(Fact {
             at,
-            used: usage.context_tokens_after_turn,
-            window: usage.context_window,
+            reading: ContextReading {
+                used_tokens: usage.context_tokens_after_turn,
+                window_tokens: usage.context_window,
+            },
             live: true,
         }));
     }
@@ -332,16 +376,20 @@ fn fact_from_transcript(transcript: &LoadedTranscript) -> Option<Fact> {
     match (latest_turn, compacted) {
         (turn, Some((at, context))) if turn.is_none_or(|(turn_at, _)| at > turn_at) => Some(Fact {
             at,
-            used: Some(context.tokens),
-            window: context
-                .window
-                .or_else(|| turn.and_then(|(_, usage)| usage.context_window)),
+            reading: ContextReading {
+                used_tokens: Some(context.tokens),
+                window_tokens: context
+                    .window
+                    .or_else(|| turn.and_then(|(_, usage)| usage.context_window)),
+            },
             live: false,
         }),
         (Some((at, usage)), _) => Some(Fact {
             at,
-            used: usage.context_tokens_after_turn,
-            window: usage.context_window,
+            reading: ContextReading {
+                used_tokens: usage.context_tokens_after_turn,
+                window_tokens: usage.context_window,
+            },
             live: false,
         }),
         (None, _) => None,
@@ -453,23 +501,32 @@ mod tests {
         }
     }
 
-    fn expected(case: &Value) -> Option<ContextFigures> {
-        case["expected"].as_object().map(|e| ContextFigures {
-            used_tokens: e["used_tokens"].as_u64().unwrap(),
-            window_tokens: u32::try_from(e["window_tokens"].as_u64().unwrap()).unwrap(),
-            fraction: e["fraction"].as_f64().unwrap(),
-        })
+    /// A record on the given harness, model and compaction limit.
+    fn record(selection: &Value) -> AgentRecord {
+        let mut record = json!({
+            "id": Uuid::now_v7(), "project_id": Uuid::now_v7(), "name": "a",
+            "session_locator": null, "effort": null, "model_choices": [], "effort_choices": [],
+            "created_at": "2026-10-13T10:00:00Z",
+        });
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(selection.as_object().unwrap().clone());
+        serde_json::from_value(record).unwrap()
     }
 
     #[test]
     fn the_sidebars_cases_hold_for_the_disk_rule() {
         let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
         let cases = fixture["cases"].as_array().unwrap();
-        assert!(cases.len() >= 16, "the fixture holds the cases");
+        assert!(cases.len() >= 26, "the fixture holds the cases");
         for case in cases {
-            let agent_id = Uuid::now_v7();
-            let found = fact_from_transcript(&transcript(case, agent_id)).and_then(Fact::figures);
-            assert_eq!(found, expected(case), "{}", case["name"]);
+            let agent = record(&case["agent"]);
+            let found = fact_from_transcript(&transcript(case, agent.id)).map(|fact| fact.reading);
+            let size = found.and_then(|reading| reading.used_tokens);
+            assert_eq!(json!(size), case["size"], "{}", case["name"]);
+            let figures = found.and_then(|reading| reading.figures(&agent));
+            assert_eq!(json!(figures), case["expected"], "{}", case["name"]);
         }
     }
 
@@ -492,12 +549,10 @@ mod tests {
         })
     }
 
-    #[allow(clippy::cast_precision_loss)] // Test figures are small.
-    fn figures(used: u64, window: u32) -> ContextFigures {
-        ContextFigures {
-            used_tokens: used,
-            window_tokens: window,
-            fraction: used as f64 / f64::from(window),
+    fn reading(used: u64, window: u32) -> ContextReading {
+        ContextReading {
+            used_tokens: Some(used),
+            window_tokens: Some(window),
         }
     }
 
@@ -514,7 +569,7 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(120_000, 200_000)))
+            ContextState::Known(Some(reading(120_000, 200_000)))
         );
         // A completed compaction is a turn whose figures are the compacted size.
         store.observe(
@@ -523,13 +578,13 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(18_000, 200_000)))
+            ContextState::Known(Some(reading(18_000, 200_000)))
         );
         // A turn without a usage record changes nothing.
         store.observe(&channel, &turn_end("2026-10-13T10:06:00Z", None));
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(18_000, 200_000)))
+            ContextState::Known(Some(reading(18_000, 200_000)))
         );
         // Other channels and other events are not facts.
         store.observe(
@@ -542,17 +597,22 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(18_000, 200_000)))
+            ContextState::Known(Some(reading(18_000, 200_000)))
         );
     }
 
     #[test]
-    fn a_live_fact_without_usable_figures_reads_as_none_with_no_fall_back() {
+    fn a_live_fact_without_a_window_keeps_its_size_and_has_no_figures_with_no_fall_back() {
         let store = ContextStore::new();
         let agent_id = Uuid::now_v7();
         store.note_live(agent_id, Utc::now(), &usage(Some(100), Some(200)));
-        store.note_live(agent_id, Utc::now(), &usage(Some(100), None));
-        assert_eq!(store.lookup(agent_id), ContextState::Known(None));
+        store.note_live(agent_id, Utc::now(), &usage(Some(150), None));
+        let ContextState::Known(Some(held)) = store.lookup(agent_id) else {
+            panic!("the store holds the newest turn's reading");
+        };
+        assert_eq!(held.used_tokens, Some(150));
+        let agent = record(&json!({ "harness": "claude_code", "model": "sonnet" }));
+        assert_eq!(held.figures(&agent), None);
     }
 
     fn file_with(at: &str, used: u64, window: u32) -> LoadedTranscript {
@@ -582,7 +642,7 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(500, 1000)))
+            ContextState::Known(Some(reading(500, 1000)))
         );
 
         // Captured after it, but older than the live fact: dropped.
@@ -600,7 +660,7 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(500, 1000)))
+            ContextState::Known(Some(reading(500, 1000)))
         );
 
         // Newer than the live fact (a turn run in a terminal): taken.
@@ -611,7 +671,7 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(700, 1000)))
+            ContextState::Known(Some(reading(700, 1000)))
         );
         // A later disk fact at the same instant replaces a disk fact.
         store.record_from_transcript(
@@ -621,13 +681,13 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(750, 1000)))
+            ContextState::Known(Some(reading(750, 1000)))
         );
         // A file with nothing in it cannot clear figures.
         store.record_from_transcript(agent_id, generation, &LoadedTranscript::default());
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(750, 1000)))
+            ContextState::Known(Some(reading(750, 1000)))
         );
     }
 
@@ -650,7 +710,7 @@ mod tests {
         store.record_read_failed(third, generation);
         assert_eq!(
             store.lookup(third),
-            ContextState::Known(Some(figures(10, 100)))
+            ContextState::Known(Some(reading(10, 100)))
         );
     }
 
@@ -684,7 +744,7 @@ mod tests {
         joined.wait_for(|done| *done).await.unwrap();
         assert_eq!(
             store.lookup(a),
-            ContextState::Known(Some(figures(100, 1000)))
+            ContextState::Known(Some(reading(100, 1000)))
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
@@ -696,7 +756,7 @@ mod tests {
         second.wait_for(|done| *done).await.unwrap();
         assert_eq!(
             store.lookup(b),
-            ContextState::Known(Some(figures(100, 1000)))
+            ContextState::Known(Some(reading(100, 1000)))
         );
     }
 
@@ -723,7 +783,7 @@ mod tests {
         done.wait_for(|done| *done).await.unwrap();
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(18, 1000)))
+            ContextState::Known(Some(reading(18, 1000)))
         );
     }
 
@@ -755,7 +815,7 @@ mod tests {
         );
         assert_eq!(
             store.lookup(agent_id),
-            ContextState::Known(Some(figures(100, 1000)))
+            ContextState::Known(Some(reading(100, 1000)))
         );
 
         let other = Uuid::now_v7();

@@ -347,9 +347,12 @@ tools! {
     ListAgents = "list_agents" (ProjectArgs) [Read, Look]
         "A project's agents: id, name, harness, model, effort, the quick-choice lists of models \
          and efforts, busy, and context. busy is an observation: the user or a workflow can occupy \
-         an idle agent before your next send. context is the agent's context fullness \
-         ({used_tokens, window_tokens, fraction}) after its newest finished turn, or after a newer \
-         compaction, the same figure Switchboard's sidebar shows; null when nothing has reported \
+         an idle agent before your next send. context is how full the agent's context is after \
+         its newest finished turn, or after a newer compaction: {used_tokens, window_tokens, \
+         window_fraction, compaction_limit_tokens, compaction_limit_fraction}. window_fraction is \
+         the share of the model's context window in use. compaction_limit_fraction is the share of \
+         the agent's compaction limit in use, the figure Switchboard's sidebar shows and the one \
+         to use for deciding when to compact the agent. context is null when nothing has reported \
          it or the harness reports no window (Antigravity). It is the latest Switchboard observed: \
          a turn the agent ran outside Switchboard (continued in a terminal) shows after \
          Switchboard's next turn for it or the window's next reread. context_pending is true \

@@ -2845,6 +2845,160 @@ describe("compact context action", () => {
   });
 });
 
+describe("the context gauge and the compaction limit", () => {
+  /// Show `agent` after a turn that left `used` tokens in a `window` its harness
+  /// reported.
+  async function renderAfterTurn(agent: AgentRecord, used: number, window: number) {
+    const state = await loadState();
+    await state.registerAgent(agent);
+    state.transcripts[agent.id] = [
+      {
+        role: "agent",
+        turn_id: "turn-1",
+        agent_id: agent.id,
+        started_at: "2026-05-16T00:00:00Z",
+        ended_at: "2026-05-16T00:00:01Z",
+        status: "complete",
+        items: [],
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          context_tokens_after_turn: used,
+          context_window: window,
+        },
+      },
+    ];
+    return render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+  }
+
+  const SONNET: AgentRecord = { ...CLAUDE_AGENT, model: "claude-sonnet-5-6" };
+  const UNLISTED: AgentRecord = { ...CLAUDE_AGENT, model: "claude-unlisted" };
+  const SOL: AgentRecord = { ...CODEX_AGENT, model: "gpt-6.2-sol" };
+
+  async function gaugeTooltip(): Promise<string | undefined> {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await fireEvent.pointerEnter(screen.getByTestId("agent-context-meter"));
+      await vi.advanceTimersByTimeAsync(1100);
+      return screen.getByTestId("tooltip-content").textContent?.trim();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it.each<[string, AgentRecord, number, string, string]>([
+    [
+      "Claude on Auto",
+      { ...SONNET, compaction_limit: "auto" },
+      1_000_000,
+      "350k / 400k 88%",
+      "350k tokens in the conversation, of a 400K compaction limit",
+    ],
+    [
+      "Claude on 1M",
+      { ...SONNET, compaction_limit: "1m" },
+      1_000_000,
+      "350k / 1M 35%",
+      "350k tokens in the conversation, of a 1M compaction limit",
+    ],
+    [
+      "Claude on Auto, on a model with no known limit",
+      { ...UNLISTED, compaction_limit: "auto" },
+      1_000_000,
+      "350k / 1M 35%",
+      "350k tokens in the conversation, of a 1M context window",
+    ],
+    [
+      "Claude on Auto with no model set",
+      { ...CLAUDE_AGENT, compaction_limit: "auto" },
+      1_000_000,
+      "350k / 1M 35%",
+      "350k tokens in the conversation, of a 1M context window",
+    ],
+    [
+      "Claude on a size larger than the window of a model with no known limit",
+      { ...UNLISTED, compaction_limit: "1m" },
+      500_000,
+      "350k / 500k 70%",
+      "350k tokens in the conversation, of a 500K context window",
+    ],
+    [
+      "Codex, by the window of its last turn and not its new setting",
+      { ...SOL, compaction_limit: "828k" },
+      475_000,
+      "350k / 475k 74%",
+      "350k tokens in the conversation, of a 475K compaction limit",
+    ],
+    [
+      "Codex on 828K",
+      { ...SOL, compaction_limit: "828k" },
+      828_400,
+      "350k / 828k 42%",
+      "350k tokens in the conversation, of an 828K compaction limit",
+    ],
+  ])("reads for %s", async (_name, agent, window, reading, tooltip) => {
+    await renderAfterTurn(agent, 350_000, window);
+    expect(screen.getByTestId("agent-context-bar")).toHaveTextContent(`Context ${reading}`);
+    expect(await gaugeTooltip()).toBe(tooltip);
+  });
+
+  it.each([
+    [8_000, "of an 8K compaction limit"],
+    [11_000, "of an 11K compaction limit"],
+    [18_000, "of an 18K compaction limit"],
+    [110_000, "of a 110K compaction limit"],
+  ])("names a window of %i tokens with the right article", async (window, ending) => {
+    await renderAfterTurn(SOL, 5_000, window);
+    expect(await gaugeTooltip()).toBe(`5k tokens in the conversation, ${ending}`);
+  });
+
+  it("follows a change of limit and of model with no new turn", async () => {
+    const agent: AgentRecord = { ...SONNET, compaction_limit: "1m" };
+    const { rerender } = await renderAfterTurn(agent, 150_000, 1_000_000);
+    const bar = screen.getByTestId("agent-context-bar");
+    expect(bar).toHaveTextContent("150k / 1M 15%");
+
+    await rerender({
+      projectId: PROJECT_ID,
+      agents: [{ ...agent, compaction_limit: "auto" }],
+    });
+    expect(bar).toHaveTextContent("150k / 400k 38%");
+
+    await rerender({
+      projectId: PROJECT_ID,
+      agents: [{ ...agent, model: "claude-sonnet-4-6" }],
+    });
+    expect(bar).toHaveTextContent("150k / 200k 75%");
+  });
+
+  it("is hidden while the conversation is larger than the limit, and the menu keeps its actions", async () => {
+    await renderAfterTurn({ ...SONNET, compaction_limit: "auto" }, 450_000, 1_000_000);
+    expect(screen.getByTestId("sidebar-agent")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-context-bar")).toBeNull();
+
+    await openAgentActions();
+    expect(await screen.findByTestId("agent-action-compact")).toHaveTextContent("Compact context");
+    expect(screen.getByTestId("agent-action-context-breakdown")).toHaveTextContent(
+      "Context breakdown",
+    );
+  });
+
+  it("takes no keyboard focus", async () => {
+    await renderAfterTurn(SONNET, 350_000, 1_000_000);
+    expect(screen.getByTestId("agent-context-meter")).not.toHaveAttribute("tabindex");
+  });
+
+  it("collapses the card when it is clicked", async () => {
+    await expandCard(SONNET.id);
+    await renderAfterTurn(SONNET, 350_000, 1_000_000);
+    expect(screen.getByTestId("sidebar-agent")).toHaveAttribute("data-collapsed", "false");
+
+    await fireEvent.click(within(screen.getByTestId("agent-context-meter")).getByText("Context"));
+
+    expect(screen.getByTestId("sidebar-agent")).toHaveAttribute("data-collapsed", "true");
+  });
+});
+
 describe("history Retry", () => {
   async function failedHistory(): Promise<void> {
     const state = await loadState();

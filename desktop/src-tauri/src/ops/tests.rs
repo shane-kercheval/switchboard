@@ -7640,13 +7640,30 @@ async fn a_workflow_step_naming_an_agent_created_after_the_window_answered_is_re
 
 // --- context fullness ------------------------------------------------------------
 
+/// The figures of a Claude agent with no model set, whose limit is the window
+/// when that is no larger than its saved 1M.
 #[allow(clippy::cast_precision_loss)] // Test figures are small.
 fn context_figures(used: u64, window: u32) -> super::context::ContextFigures {
+    let fraction = used as f64 / f64::from(window);
     super::context::ContextFigures {
         used_tokens: used,
         window_tokens: window,
-        fraction: used as f64 / f64::from(window),
+        window_fraction: fraction,
+        compaction_limit_tokens: window,
+        compaction_limit_fraction: fraction,
     }
+}
+
+/// `context` as a caller reads it for a Sonnet agent on Auto whose turn ended
+/// at 350,000 tokens in a 1M window.
+fn sonnet_on_auto_context() -> serde_json::Value {
+    serde_json::json!({
+        "used_tokens": 350_000,
+        "window_tokens": 1_000_000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 400_000,
+        "compaction_limit_fraction": 0.875,
+    })
 }
 
 /// A seeded Claude turn's figures: the parser's after-turn count for the
@@ -7710,6 +7727,124 @@ async fn list_agents_reports_the_context_a_live_turn_ended_with() {
     .unwrap();
     assert_eq!(listed[0].context, Some(context_figures(1_200, 200_000)));
     assert!(!listed[0].context_pending);
+}
+
+#[tokio::test]
+async fn list_agents_measures_the_context_against_the_limit_the_agent_has_now() {
+    let mut env =
+        TestEnv::with_scripts(vec![Script::reply("ack").with_context(350_000, 1_000_000)]);
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agent_id], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    let cancel = CancellationToken::new();
+    let home = env.home();
+
+    let listed = list_agents(&env.state, project_id, &home, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].context, Some(context_figures(350_000, 1_000_000)));
+
+    // No turn has run since: only the agent's record changed.
+    env.put_on_sonnet_auto(agent_id);
+    let listed = list_agents(&env.state, project_id, &home, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(listed[0])["context"],
+        sonnet_on_auto_context()
+    );
+}
+
+#[tokio::test]
+async fn a_finished_reply_carries_the_context_of_an_agent_in_a_project_that_is_not_loaded() {
+    let mut env =
+        TestEnv::with_scripts(vec![Script::reply("ack").with_context(350_000, 1_000_000)]);
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    env.put_on_sonnet_auto(agent_id);
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agent_id], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    unload(&env, project_id);
+    lock(&env.state.agents_by_id).clear();
+
+    let latest = read_latest_reply(&env.state, project_id, agent_id, &env.home())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(latest)["context"],
+        sonnet_on_auto_context()
+    );
+    let waited = wait_done(&env, project_id, receipt.send_id).await;
+    assert_eq!(
+        serde_json::json!(waited)["recipients"][0]["context"],
+        sonnet_on_auto_context()
+    );
+    let any = wait_any_send(
+        &env.state,
+        project_id,
+        vec![receipt.send_id],
+        &short(),
+        &env.home(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::json!(any)["sends"][0]["recipients"][0]["context"],
+        sonnet_on_auto_context()
+    );
+    assert!(
+        !lock(&env.state.projects).contains_key(&project_id),
+        "the project was read without being loaded"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_wait_leaves_out_the_context_of_a_recipient_removed_since() {
+    let mut env = TestEnv::with_scripts(vec![
+        Script::reply("ack").with_context(1_200, 200_000),
+        Script::reply("ack").with_context(1_200, 200_000),
+    ]);
+    let project_id = env.project("p");
+    let (kept, removed) = (
+        env.agent(project_id, "kept"),
+        env.agent(project_id, "removed"),
+    );
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![kept, removed], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    crate::commands::remove_agent_impl(&env.state, removed)
+        .await
+        .unwrap();
+
+    let reply = wait_done(&env, project_id, receipt.send_id).await;
+
+    let recipient = |id: AgentId| {
+        let found = reply.recipients.iter().find(|r| r.agent_id == id).unwrap();
+        (found.status, found.context)
+    };
+    assert_eq!(
+        recipient(kept),
+        (SendStatus::Completed, Some(context_figures(1_200, 200_000)))
+    );
+    assert_eq!(recipient(removed), (SendStatus::Completed, None));
 }
 
 #[tokio::test]
@@ -7832,7 +7967,36 @@ async fn read_latest_reply_records_the_figures_it_parsed() {
         .unwrap();
     assert_eq!(
         env.state.context.lookup(agent_id),
-        super::context::ContextState::Known(Some(context_figures(SEEDED_AFTER_TURN, 200_000)))
+        super::context::ContextState::Known(Some(super::context::ContextReading {
+            used_tokens: Some(SEEDED_AFTER_TURN),
+            window_tokens: Some(200_000),
+        }))
+    );
+}
+
+#[tokio::test]
+async fn read_latest_reply_measures_the_context_against_the_limit_the_agent_has_after_its_read() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let at = Utc::now() - chrono::Duration::hours(1);
+    env.seed_claude_turns(project_id, agent_id, &[("one", "answer", "a1", at)]);
+    save_window_for(&env, project_id, agent_id, "a1", 1_000_000);
+    let reading = env.seam(TestSeam::JournalRead);
+    let call = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move { read_latest_reply(&state, project_id, agent_id, &home).await }
+    });
+    within(STEP_WITHIN, "the read began", reading.entered.notified()).await;
+    env.clear_seam(TestSeam::JournalRead);
+
+    env.put_on_sonnet_auto(agent_id);
+    reading.release.notify_one();
+
+    let context = call.await.unwrap().unwrap().context.unwrap();
+    assert_eq!(
+        (context.window_tokens, context.compaction_limit_tokens),
+        (1_000_000, 400_000)
     );
 }
 
@@ -7872,6 +8036,42 @@ async fn list_agents_reports_pending_context_when_a_read_outlasts_its_wait() {
         super::context::ContextState::Known(None),
         "the read finished on its own"
     );
+}
+
+/// The listing's wait for a session file can outlast a change of the agent's
+/// model or limit, so the record it started with is out of date by the time it
+/// answers.
+#[tokio::test(start_paused = true)]
+async fn list_agents_answers_with_the_record_as_it_is_after_its_context_wait() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let gate = Arc::new(Notify::new());
+    let _reading = env.state.context.ensure_reading(agent_id, {
+        let gate = Arc::clone(&gate);
+        async move {
+            gate.notified().await;
+            Ok(switchboard_harness::LoadedTranscript::default())
+        }
+    });
+    let call = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move { list_agents(&state, project_id, &home, &CancellationToken::new()).await }
+    });
+    // One virtual second in: the call is inside its five-second wait.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    env.state.context.note_live(
+        agent_id,
+        Utc::now(),
+        &super::test_support::turn_usage(350_000, Some(1_000_000)),
+    );
+    env.put_on_sonnet_auto(agent_id);
+    gate.notify_one();
+
+    let listed = serde_json::json!(call.await.unwrap().unwrap());
+
+    assert_eq!(listed[0]["context"], sonnet_on_auto_context());
+    assert_eq!(listed[0]["model"], "sonnet");
 }
 
 #[tokio::test(start_paused = true)]

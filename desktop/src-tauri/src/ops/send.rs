@@ -1341,7 +1341,7 @@ pub async fn wait_send(
 ) -> Result<WaitSendReply, AppError> {
     let mut reply = wait_send_unreported(state, project_id, send_id, budget, home_dir).await?;
     reply.capped_to_seconds = budget.capped_to_seconds();
-    add_context(state, &mut reply);
+    add_context(state, project_id, &mut reply);
     if reply.done {
         reply.usage = Some(stored_usage(state));
     }
@@ -1688,7 +1688,7 @@ pub async fn wait_any_send(
             |(&send_id, watched)| async move {
                 let mut reply =
                     watched_reply(state, project_id, send_id, watched, budget, home_dir).await?;
-                add_context(state, &mut reply);
+                add_context(state, project_id, &mut reply);
                 Ok::<_, AppError>(reply)
             },
         ))
@@ -1895,14 +1895,25 @@ fn unfinished_reply(send_id: SendId) -> WaitSendReply {
 }
 
 /// A done send's completed recipients carry their agent's context after the
-/// turn, for deciding whether to compact before the next step.
-fn add_context(state: &AppState, reply: &mut WaitSendReply) {
+/// turn, for deciding whether to compact before the next step. An agent removed
+/// since has no record to read a compaction limit from, so it carries none.
+fn add_context(state: &AppState, project_id: ProjectId, reply: &mut WaitSendReply) {
     if !reply.done {
         return;
     }
+    let roster = match list_project_agents_readonly_impl(state, project_id) {
+        Ok(roster) => roster,
+        Err(error) => {
+            tracing::warn!(%project_id, %error, "finished wait answered without its agents' context");
+            return;
+        }
+    };
     for recipient in &mut reply.recipients {
         if recipient.status == SendStatus::Completed {
-            recipient.context = super::read::known_context(state, recipient.agent_id);
+            recipient.context = roster
+                .iter()
+                .find(|agent| agent.id == recipient.agent_id)
+                .and_then(|agent| super::read::known_context(state, agent));
         }
     }
 }

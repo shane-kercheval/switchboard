@@ -70,6 +70,7 @@
   import { cn, formatDuration, formatTokens, isIsoTimestampAfter } from "$lib/utils";
   import {
     contextOccupancy as occupancyFrom,
+    contextReading,
     type CompactedReading,
     type ContextOccupancy,
   } from "$lib/contextOccupancy";
@@ -1002,10 +1003,26 @@
     if (compactAllArmed && compactibleAgentIds.length === 0) disarmCompactAll();
   });
 
-  /// The context bar's figure for one agent: the rule lives in
-  /// `$lib/contextOccupancy`, shared with agent access's copy.
-  function contextOccupancy(agentId: AgentId): ContextOccupancy | undefined {
-    return occupancyFrom(transcripts[agentId] ?? [], latestCompactedContexts.get(agentId));
+  /// The context bar's figures for one agent, or `undefined` when the card shows
+  /// no bar: the rule lives in `$lib/contextOccupancy`, shared with agent
+  /// access's copy, which also reports a conversation larger than its limit.
+  function contextOccupancy(agent: AgentRecord): ContextOccupancy | undefined {
+    const reading = contextReading(
+      transcripts[agent.id] ?? [],
+      latestCompactedContexts.get(agent.id),
+    );
+    const occupancy = occupancyFrom(reading, agent);
+    return occupancy !== undefined && occupancy.compactionLimitFraction <= 1
+      ? occupancy
+      : undefined;
+  }
+
+  function contextTooltip(context: ContextOccupancy): string {
+    const limit = formatTokens(context.compactionLimitTokens).toUpperCase();
+    // "an" before a number spoken from "eight", "eleven" or "eighteen".
+    const article = /^(?:8|1[18](?!\d))/.test(limit) ? "an" : "a";
+    const kind = context.limitIsWindow ? "context window" : "compaction limit";
+    return `${formatTokens(context.usedTokens)} tokens in the conversation, of ${article} ${limit} ${kind}`;
   }
 
   function toggleCollapsed(agentId: AgentId): void {
@@ -1380,7 +1397,7 @@
     <div class="flex flex-col gap-1.5 px-2 pt-1 pb-2" bind:this={agentListEl}>
       {#each displayAgents as agent (agent.id)}
         {@const runtime = runtimes[agent.id]}
-        {@const context = contextOccupancy(agent.id)}
+        {@const context = contextOccupancy(agent)}
         {@const agentSelection = selectionForAgent(agent)}
         {@const effortSupport = effortSupportFor(agent.harness, agent.model)}
         {@const emptySelection =
@@ -1938,14 +1955,26 @@
                      beside the meter and the longer label no longer fits — it
                      clipped by 11px at the default sidebar width, measured in
                      WebKit. Nothing is lost, since the detail beside it already
-                     reads "121.1k / 1M · 12%". Pinned by
+                     reads "121k / 1M 12%". Pinned by
                      `tests/browser/agent-context-row-fit.browser.test.ts`. -->
-              <Meter
-                label="Context"
-                value={context.fraction}
-                detail="{formatTokens(context.usedTokens)} / {formatTokens(context.windowTokens)}"
-                class="flex-1"
-              />
+              <Tooltip
+                label={contextTooltip(context)}
+                side="top"
+                delayDuration={SUPPLEMENTAL_TOOLTIP_DELAY}
+                focusable={false}
+              >
+                {#snippet trigger(props)}
+                  <div {...props} class="min-w-0 flex-1" data-testid="agent-context-meter">
+                    <Meter
+                      label="Context"
+                      value={context.compactionLimitFraction}
+                      detail="{formatTokens(context.usedTokens)} / {formatTokens(
+                        context.compactionLimitTokens,
+                      )}"
+                    />
+                  </div>
+                {/snippet}
+              </Tooltip>
               {#if supportsContextReport(agent.harness)}
                 <!-- The meter says how full; this asks for a fresh breakdown
                      and opens the result panel immediately. -->

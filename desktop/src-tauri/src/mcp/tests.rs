@@ -3812,6 +3812,15 @@ async fn a_finished_reply_carries_the_agents_context() {
         .adapter
         .push(Script::reply("done").with_context(150_000, 200_000));
     let (project_id, coder) = (t.project_id, t.coder);
+    t.env.put_on_sonnet_auto(coder);
+    // Every field, so one that was renamed cannot stay beside its new name.
+    let context = json!({
+        "used_tokens": 150_000,
+        "window_tokens": 200_000,
+        "window_fraction": 0.75,
+        "compaction_limit_tokens": 400_000,
+        "compaction_limit_fraction": 0.375,
+    });
     let sent = t
         .call(
             "send",
@@ -3825,9 +3834,10 @@ async fn a_finished_reply_carries_the_agents_context() {
         )
         .await;
     assert_eq!(done["result"]["done"], true);
-    let context = &done["result"]["recipients"][0]["context"];
-    assert_eq!(context["used_tokens"], 150_000, "{done}");
-    assert_eq!(context["window_tokens"], 200_000);
+    assert_eq!(
+        done["result"]["recipients"][0]["context"], context,
+        "{done}"
+    );
 
     let latest = t
         .call(
@@ -3835,14 +3845,72 @@ async fn a_finished_reply_carries_the_agents_context() {
             json!({ "project_id": project_id, "agent_id": coder }),
         )
         .await;
-    assert_eq!(latest["result"]["context"]["used_tokens"], 150_000);
+    assert_eq!(latest["result"]["context"], context);
     let idle = t
         .call(
             "wait_agent",
             json!({ "project_id": project_id, "agent_id": coder }),
         )
         .await;
-    assert_eq!(idle["result"]["output"]["context"]["used_tokens"], 150_000);
+    assert_eq!(idle["result"]["output"]["context"], context);
+    let agents = t
+        .call("list_agents", json!({ "project_id": project_id }))
+        .await;
+    let listed = agents["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| uuid(&agent["id"]) == coder)
+        .unwrap();
+    assert_eq!(listed["context"], context);
+}
+
+#[tokio::test]
+async fn a_conversation_over_its_limit_reports_a_share_above_1_and_one_with_no_window_reports_none()
+{
+    let mut t = Capped::start().await;
+    t.env.adapter.push(Script::reply("done"));
+    let (project_id, coder) = (t.project_id, t.coder);
+    t.env.put_on_sonnet_auto(coder);
+    let sent = t
+        .call(
+            "send",
+            json!({ "project_id": project_id, "recipients": [coder], "text": "go" }),
+        )
+        .await;
+    let wait = json!({ "project_id": project_id, "send_id": sent["result"]["send_id"], "timeout_seconds": 10 });
+    let latest = json!({ "project_id": project_id, "agent_id": coder });
+    assert_eq!(
+        t.call("wait_send", wait.clone()).await["result"]["done"],
+        true
+    );
+
+    let mut usage = crate::ops::test_support::turn_usage(450_000, Some(1_000_000));
+    t.env
+        .state
+        .context
+        .note_live(coder, chrono::Utc::now(), &usage);
+    let waited = t.call("wait_send", wait.clone()).await;
+    let read = t.call("read_latest_reply", latest.clone()).await;
+    for context in [
+        &waited["result"]["recipients"][0]["context"],
+        &read["result"]["context"],
+    ] {
+        assert_eq!(context["compaction_limit_fraction"], 1.125, "{context}");
+        assert_eq!(context["window_fraction"], 0.45, "{context}");
+    }
+
+    usage.context_window = None;
+    t.env
+        .state
+        .context
+        .note_live(coder, chrono::Utc::now(), &usage);
+    let waited = t.call("wait_send", wait).await;
+    let read = t.call("read_latest_reply", latest).await;
+    for carrier in [&waited["result"]["recipients"][0], &read["result"]] {
+        assert_eq!(carrier["status"], "completed", "{carrier}");
+        assert!(carrier.get("context").is_none(), "{carrier}");
+    }
 }
 
 const TWICE_WORKFLOW: &str = "name: twice

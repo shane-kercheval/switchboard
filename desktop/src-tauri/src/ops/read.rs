@@ -160,8 +160,9 @@ pub struct AgentListing {
     /// observation; another caller can occupy it before the next send).
     pub busy: bool,
     /// The agent's context fullness from its newest finished turn, or a newer
-    /// compaction, as the sidebar's bar shows it. `None` while unknown, when
-    /// that turn's figures are unusable, or when the harness reports no window.
+    /// compaction, against its model and compaction limit now. `None` while
+    /// unknown, when that turn's figures are unusable, or when the harness
+    /// reports no window.
     pub context: Option<ContextFigures>,
     /// The agent's session file is still being read for `context`; call again.
     pub context_pending: bool,
@@ -211,27 +212,35 @@ pub async fn list_agents(
             _ = tokio::time::timeout(CONTEXT_READ_WAIT, finished) => {}
         }
     }
-    let mut out = Vec::with_capacity(records.len());
-    for record in records {
+    let mut observed = HashMap::with_capacity(records.len());
+    for record in &records {
         let accepts = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(AppError::Interrupted),
             accepts = state.dispatcher.accepts_now(record.id) => accepts,
         };
-        let busy = !accepts;
-        let (context, context_pending) = match state.context.lookup(record.id) {
-            ContextState::Known(figures) => (figures, false),
-            ContextState::Unknown => (None, true),
-        };
-        out.push(AgentListing {
-            activity: state.ledger.activity(record.id),
-            record,
-            busy,
-            context,
-            context_pending,
-        });
+        observed.insert(record.id, (!accepts, state.ledger.activity(record.id)));
     }
-    Ok(out)
+    // Read again, because an agent's model or limit can change during the waits
+    // above. An agent created during them is left to the next listing.
+    let records = list_project_agents_readonly_impl(state, project_id)?;
+    Ok(records
+        .into_iter()
+        .filter_map(|record| {
+            let (busy, activity) = observed.remove(&record.id)?;
+            let (context, context_pending) = match state.context.lookup(record.id) {
+                ContextState::Known(reading) => (reading.and_then(|r| r.figures(&record)), false),
+                ContextState::Unknown => (None, true),
+            };
+            Some(AgentListing {
+                record,
+                busy,
+                context,
+                context_pending,
+                activity,
+            })
+        })
+        .collect())
 }
 
 /// A project's conversation as an orchestrating agent reads it: what was sent,
@@ -880,9 +889,9 @@ pub struct LatestReply {
 }
 
 /// The agent's context fullness after its newest finished turn, when known.
-pub(crate) fn known_context(state: &AppState, agent_id: AgentId) -> Option<ContextFigures> {
-    match state.context.lookup(agent_id) {
-        ContextState::Known(figures) => figures,
+pub(crate) fn known_context(state: &AppState, agent: &AgentRecord) -> Option<ContextFigures> {
+    match state.context.lookup(agent.id) {
+        ContextState::Known(reading) => reading?.figures(agent),
         ContextState::Unknown => None,
     }
 }
@@ -918,7 +927,11 @@ pub async fn read_latest_reply(
     let open_before = state.ledger.open_turn(agent_id);
     let mut output =
         latest_reply_alone(state, project_id, agent_id, open_before.flatten(), home_dir).await?;
-    output.context = known_context(state, agent_id);
+    // Read here, because the agent's model or limit can change while its
+    // transcript is read.
+    output.context = agent_in_project(state, project_id, agent_id)
+        .ok()
+        .and_then(|agent| known_context(state, &agent));
     output.newer_turn_running |=
         open_before.is_some() || state.ledger.has_unfinished_send_to(agent_id);
     Ok(output)

@@ -7966,7 +7966,7 @@ async fn closing_agent<'a>(
     agent: &AgentRecord,
 ) -> (
     Arc<tokio::sync::Notify>,
-    Pin<Box<dyn Future<Output = ()> + 'a>>,
+    Pin<Box<dyn Future<Output = bool> + 'a>>,
 ) {
     let release = Arc::new(tokio::sync::Notify::new());
     let running = TestFactory::new(
@@ -7991,7 +7991,7 @@ async fn closing_agent<'a>(
         emitter.wait_for_type("turn_start", 1),
     )
     .await;
-    let mut shutdown: Pin<Box<dyn Future<Output = ()> + 'a>> =
+    let mut shutdown: Pin<Box<dyn Future<Output = bool> + 'a>> =
         Box::pin(dispatcher.shutdown_agent(agent.id, CancelSource::Shutdown));
     assert!(
         futures::poll!(shutdown.as_mut()).is_pending(),
@@ -8340,9 +8340,10 @@ mod removal {
             "still closing: the drain has not finished"
         );
         hold.notify_waiters();
-        tokio::time::timeout(WAIT, shutdown)
+        let reusable = tokio::time::timeout(WAIT, shutdown)
             .await
             .expect("the shutdown finishes");
+        assert!(!reusable, "the failed removal still blocks new turns");
         assert!(matches!(
             send(&dispatcher, &agent, &factory, OnBusy::FailFast).await,
             SendOutcome::Busy

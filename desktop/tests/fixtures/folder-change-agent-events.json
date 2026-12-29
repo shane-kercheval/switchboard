@@ -1,0 +1,4 @@
+[
+  { "type": "turn_end", "outcome": { "status": "cancelled", "source": "shutdown" } },
+  { "type": "agent_idle" }
+]

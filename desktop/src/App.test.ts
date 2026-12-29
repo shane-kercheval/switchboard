@@ -18,6 +18,7 @@ import type {
 } from "$lib/types";
 import { ALL_HARNESSES } from "$lib/harnessDisplay";
 import { DEFAULT_AGENT_SELECTIONS } from "$lib/agentSelection";
+import folderChangeAgentEvents from "../tests/fixtures/folder-change-agent-events.json";
 
 // No model agy offers today lacks an effort axis, but the pickers still handle
 // one (agy 1.1.19 offered two), so these tests add one to the model table.
@@ -5299,6 +5300,60 @@ describe("App", () => {
       expect((screen.getByTestId("compose-textarea") as HTMLTextAreaElement).value).toBe("hi");
       expect((screen.getByTestId("compose-send") as HTMLButtonElement).disabled).toBe(false);
       expect(screen.queryByTestId("project-unavailable")).not.toBeInTheDocument();
+    });
+
+    it("clears Working when the host stops the agent to change the folder", async () => {
+      const { layout } = await import("$lib/layout.svelte");
+      const { refreshProjectRegistry } = await import("$lib/state/workspace.svelte");
+      layout.rightSidebarOpen = true;
+      seedProject({ projectId: "p-a", name: "alpha", agents: [ASSISTANT] });
+      await openAlpha();
+      const card = await screen.findByTestId("sidebar-agent");
+      const channel = `agent:${ASSISTANT.id}`;
+      const turnId = "88888888-8888-7000-8000-888888888888";
+      fireTo(channel, {
+        type: "turn_start",
+        turn_id: turnId,
+        message_id: backend.sendMessageId,
+        send_id: backend.sendMessageId,
+        started_at: "2026-05-20T00:00:00Z",
+      });
+      await waitFor(() =>
+        expect(within(card).getByTestId("agent-status")).toHaveTextContent("Working"),
+      );
+      backend.projects[0]!.directory_available = false;
+      await refreshProjectRegistry();
+
+      const dispatch = invokeMock.getMockImplementation()!;
+      invokeMock.mockImplementation(async (cmd, args) => {
+        const result = await dispatch(cmd, args);
+        if (cmd === "set_project_directory") {
+          type TurnEnd = Extract<NormalizedEvent, { type: "turn_end" }>;
+          type FolderChangeEvent = Pick<TurnEnd, "type" | "outcome"> | { type: "agent_idle" };
+          for (const event of folderChangeAgentEvents as FolderChangeEvent[]) {
+            fireTo(
+              channel,
+              event.type === "agent_idle"
+                ? { ...event, agent_id: ASSISTANT.id }
+                : { ...event, turn_id: turnId, ended_at: "2026-05-20T00:00:01Z", usage: null },
+            );
+          }
+        }
+        return result;
+      });
+      try {
+        openDialogMock.mockResolvedValueOnce(DIR_B);
+        await fireEvent.click(
+          await screen.findByTestId("banner-project-directory-unavailable-action"),
+        );
+        await waitFor(() =>
+          expect(screen.queryByTestId("banner-project-directory-unavailable")).toBeNull(),
+        );
+        expect(card).toBeInTheDocument();
+        expect(within(card).queryByText("Working")).not.toBeInTheDocument();
+      } finally {
+        invokeMock.mockImplementation(dispatch);
+      }
     });
 
     it("locates the folder from the sidebar row menu through the same flow", async () => {

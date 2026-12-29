@@ -20,6 +20,8 @@ Fork creates a new agent from an existing Claude Code or Codex conversation. Wit
 
 Model and reasoning effort are independent quick-choice sets per agent, switched from the sidebar card. Per-agent-type defaults in Settings prefill Add Agent and new projects.
 
+A Claude Code or Codex agent also has a **compaction limit**: when its conversation nears that size, its CLI replaces the older messages with a summary. Set the limit when you add the agent, or later in its **⋯ menu → Model settings**. The context gauge on the agent's card divides the conversation's size by the limit, so it shows how close the agent is to compacting. For a Codex agent it divides by the limit the last turn ran with, so a change shows after the next turn. The gauge isn't shown while the conversation is larger than the limit, such as after a switch to a model with a smaller one; **Compact context** and **Context breakdown** are still in the ⋯ menu. [Agent CLI support and limitations](limitations.md) lists where the limit is inexact.
+
 Panes make the routing visible: keep agents with related roles together and address the pane as a group, while every agent stays an independent session you can also target directly.
 
 ## Prompts and workflows

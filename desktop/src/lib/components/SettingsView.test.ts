@@ -196,6 +196,40 @@ describe("SettingsView", () => {
     );
   });
 
+  it("saves the default compaction limit, and Auto's number follows the default model", async () => {
+    render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
+    const summary = await screen.findByTestId("agent-defaults-codex-summary");
+    await fireEvent.click(summary);
+    const limit = screen.getByTestId<HTMLSelectElement>(
+      "settings-selection-codex-compaction-limit",
+    );
+    expect(limit.options[0]).toHaveTextContent("Auto (475K)");
+    await fireEvent.change(screen.getByTestId("settings-selection-codex-model-current"), {
+      target: { value: "gpt-6.3-astra" },
+    });
+    await waitFor(() => expect(limit.options[0]).toHaveTextContent("Auto (258K)"));
+
+    await fireEvent.change(limit, { target: { value: "828k" } });
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenLastCalledWith("set_preferences", {
+        preferences: expect.objectContaining({
+          agent_defaults: expect.objectContaining({
+            codex: expect.objectContaining({
+              default_model: "gpt-6.3-astra",
+              default_compaction_limit: "828k",
+            }),
+          }),
+        }),
+      }),
+    );
+    expect(limit).toHaveValue("828k");
+    expect(summary.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Codex Default model: GPT-6.3 Astra · Default effort: XHigh",
+    );
+    expect(screen.queryByTestId("settings-selection-antigravity-compaction-limit")).toBeNull();
+  });
+
   it("keeps the preferred effort when the default model does not support it", async () => {
     preferences.agent_defaults.codex = {
       ...codexLunaEffortDefault,

@@ -5,6 +5,7 @@
     EFFORT_OPTIONS,
     activatableEffortValues,
     modelLabel,
+    modelSwitchNote,
     resolveModelChange,
     type SelectionOption,
   } from "$lib/agentSelection";
@@ -18,11 +19,14 @@
     axis: Axis;
     harness: HarnessKind;
     selection: AgentSelection;
+    /// The tokens in the agent's conversation, for the note on a model whose
+    /// limit it has already reached.
+    currentSize?: number | null;
     busy?: boolean;
     onActivate: (selection: AgentSelection) => void;
   };
 
-  let { axis, harness, selection, busy = false, onActivate }: Props = $props();
+  let { axis, harness, selection, currentSize = null, busy = false, onActivate }: Props = $props();
 
   const values = $derived(axis === "model" ? selection.model_choices : selection.effort_choices);
   const current = $derived(axis === "model" ? selection.model : selection.effort);
@@ -79,15 +83,32 @@
   function activationLabel(value: string): string {
     const base = label(value);
     const result = resultFor(value);
-    if (axis !== "model" || !result.ok || result.selection.effort === selection.effort) {
-      return base;
-    }
-    if (result.selection.effort === null) return `${base} — reasoning effort cleared`;
-    const effortLabel =
-      EFFORT_OPTIONS[harness].find((option) => option.value === result.selection.effort)?.label ??
-      result.selection.effort;
-    return `${base} — effort becomes ${effortLabel}`;
+    if (axis !== "model" || !result.ok) return base;
+    return [
+      base,
+      effortNote(result.selection.effort),
+      modelSwitchNote(harness, result.selection, currentSize),
+    ]
+      .filter((part) => part !== null)
+      .join(" — ");
   }
+
+  function effortNote(effort: string | null): string | null {
+    if (effort === selection.effort) return null;
+    if (effort === null) return "reasoning effort cleared";
+    const effortLabel =
+      EFFORT_OPTIONS[harness].find((option) => option.value === effort)?.label ?? effort;
+    return `effort becomes ${effortLabel}`;
+  }
+
+  // The model's compaction note is a full sentence, so it wraps. An effort never
+  // carries one.
+  const tooltipClass = $derived(
+    cn("text-[13px] font-medium", axis === "model" && "max-w-xs break-words"),
+  );
+  const menuClass = $derived(
+    cn("min-w-28 rounded-md p-0.5 text-xs", axis === "model" && "max-w-xs break-words"),
+  );
 
   const CHIP_CLASS =
     "bg-panel text-muted inline-flex min-w-0 items-center rounded-full px-2 py-0.5 text-[11px] leading-4";
@@ -114,15 +135,7 @@
 {:else if presentation === "toggle"}
   {@const target = directTarget()}
   {@const result = target === null ? null : resultFor(target)}
-  <Tooltip
-    label={result?.ok === false
-      ? result.reason
-      : `Switch to ${target === null ? "another choice" : activationLabel(target)}`}
-    side="top"
-    disableHoverableContent
-    disabled={busy}
-    reopen="fresh-hover"
-  >
+  <Tooltip side="top" disableHoverableContent disabled={busy} reopen="fresh-hover">
     {#snippet trigger(props)}
       <button
         {...props}
@@ -134,7 +147,7 @@
           result?.ok === false && "cursor-not-allowed opacity-60",
         )}
         disabled={busy || target === null || result?.ok === false}
-        aria-label={`Current ${axisName}: ${label(current)}. Switch to ${target === null ? "another choice" : activationLabel(target)}.`}
+        aria-label={`Current ${axisName}: ${label(current)}. Switch to ${target === null ? "another choice" : activationLabel(target)}`}
         data-testid={`agent-${axis}-chip`}
         onclick={() => {
           if (target !== null) activate(target);
@@ -144,6 +157,11 @@
         <ChevronsUpDown size={10} strokeWidth={1.8} class="shrink-0" aria-hidden="true" />
       </button>
     {/snippet}
+    <div class={tooltipClass}>
+      {result?.ok === false
+        ? result.reason
+        : `Switch to ${target === null ? "another choice" : activationLabel(target)}`}
+    </div>
   </Tooltip>
 {:else}
   <DropdownMenu
@@ -158,7 +176,7 @@
     tooltipLabel={`Current ${axisName}: ${label(current)}. Choose ${axisName}.`}
     tooltipSide="top"
     contentTestid={`agent-${axis}-menu`}
-    contentClass="min-w-28 rounded-md p-0.5 text-xs"
+    contentClass={menuClass}
     align="start"
   >
     {#snippet trigger()}

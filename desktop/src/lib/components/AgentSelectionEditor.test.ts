@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import type { AgentSelection } from "$lib/types";
+import type { AgentSelection, HarnessKind } from "$lib/types";
 import AgentSelectionEditor from "./AgentSelectionEditor.svelte";
 
 // No model agy offers today lacks an effort axis, but the pickers still handle
@@ -418,5 +418,205 @@ describe("AgentSelectionEditor", () => {
       onChange,
     });
     await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+});
+
+describe("the compaction limit field", () => {
+  const SONNET: AgentSelection = { ...BASE, model: "sonnet" };
+
+  function limitSelect(): HTMLSelectElement {
+    return screen.getByTestId("agent-selection-compaction-limit");
+  }
+
+  function optionTexts(): (string | null)[] {
+    return Array.from(limitSelect().options, (option) => option.textContent);
+  }
+
+  function option(name: string): HTMLElement {
+    return within(limitSelect()).getByRole("option", { name });
+  }
+
+  it.each(["start", "current", "default"] as const)(
+    "is offered for Claude Code and Codex and not for Antigravity (%s)",
+    async (context) => {
+      const props = { selection: SONNET, context, onChange: vi.fn() };
+      const { rerender } = render(AgentSelectionEditor, {
+        props: { ...props, harness: "claude_code" },
+      });
+      expect(screen.getByLabelText("Compaction limit")).toBe(limitSelect());
+      expect(limitSelect()).toHaveAccessibleDescription(
+        "When the conversation nears this size, Claude Code replaces its older messages with a summary. A higher limit uses more of your plan. Auto is Claude Code's own limit.",
+      );
+
+      await rerender({
+        ...props,
+        harness: "codex",
+        selection: { ...SONNET, model: "gpt-6.2-sol", compaction_limit: "auto" },
+      });
+      expect(limitSelect()).toHaveAccessibleDescription(
+        "When the conversation nears this size, Codex replaces its older messages with a summary. A higher limit uses more of your plan. Auto is Codex's own limit.",
+      );
+
+      await rerender({
+        ...props,
+        harness: "antigravity",
+        selection: { ...SONNET, model: "gemini-4-neon", compaction_limit: null },
+      });
+      expect(screen.queryByText("Compaction limit")).toBeNull();
+    },
+  );
+
+  it.each<[HarnessKind, string | null, string[]]>([
+    ["claude_code", "sonnet", ["Auto (400K)", "300K", "400K", "500K", "1M"]],
+    ["claude_code", "claude-sonnet-4-6", ["Auto (200K)"]],
+    ["claude_code", "claude-unlisted", ["Auto", "300K", "400K", "500K", "1M"]],
+    ["claude_code", null, ["Auto", "300K", "400K", "500K", "1M"]],
+    ["codex", "gpt-6.2-sol", ["Auto (475K)", "475K", "828K"]],
+    ["codex", "gpt-6.3-astra", ["Auto (258K)", "475K", "828K"]],
+  ])("offers what fits for %s on %s", (harness, model, expected) => {
+    render(AgentSelectionEditor, {
+      props: {
+        harness,
+        selection: { ...BASE, model, compaction_limit: "auto" },
+        context: "start",
+        onChange: vi.fn(),
+      },
+    });
+    expect(optionTexts()).toEqual(expected);
+    expect(limitSelect()).toHaveValue("auto");
+  });
+
+  it("greys out a limit the conversation has reached and names the lowest one left", () => {
+    render(AgentSelectionEditor, {
+      props: {
+        harness: "claude_code",
+        selection: SONNET,
+        context: "current",
+        currentSize: 320_000,
+        openingLimit: "1m",
+        onChange: vi.fn(),
+      },
+    });
+    expect(option("300K · Would compact now")).toBeDisabled();
+    for (const name of ["Auto (400K)", "400K", "500K", "1M"]) expect(option(name)).toBeEnabled();
+    expect(screen.getByTestId("agent-selection-compaction-limit-room")).toHaveTextContent(
+      "The conversation is 320k tokens. The lowest limit you can pick now is 400K.",
+    );
+  });
+
+  it("greys out a limit equal to the conversation's size", () => {
+    render(AgentSelectionEditor, {
+      props: {
+        harness: "claude_code",
+        selection: SONNET,
+        context: "current",
+        currentSize: 400_000,
+        openingLimit: "1m",
+        onChange: vi.fn(),
+      },
+    });
+    expect(option("Auto (400K) · Would compact now")).toBeDisabled();
+    expect(option("400K · Would compact now")).toBeDisabled();
+    expect(screen.getByTestId("agent-selection-compaction-limit-room")).toHaveTextContent(
+      "The lowest limit you can pick now is 500K.",
+    );
+  });
+
+  it("greys out nothing when the conversation's size is not known or every limit has room", async () => {
+    const props = {
+      harness: "claude_code" as const,
+      selection: SONNET,
+      context: "current" as const,
+      openingLimit: "1m",
+      onChange: vi.fn(),
+    };
+    const { rerender } = render(AgentSelectionEditor, { props });
+    for (const currentSize of [null, 299_999]) {
+      await rerender({ ...props, currentSize });
+      expect(optionTexts()).toEqual(["Auto (400K)", "300K", "400K", "500K", "1M"]);
+      for (const each of limitSelect().options) expect(each).toBeEnabled();
+      expect(screen.queryByTestId("agent-selection-compaction-limit-room")).toBeNull();
+    }
+  });
+
+  it("lets the opening limit be picked again though the conversation has reached it", async () => {
+    const onChange = vi.fn();
+    const props = {
+      harness: "claude_code" as const,
+      context: "current" as const,
+      currentSize: 320_000,
+      openingLimit: "300k",
+      onChange,
+    };
+    const opening = { ...SONNET, compaction_limit: "300k" };
+    const { rerender } = render(AgentSelectionEditor, { props: { ...props, selection: opening } });
+
+    await fireEvent.change(limitSelect(), { target: { value: "500k" } });
+    const picked = { ...SONNET, compaction_limit: "500k" };
+    expect(onChange).toHaveBeenLastCalledWith(picked);
+    await rerender({ ...props, selection: picked });
+
+    expect(option("300K")).toBeEnabled();
+    await fireEvent.change(limitSelect(), { target: { value: "300k" } });
+    expect(onChange).toHaveBeenLastCalledWith(opening);
+  });
+
+  it("says no other limit can be picked when the conversation has reached all of them", () => {
+    render(AgentSelectionEditor, {
+      props: {
+        harness: "claude_code",
+        selection: SONNET,
+        context: "current",
+        currentSize: 990_000,
+        openingLimit: "1m",
+        onChange: vi.fn(),
+      },
+    });
+    expect(option("1M")).toBeEnabled();
+    expect(screen.getByTestId("agent-selection-compaction-limit-room")).toHaveTextContent(
+      "The conversation is 990k tokens. No other limit can be picked until it is compacted.",
+    );
+  });
+
+  it("says Auto is left when every size is reached and Auto's number is not known", () => {
+    render(AgentSelectionEditor, {
+      props: {
+        harness: "claude_code",
+        selection: { ...SONNET, model: "claude-unlisted" },
+        context: "current",
+        currentSize: 1_000_000,
+        openingLimit: "1m",
+        onChange: vi.fn(),
+      },
+    });
+    expect(option("Auto")).toBeEnabled();
+    expect(option("500K · Would compact now")).toBeDisabled();
+    expect(screen.getByTestId("agent-selection-compaction-limit-room")).toHaveTextContent(
+      "The conversation is 1M tokens. Auto can still be picked.",
+    );
+  });
+
+  it("shows Auto for a model the size does not fit and leaves the size in the draft", async () => {
+    const onChange = vi.fn();
+    const props = { harness: "claude_code" as const, context: "start" as const, onChange };
+    const { rerender } = render(AgentSelectionEditor, {
+      props: {
+        ...props,
+        selection: { ...SONNET, model_choices: ["sonnet", "claude-sonnet-4-6"] },
+      },
+    });
+    expect(limitSelect()).toHaveValue("1m");
+
+    await fireEvent.change(screen.getByTestId("agent-selection-model-current"), {
+      target: { value: "claude-sonnet-4-6" },
+    });
+    const draft = onChange.mock.lastCall?.[0] as AgentSelection;
+    expect(draft).toMatchObject({ model: "claude-sonnet-4-6", compaction_limit: "1m" });
+    await rerender({ ...props, selection: draft });
+    expect(limitSelect()).toHaveValue("auto");
+    expect(optionTexts()).toEqual(["Auto (200K)"]);
+
+    await rerender({ ...props, selection: { ...draft, model: "sonnet" } });
+    expect(limitSelect()).toHaveValue("1m");
   });
 });

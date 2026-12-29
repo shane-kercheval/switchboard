@@ -195,6 +195,50 @@ describe("CreateAgentForm", () => {
     } satisfies AgentFormSubmit);
   });
 
+  it("puts the compaction limit between the reasoning effort and the agent name", () => {
+    renderForm();
+    const limit = screen.getByTestId("create-selection-compaction-limit");
+    const after = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(
+      screen.getByTestId("create-selection-effort").compareDocumentPosition(limit) & after,
+    ).toBeTruthy();
+    expect(limit.compareDocumentPosition(screen.getByTestId("agent-name")) & after).toBeTruthy();
+  });
+
+  it("starts from the default compaction limit and creates the agent with the one picked", async () => {
+    preferences.agent_defaults.claude_code = {
+      ...structuredClone(DEFAULT_AGENT_SELECTIONS.claude_code),
+      default_compaction_limit: "500k",
+    };
+    const { onSubmit } = renderForm();
+    const limit = screen.getByTestId("create-selection-compaction-limit");
+    expect(limit).toHaveValue("500k");
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit.mock.lastCall?.[0]).toMatchObject({ selection: { compaction_limit: "500k" } });
+
+    await fireEvent.change(limit, { target: { value: "300k" } });
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit.mock.lastCall?.[0]).toMatchObject({ selection: { compaction_limit: "300k" } });
+  });
+
+  it("starts from the other harness's default limit when the tool changes", async () => {
+    const { onSubmit } = renderForm();
+    expect(screen.getByTestId("create-selection-compaction-limit")).toHaveValue("1m");
+    await fireEvent.click(screen.getByTestId("harness-codex"));
+    expect(screen.getByTestId("create-selection-compaction-limit")).toHaveValue("auto");
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit.mock.lastCall?.[0]).toMatchObject({
+      harness: "codex",
+      selection: { compaction_limit: "auto" },
+    });
+  });
+
+  it("offers no compaction limit for Antigravity", async () => {
+    renderForm();
+    await fireEvent.click(screen.getByTestId("harness-antigravity"));
+    expect(screen.queryByTestId("create-selection-compaction-limit")).toBeNull();
+  });
+
   it("shows the harness default and lets a sole effort be selected after changing models", async () => {
     preferences.agent_defaults.codex = structuredClone(codexLunaEffortDefault);
     const { onSubmit } = renderForm();

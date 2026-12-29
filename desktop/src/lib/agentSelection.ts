@@ -2,8 +2,9 @@
 /// JSON imports below. Model availability depends on the harness and account.
 
 import type { AgentSelection, AgentSelectionChanges, HarnessKind, Preferences } from "./types";
-import { DEFAULT_COMPACTION_LIMIT } from "./compactionLimit";
-import { HARNESS_DEFAULT_AGENT_NAME } from "./harnessDisplay";
+import { DEFAULT_COMPACTION_LIMIT, formatLimit, reachedCompactionLimit } from "./compactionLimit";
+import { HARNESS_DEFAULT_AGENT_NAME, HARNESS_PRODUCT_NAME } from "./harnessDisplay";
+import { formatTokens } from "./utils";
 import antigravityModels from "./antigravityModels.json";
 import claudeCodeModels from "./claudeCodeModels.json";
 import codexModels from "./codexModels.json";
@@ -284,6 +285,18 @@ export function resolveModelChange(
     };
   }
   return { ok: true, selection: { ...selection, model, effort: effort ?? null } };
+}
+
+/// What a switch to `selection`'s model would do to a conversation of `size`
+/// tokens, or `null` when the limit there leaves room or is not known.
+export function modelSwitchNote(
+  harness: HarnessKind,
+  selection: Pick<AgentSelection, "model" | "compaction_limit">,
+  size: number | null,
+): string | null {
+  const limit = reachedCompactionLimit(harness, selection, size);
+  if (limit === null || size === null || selection.model === null) return null;
+  return `${HARNESS_PRODUCT_NAME[harness]} may replace older messages with a summary on the next message: the conversation is ${formatTokens(size)} tokens, and the limit on ${modelLabel(harness, selection.model)} is ${formatLimit(limit)}.`;
 }
 
 function sameChoices(a: string[], b: string[]): boolean {

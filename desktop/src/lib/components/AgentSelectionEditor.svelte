@@ -11,9 +11,16 @@
     selectionIsValid,
     type SelectionOption,
   } from "$lib/agentSelection";
-  import { cn } from "$lib/utils";
+  import {
+    compactionLimitOptions,
+    effectiveCompactionLimit,
+    formatLimit,
+  } from "$lib/compactionLimit";
+  import { cn, formatTokens } from "$lib/utils";
   import {
     HARNESS_LABEL,
+    HARNESS_PRODUCT_NAME,
+    SUPPORTS_COMPACTION_LIMIT,
     SUPPORTS_EFFORT_SELECTION,
     SUPPORTS_MODEL_SELECTION,
   } from "$lib/harnessDisplay";
@@ -35,6 +42,12 @@
     onChange: (selection: AgentSelection) => void;
     disabled?: boolean;
     validateActivePair?: boolean;
+    /// The tokens in an existing agent's conversation. A limit that is not
+    /// larger cannot be picked, because the harness would compact at once.
+    currentSize?: number | null;
+    /// The limit in effect when the editor opened. It can always be picked
+    /// again, because returning to it changes nothing.
+    openingLimit?: string | null;
     testidPrefix?: string;
   };
 
@@ -45,6 +58,8 @@
     onChange,
     disabled = false,
     validateActivePair = true,
+    currentSize = null,
+    openingLimit = null,
     testidPrefix = "agent-selection",
   }: Props = $props();
   let interactionMessage = $state<InteractionMessage | null>(null);
@@ -66,6 +81,28 @@
   const pairValid = $derived(
     !validateActivePair || effortDefaultIsIndependent || selectionIsValid(selection, harness),
   );
+  const limitOptions = $derived(
+    compactionLimitOptions(harness, selection.model).map((option) => {
+      const reached =
+        option.tokens !== null && currentSize !== null && option.tokens <= currentSize;
+      return { ...option, reached, disabled: reached && option.value !== openingLimit };
+    }),
+  );
+  /// What limits are left, shown while one is greyed out.
+  const limitRoom = $derived.by((): string | null => {
+    if (currentSize === null || !limitOptions.some((option) => option.disabled)) return null;
+    const size = `The conversation is ${formatTokens(currentSize)} tokens.`;
+    if (!limitOptions.some((option) => !option.disabled && option.value !== openingLimit)) {
+      return `${size} No other limit can be picked until it is compacted.`;
+    }
+    const lowest = Math.min(
+      ...limitOptions
+        .filter((option) => !option.reached)
+        .map((option) => option.tokens ?? Infinity),
+    );
+    if (!Number.isFinite(lowest)) return `${size} Auto can still be picked.`;
+    return `${size} The lowest limit you can pick now is ${formatLimit(lowest)}.`;
+  });
   const interactionResetKey = $derived(
     JSON.stringify([
       harness,
@@ -349,5 +386,42 @@
     <p class="text-status-failed text-xs" role="alert" data-testid={`${testidPrefix}-invalid`}>
       Choose a reasoning effort supported by the current model before saving.
     </p>
+  {/if}
+  {#if SUPPORTS_COMPACTION_LIMIT[harness]}
+    {@const helpId = `${testidPrefix}-compaction-limit-help`}
+    <div class="space-y-2" data-testid={`${testidPrefix}-compaction-limit-field`}>
+      <label class="block space-y-2">
+        <span class="text-fg block text-sm font-medium">Compaction limit</span>
+        <Select
+          value={effectiveCompactionLimit(harness, selection.model, selection.compaction_limit) ??
+            ""}
+          {disabled}
+          options={limitOptions.map(({ value, label, disabled: unavailable }) => ({
+            value,
+            label: unavailable ? `${label} · Would compact now` : label,
+            disabled: unavailable,
+          }))}
+          aria-describedby={helpId}
+          data-testid={`${testidPrefix}-compaction-limit`}
+          onchange={(event) =>
+            onChange({ ...selection, compaction_limit: event.currentTarget.value })}
+        />
+      </label>
+      <p id={helpId} class="text-muted text-xs leading-relaxed">
+        When the conversation nears this size, {HARNESS_PRODUCT_NAME[harness]} replaces its older messages
+        with a summary. A higher limit uses more of your plan. Auto is {HARNESS_PRODUCT_NAME[
+          harness
+        ]}'s own limit.
+      </p>
+      {#if limitRoom !== null}
+        <p
+          class="text-fg text-xs leading-relaxed"
+          role="status"
+          data-testid={`${testidPrefix}-compaction-limit-room`}
+        >
+          {limitRoom}
+        </p>
+      {/if}
+    </div>
   {/if}
 </div>

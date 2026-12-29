@@ -7,7 +7,8 @@
 /// `crates/harness/src/model_list.rs`, and both run the cases in
 /// `desktop/tests/fixtures/compaction-limit.json`.
 
-import type { HarnessKind } from "./types";
+import type { AgentSelection, HarnessKind } from "./types";
+import { formatTokens } from "./utils";
 import claudeCodeModels from "./claudeCodeModels.json";
 import codexModels from "./codexModels.json";
 
@@ -109,4 +110,43 @@ export function effectiveCompactionLimit(
   const setting = saved ?? DEFAULT_COMPACTION_LIMIT[harness];
   const fits = fittingCompactionLimits(harness, model).some(({ value }) => value === setting);
   return fits ? setting : AUTO_COMPACTION_LIMIT;
+}
+
+/// A limit's tokens as its option names them: `400K`, `1M`. The uppercase
+/// suffix sets it apart from a conversation's size, which reads `400k`.
+export function formatLimit(tokens: number): string {
+  return formatTokens(tokens).toUpperCase();
+}
+
+export type CompactionLimitOption = { value: string; label: string; tokens: number | null };
+
+/// The limits an agent on `model` can take: `auto` with its number when that is
+/// known, then the sizes that fit, smallest first.
+export function compactionLimitOptions(
+  harness: HarnessKind,
+  model: string | null,
+): CompactionLimitOption[] {
+  const auto = autoCompactionLimitTokens(harness, model);
+  return [
+    {
+      value: AUTO_COMPACTION_LIMIT,
+      label: auto === null ? "Auto" : `Auto (${formatLimit(auto)})`,
+      tokens: auto,
+    },
+    ...fittingCompactionLimits(harness, model),
+  ];
+}
+
+/// The tokens of `selection`'s limit when a conversation of `size` tokens is
+/// already at or over it, so the harness would compact on the next message.
+/// `null` when there is room, or when the limit or the size is not known.
+export function reachedCompactionLimit(
+  harness: HarnessKind,
+  selection: Pick<AgentSelection, "model" | "compaction_limit">,
+  size: number | null,
+): number | null {
+  const effective = effectiveCompactionLimit(harness, selection.model, selection.compaction_limit);
+  if (effective === null || size === null) return null;
+  const tokens = compactionLimitTokens(harness, selection.model, effective);
+  return tokens !== null && tokens <= size ? tokens : null;
 }

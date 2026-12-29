@@ -2999,6 +2999,255 @@ describe("the context gauge and the compaction limit", () => {
   });
 });
 
+describe("the compaction limit in Model settings and on the model control", () => {
+  function turnOf(agent: AgentRecord, used: number, at = "2026-05-16T00:00:01Z"): Turn {
+    return {
+      role: "agent",
+      turn_id: `turn-${at}`,
+      agent_id: agent.id,
+      started_at: at,
+      ended_at: at,
+      status: "complete",
+      items: [],
+      // No window: the rule needs only the conversation's size.
+      usage: { input_tokens: 10, output_tokens: 5, context_tokens_after_turn: used },
+    };
+  }
+
+  async function renderAt(agent: AgentRecord, used: number | null) {
+    const state = await loadState();
+    await state.registerAgent(agent);
+    if (used !== null) state.transcripts[agent.id] = [turnOf(agent, used)];
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+    return state;
+  }
+
+  async function openSettings(): Promise<HTMLSelectElement> {
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-selection-settings"));
+    return screen.findByTestId<HTMLSelectElement>("change-selection-compaction-limit");
+  }
+
+  const SONNET: AgentRecord = {
+    ...CLAUDE_AGENT,
+    model: "sonnet",
+    effort: "high",
+    model_choices: ["sonnet"],
+    effort_choices: ["high"],
+  };
+  const SOL: AgentRecord = {
+    ...CODEX_AGENT,
+    model: "gpt-6.2-sol",
+    effort: "high",
+    model_choices: ["gpt-6.2-sol", "gpt-6.3-astra"],
+    effort_choices: ["high"],
+    compaction_limit: "auto",
+  };
+  function noteFor(model: string): string {
+    return `Codex may replace older messages with a summary on the next message: the conversation is 400k tokens, and the limit on ${model} is 258K.`;
+  }
+  const NOTE = noteFor("GPT-6.3 Astra");
+
+  it("saves only the limit when the limit is all that was picked", async () => {
+    await renderAt(SONNET, 320_000);
+    const limit = await openSettings();
+    expect(limit).toHaveValue("1m");
+    expect(within(limit).getByRole("option", { name: /^300K/ })).toBeDisabled();
+
+    await fireEvent.change(limit, { target: { value: "auto" } });
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SONNET.id, {
+      compaction_limit: "auto",
+    });
+  });
+
+  it("shows Auto for a saved size the model cannot take, and does not send it back", async () => {
+    await renderAt(
+      {
+        ...SONNET,
+        model: "claude-sonnet-4-6",
+        model_choices: ["claude-sonnet-4-6"],
+        compaction_limit: "500k",
+      },
+      null,
+    );
+    expect(await openSettings()).toHaveValue("auto");
+
+    await fireEvent.click(screen.getByTestId("change-selection-effort-choice-medium"));
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SONNET.id, {
+      effort_choices: ["high", "medium"],
+    });
+  });
+
+  it("blocks Save when a reply takes the conversation past the drafted limit", async () => {
+    const state = await renderAt(SONNET, 320_000);
+    const limit = await openSettings();
+    await fireEvent.change(limit, { target: { value: "400k" } });
+    expect(screen.getByTestId("change-save")).toBeEnabled();
+
+    state.transcripts[SONNET.id] = [
+      turnOf(SONNET, 320_000),
+      turnOf(SONNET, 410_000, "2026-05-16T00:00:05Z"),
+    ];
+
+    await waitFor(() => expect(screen.getByTestId("change-save")).toBeDisabled());
+    expect(screen.getByTestId("change-selection-compaction-limit-room")).toHaveTextContent(
+      "The conversation is 410k tokens. The lowest limit you can pick now is 500K.",
+    );
+    await fireEvent.change(limit, { target: { value: "500k" } });
+    expect(screen.getByTestId("change-save")).toBeEnabled();
+  });
+
+  it("warns about a model change that leaves no room, and saves it without a limit", async () => {
+    await renderAt(SOL, 400_000);
+    await openSettings();
+    expect(screen.queryByTestId("change-switch-note")).toBeNull();
+
+    await fireEvent.click(screen.getByTestId("change-selection-model-choice-gpt-6.2-sol"));
+    expect(screen.getByTestId("change-switch-note").textContent?.trim()).toBe(NOTE);
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {
+      model: "gpt-6.3-astra",
+      model_choices: ["gpt-6.3-astra"],
+    });
+  });
+
+  it("blocks Save when a picked limit has room on the opening model and not on the drafted one", async () => {
+    await renderAt({ ...SOL, compaction_limit: "828k" }, 300_000);
+    const limit = await openSettings();
+    await fireEvent.change(limit, { target: { value: "auto" } });
+    expect(screen.getByTestId("change-save")).toBeEnabled();
+
+    await fireEvent.click(screen.getByTestId("change-selection-model-choice-gpt-6.2-sol"));
+    expect(limit).toHaveValue("auto");
+    expect(screen.getByTestId("change-save")).toBeDisabled();
+
+    await fireEvent.change(limit, { target: { value: "475k" } });
+    await fireEvent.click(screen.getByTestId("change-save"));
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {
+      model: "gpt-6.3-astra",
+      model_choices: ["gpt-6.3-astra"],
+      compaction_limit: "475k",
+    });
+  });
+
+  it.each<[string, string[], string | null]>([
+    ["replaces the effort with one the model takes", ["ultra", "max"], "max"],
+    ["clears the effort when no quick choice fits the model", ["ultra"], null],
+  ])(
+    "shows the note when the model change also %s, and saves both",
+    async (_name, effort_choices, effort) => {
+      await renderAt(
+        { ...SOL, effort: "ultra", model_choices: ["gpt-6.2-sol", "gpt-6-luna"], effort_choices },
+        400_000,
+      );
+      await openSettings();
+      await fireEvent.click(screen.getByTestId("change-selection-model-choice-gpt-6.2-sol"));
+
+      expect(screen.getByTestId("change-switch-note").textContent?.trim()).toBe(
+        noteFor("GPT-6 Luna"),
+      );
+      expect(screen.queryByTestId("change-selection-invalid")).toBeNull();
+      await fireEvent.click(screen.getByTestId("change-save"));
+
+      expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {
+        model: "gpt-6-luna",
+        model_choices: ["gpt-6-luna"],
+        effort,
+      });
+    },
+  );
+
+  it("restores a saved setting that only counts as Auto when Auto is picked again", async () => {
+    // A name this version does not list, on a conversation past Auto's limit.
+    await renderAt({ ...SOL, model: "gpt-6.3-astra", compaction_limit: "700k" }, 300_000);
+    const limit = await openSettings();
+    expect(limit).toHaveValue("auto");
+
+    await fireEvent.change(limit, { target: { value: "475k" } });
+    await fireEvent.change(limit, { target: { value: "auto" } });
+    expect(limit).toHaveValue("auto");
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {});
+  });
+
+  async function chipTooltip(): Promise<string | undefined> {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await fireEvent.pointerEnter(screen.getByTestId("agent-model-chip"));
+      await vi.advanceTimersByTimeAsync(1100);
+      return screen.getByTestId("tooltip-content").textContent?.trim();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it.each<[string, AgentRecord, number | null, string]>([
+    ["no room", SOL, 400_000, `Switch to GPT-6.3 Astra — ${NOTE}`],
+    [
+      "a size equal to the limit",
+      SOL,
+      258_400,
+      "Switch to GPT-6.3 Astra — Codex may replace older messages with a summary on the next message: the conversation is 258k tokens, and the limit on GPT-6.3 Astra is 258K.",
+    ],
+    [
+      "a Claude agent whose size the other model cannot take",
+      { ...SONNET, model_choices: ["sonnet", "claude-sonnet-4-6"], compaction_limit: "500k" },
+      250_000,
+      "Switch to claude-sonnet-4-6 — Claude Code may replace older messages with a summary on the next message: the conversation is 250k tokens, and the limit on claude-sonnet-4-6 is 200K.",
+    ],
+    ["room", SOL, 258_399, "Switch to GPT-6.3 Astra"],
+    [
+      "a size that leaves room",
+      { ...SOL, compaction_limit: "828k" },
+      400_000,
+      "Switch to GPT-6.3 Astra",
+    ],
+    ["no known size", SOL, null, "Switch to GPT-6.3 Astra"],
+  ])("the two-choice control's tooltip, with %s", async (_name, agent, used, expected) => {
+    await renderAt(agent, used);
+    expect(await chipTooltip()).toBe(expected);
+    expect(screen.getByTestId("agent-model-chip")).toHaveAccessibleName(
+      expect.stringContaining(expected),
+    );
+  });
+
+  it("puts the effort note before the compaction note", async () => {
+    await renderAt(
+      {
+        ...SOL,
+        effort: "ultra",
+        model_choices: ["gpt-6.2-sol", "gpt-6-luna"],
+        effort_choices: ["ultra", "max"],
+      },
+      400_000,
+    );
+    expect(await chipTooltip()).toBe(
+      `Switch to GPT-6 Luna — effort becomes Max — ${noteFor("GPT-6 Luna")}`,
+    );
+  });
+
+  it("puts the note on the menu items it applies to", async () => {
+    await renderAt(
+      { ...SOL, model_choices: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra"] },
+      400_000,
+    );
+    await fireEvent.click(screen.getByTestId("agent-model-chip"));
+
+    expect(
+      (await screen.findByTestId("agent-model-option-gpt-6.3-astra")).textContent?.trim(),
+    ).toBe(`GPT-6.3 Astra — ${NOTE}`);
+    expect(screen.getByTestId("agent-model-option-gpt-6.1-terra").textContent?.trim()).toBe(
+      "GPT-6.1 Terra",
+    );
+  });
+});
+
 describe("history Retry", () => {
   async function failedHistory(): Promise<void> {
     const state = await loadState();

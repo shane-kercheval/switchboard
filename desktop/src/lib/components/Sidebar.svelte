@@ -47,7 +47,12 @@
   import { DRAG_SLOP_PX, dropIndexForPointer, movedOrder } from "$lib/agentReorder";
   import ExpandCollapseIcon from "$lib/components/ui/ExpandCollapseIcon.svelte";
   import { SUPPORTS_EFFORT_SELECTION, SUPPORTS_MODEL_SELECTION } from "$lib/harnessDisplay";
-  import { effortSupportFor, selectionChanges, selectionIsValid } from "$lib/agentSelection";
+  import {
+    effortSupportFor,
+    modelSwitchNote,
+    selectionChanges,
+    selectionIsValid,
+  } from "$lib/agentSelection";
   import { preferences } from "$lib/preferences.svelte";
   import {
     AGENTS_SIDEBAR_DEFAULT_WIDTH,
@@ -73,7 +78,13 @@
     contextReading,
     type CompactedReading,
     type ContextOccupancy,
+    type ContextReading,
   } from "$lib/contextOccupancy";
+  import {
+    effectiveCompactionLimit,
+    formatLimit,
+    reachedCompactionLimit,
+  } from "$lib/compactionLimit";
   import ResizeHandle from "$lib/components/ui/ResizeHandle.svelte";
   import SidebarPanel from "$lib/components/ui/SidebarPanel.svelte";
   import SidebarSection from "$lib/components/ui/SidebarSection.svelte";
@@ -240,9 +251,40 @@
   const activePairChanged = $derived(
     selectionPatch.model !== undefined || selectionPatch.effort !== undefined,
   );
+  const editingSize = $derived(editingAgent === null ? null : currentSize(editingAgent.id));
+  const openingLimit = $derived(
+    editingAgent === null
+      ? null
+      : effectiveCompactionLimit(
+          editingAgent.harness,
+          editBaseline.model,
+          editBaseline.compaction_limit,
+        ),
+  );
+  /// Picking the option the dialog opened on undoes the pick. The saved setting
+  /// comes back, which can be one that only counts as Auto.
+  function draftSelection(selection: AgentSelection): AgentSelection {
+    return selection.model === editBaseline.model && selection.compaction_limit === openingLimit
+      ? { ...selection, compaction_limit: editBaseline.compaction_limit }
+      : selection;
+  }
+  /// Checked on every reply, because one can take the conversation past the
+  /// drafted limit while the dialog is open. A limit the user did not change is
+  /// never checked.
+  const pickedLimitReached = $derived(
+    editingAgent !== null &&
+      selectionPatch.compaction_limit !== undefined &&
+      reachedCompactionLimit(editingAgent.harness, editSelection, editingSize) !== null,
+  );
+  const editSwitchNote = $derived(
+    editingAgent === null || selectionPatch.model === undefined
+      ? null
+      : modelSwitchNote(editingAgent.harness, editSelection, editingSize),
+  );
   const canSaveSelection = $derived(
     editingAgent !== null &&
-      (!activePairChanged || selectionIsValid(editSelection, editingAgent.harness)),
+      (!activePairChanged || selectionIsValid(editSelection, editingAgent.harness)) &&
+      !pickedLimitReached,
   );
   function canConfigureSelection(agent: AgentRecord): boolean {
     return SUPPORTS_MODEL_SELECTION[agent.harness] || SUPPORTS_EFFORT_SELECTION[agent.harness];
@@ -1003,22 +1045,28 @@
     if (compactAllArmed && compactibleAgentIds.length === 0) disarmCompactAll();
   });
 
+  function readingFor(agentId: AgentId): ContextReading | undefined {
+    return contextReading(transcripts[agentId] ?? [], latestCompactedContexts.get(agentId));
+  }
+
+  /// The tokens in an agent's conversation, known even when its harness reported
+  /// no window and the card shows no bar.
+  function currentSize(agentId: AgentId): number | null {
+    return readingFor(agentId)?.usedTokens ?? null;
+  }
+
   /// The context bar's figures for one agent, or `undefined` when the card shows
   /// no bar: the rule lives in `$lib/contextOccupancy`, shared with agent
   /// access's copy, which also reports a conversation larger than its limit.
   function contextOccupancy(agent: AgentRecord): ContextOccupancy | undefined {
-    const reading = contextReading(
-      transcripts[agent.id] ?? [],
-      latestCompactedContexts.get(agent.id),
-    );
-    const occupancy = occupancyFrom(reading, agent);
+    const occupancy = occupancyFrom(readingFor(agent.id), agent);
     return occupancy !== undefined && occupancy.compactionLimitFraction <= 1
       ? occupancy
       : undefined;
   }
 
   function contextTooltip(context: ContextOccupancy): string {
-    const limit = formatTokens(context.compactionLimitTokens).toUpperCase();
+    const limit = formatLimit(context.compactionLimitTokens);
     // "an" before a number spoken from "eight", "eleven" or "eighteen".
     const article = /^(?:8|1[18](?!\d))/.test(limit) ? "an" : "a";
     const kind = context.limitIsWindow ? "context window" : "compaction limit";
@@ -1913,6 +1961,7 @@
                   axis="model"
                   harness={agent.harness}
                   selection={agentSelection}
+                  currentSize={currentSize(agent.id)}
                   busy={selectionBusy(agent.id)}
                   onActivate={(selection) => void activateSelection(agent, selection)}
                 />
@@ -2231,10 +2280,17 @@
         selection={editSelection}
         context="current"
         validateActivePair={activePairChanged}
-        onChange={(selection) => (editSelection = selection)}
+        currentSize={editingSize}
+        {openingLimit}
+        onChange={(selection) => (editSelection = draftSelection(selection))}
         disabled={editBusy}
         testidPrefix="change-selection"
       />
+    {/if}
+    {#if editSwitchNote !== null}
+      <p class="text-fg text-xs leading-relaxed" role="status" data-testid="change-switch-note">
+        {editSwitchNote}
+      </p>
     {/if}
     <p class="text-muted text-xs leading-relaxed">
       The active configuration applies to new messages. Already queued messages keep their original

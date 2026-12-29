@@ -20,6 +20,14 @@ export const HARNESS_LABEL: Record<HarnessKind, string> = {
   antigravity: "Antigravity",
 };
 
+/// The CLI's own name, for a sentence about what the CLI does. The label above
+/// shortens Claude Code to Claude.
+export const HARNESS_PRODUCT_NAME: Record<HarnessKind, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+};
+
 /// The canonical harness list + iteration order, derived from a type-checked
 /// `Record<HarnessKind, …>` rather than hand-written. A new `HarnessKind`
 /// variant can't be silently omitted: it must be added to `HARNESS_LABEL`

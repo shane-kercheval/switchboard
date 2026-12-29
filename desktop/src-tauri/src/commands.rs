@@ -12,9 +12,9 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use switchboard_core::{
-    AgentId, AgentRecord, AgentSelection, Attachment, CoreError, Directory, HarnessKind,
-    MessagePin, Project, ProjectEntry, ProjectId, ProjectSummary, SelectionAxis, SendId,
-    SessionLocator, normalize_agent_selection,
+    AUTO_COMPACTION_LIMIT, AgentId, AgentRecord, AgentSelection, Attachment, CoreError, Directory,
+    HarnessKind, MessagePin, Project, ProjectEntry, ProjectId, ProjectSummary, SelectionAxis,
+    SendId, SessionLocator, normalize_agent_selection, normalize_selection,
 };
 use switchboard_dispatcher::{
     CancelOutcome, CompactOptions, CurrentTurnWait, DispatchContextFactory, Dispatcher,
@@ -28,7 +28,7 @@ use switchboard_harness::antigravity::account_usage::{
 use switchboard_harness::{
     CancelSource, ForwardedBlock, HarnessAdapter, MessageId, NormalizedEvent, TurnOutcome,
     compose_forwarded_message, empty_sources_reason, is_forwardable_text,
-    latest_completed_agent_text, subprocess::PathSource,
+    latest_completed_agent_text, model_list, subprocess::PathSource,
 };
 use switchboard_prompts::PromptService;
 use tokio_util::sync::CancellationToken;
@@ -2582,12 +2582,19 @@ pub fn create_agent_in_project_impl(
     selection: AgentSelection,
 ) -> Result<AgentRecord, AppError> {
     let _admission = crate::admission::reserve(state, project_id, None)?;
-    let selection = normalize_agent_selection(selection);
+    let selection = AgentSelection {
+        compaction_limit: normalize_selection(selection.compaction_limit),
+        ..selection
+    };
+    let selection = normalize_agent_selection(selection, harness);
     check_selection_supported(
         harness,
         selection.model.as_deref(),
         selection.effort.as_deref(),
     )?;
+    if let Some(name) = &selection.compaction_limit {
+        check_compaction_limit_name(harness, name)?;
+    }
     // Same TOCTOU protection as create_project_impl — register_agent has
     // an internal read-check-then-append window that two concurrent IPC
     // calls could race through.
@@ -3126,6 +3133,33 @@ fn check_selection_supported(
     Ok(())
 }
 
+/// Refuse a compaction limit that is not one of the harness's options. A size
+/// the agent's model is too small for is accepted: the agent is on `auto` while
+/// it is on that model ([`model_list::effective_compaction_limit`]). A limit on
+/// a harness without one is `core`'s to refuse.
+pub(crate) fn check_compaction_limit_name(
+    harness: HarnessKind,
+    name: &str,
+) -> Result<(), AppError> {
+    let Some(list) = model_list::for_harness(harness) else {
+        return Ok(());
+    };
+    if list.has_compaction_limit(name) {
+        return Ok(());
+    }
+    let sizes = list
+        .compaction_limits
+        .iter()
+        .map(|limit| limit.value.as_str());
+    let accepted: Vec<&str> = std::iter::once(AUTO_COMPACTION_LIMIT)
+        .chain(sizes)
+        .collect();
+    Err(AppError::InvalidArgument(format!(
+        "{name:?} is not a compaction limit for {harness}. Accepted values: {}.",
+        accepted.join(", ")
+    )))
+}
+
 /// Remove an agent: tear down its actor, then delete its registry record and
 /// Switchboard sidecars. Resolves the agent's *own* project from its id (never
 /// the active project), so it's free of the active-project coupling.
@@ -3354,7 +3388,7 @@ pub fn change_agent_selection_impl(
     agent_id: AgentId,
     changes: &crate::ops::change::SelectionChanges,
 ) -> Result<AgentRecord, AppError> {
-    update_agent_selection_impl(state, agent_id, |current| Ok(changes.apply(current)))
+    update_agent_selection_impl(state, agent_id, |current| changes.apply(current))
 }
 
 /// Rewrite a project's registry in `agent_ids` order — the roster's canonical
@@ -17981,6 +18015,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 effort: Some("high".to_owned()),
                 model_choices: vec!["opus".to_owned()],
                 effort_choices: vec!["high".to_owned()],
+                compaction_limit: None,
             },
         )
         .unwrap();
@@ -18011,6 +18046,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 effort: Some(String::new()),
                 model_choices: vec![" ".to_owned()],
                 effort_choices: vec![String::new()],
+                compaction_limit: None,
             },
         )
         .unwrap();
@@ -18037,6 +18073,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 effort: Some("high".to_owned()),
                 model_choices: Vec::new(),
                 effort_choices: vec!["high".to_owned()],
+                compaction_limit: None,
             },
         )
         .unwrap_err();
@@ -18053,6 +18090,205 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
     }
 
     #[tokio::test]
+    async fn an_unknown_compaction_limit_is_refused_with_the_accepted_names() {
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, project_id) = project_with_agent(&state, &tmp);
+        let limited = |name: &str| AgentSelection {
+            compaction_limit: Some(name.to_owned()),
+            ..AgentSelection::default()
+        };
+
+        for (harness, name, accepted) in [
+            (
+                HarnessKind::ClaudeCode,
+                "475k",
+                "auto, 300k, 400k, 500k, 1m",
+            ),
+            (HarnessKind::Codex, "1m", "auto, 475k, 828k"),
+        ] {
+            let error = create_agent_impl(&state, "b", harness, limited(name)).unwrap_err();
+            assert!(
+                matches!(&error, AppError::InvalidArgument(message)
+                    if message.contains(name) && message.ends_with(&format!("{accepted}."))),
+                "{error}"
+            );
+        }
+        let error = change_agent_selection_impl(
+            &state,
+            agent.id,
+            &crate::ops::change::SelectionChanges {
+                compaction_limit: crate::ops::change::SelectionChange::set("700k"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, AppError::InvalidArgument(_)), "{error}");
+        assert_eq!(
+            list_agents_impl(&state, Some(project_id)).unwrap(),
+            [agent],
+            "nothing was created or changed"
+        );
+    }
+
+    fn limit_change(
+        value: crate::ops::change::SelectionChange,
+    ) -> crate::ops::change::SelectionChanges {
+        crate::ops::change::SelectionChanges {
+            compaction_limit: value,
+            ..Default::default()
+        }
+    }
+
+    /// The saved name is unknown to this version, as after a hand edit or a
+    /// newer version. Leaving it alone is allowed; asking for it is not.
+    #[tokio::test]
+    async fn restating_a_saved_unknown_limit_is_refused() {
+        use crate::ops::change::SelectionChange;
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, project_id) = project_with_agent(&state, &tmp);
+        let saved = set_agent_selection_impl(
+            &state,
+            agent.id,
+            AgentSelection {
+                compaction_limit: Some("700k".to_owned()),
+                ..AgentSelection::default()
+            },
+        )
+        .unwrap();
+
+        let error = change_agent_selection_impl(
+            &state,
+            agent.id,
+            &limit_change(SelectionChange::set("700k")),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, AppError::InvalidArgument(_)), "{error}");
+        assert_eq!(list_agents_impl(&state, Some(project_id)).unwrap(), [saved]);
+    }
+
+    #[tokio::test]
+    async fn a_reset_or_blank_limit_saves_auto_and_a_name_is_trimmed() {
+        use crate::ops::change::SelectionChange;
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, project_id) = project_with_agent(&state, &tmp);
+        assert_eq!(agent.compaction_limit.as_deref(), Some("1m"));
+        let project = lock(&state.projects).get(&project_id).cloned().unwrap();
+
+        for (change, saved) in [
+            (SelectionChange::set(" 500k "), "500k"),
+            (SelectionChange::reset(), "auto"),
+            (SelectionChange::set("300k"), "300k"),
+            (SelectionChange::set("  "), "auto"),
+        ] {
+            change_agent_selection_impl(&state, agent.id, &limit_change(change.clone())).unwrap();
+            assert_eq!(
+                project.list_agents().unwrap()[0]
+                    .compaction_limit
+                    .as_deref(),
+                Some(saved),
+                "{change:?}"
+            );
+        }
+
+        let created = create_agent_impl(
+            &state,
+            "b",
+            HarnessKind::ClaudeCode,
+            AgentSelection {
+                compaction_limit: Some(" 500k ".to_owned()),
+                ..AgentSelection::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.compaction_limit.as_deref(), Some("500k"));
+    }
+
+    #[tokio::test]
+    async fn a_limit_on_an_antigravity_agent_is_refused_and_a_reset_changes_nothing() {
+        use crate::ops::change::SelectionChange;
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (_, project_id) = project_with_agent(&state, &tmp);
+        let refused = |result: Result<AgentRecord, AppError>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(AppError::Core(CoreError::SelectionUnsupported {
+                        harness: HarnessKind::Antigravity,
+                        axis: SelectionAxis::CompactionLimit,
+                    }))
+                ),
+                "{result:?}"
+            );
+        };
+        refused(create_agent_impl(
+            &state,
+            "agy",
+            HarnessKind::Antigravity,
+            AgentSelection {
+                compaction_limit: Some("auto".to_owned()),
+                ..AgentSelection::default()
+            },
+        ));
+
+        let agent = create_agent_impl(
+            &state,
+            "agy",
+            HarnessKind::Antigravity,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        refused(change_agent_selection_impl(
+            &state,
+            agent.id,
+            &limit_change(SelectionChange::set("1m")),
+        ));
+        for change in [SelectionChange::reset(), SelectionChange::set(" ")] {
+            assert_eq!(
+                change_agent_selection_impl(&state, agent.id, &limit_change(change)).unwrap(),
+                agent
+            );
+        }
+        assert!(
+            list_agents_impl(&state, Some(project_id))
+                .unwrap()
+                .contains(&agent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_change_keeps_a_saved_limit_the_model_or_the_table_does_not_take() {
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, _) = project_with_agent(&state, &tmp);
+        for saved in ["500k", "700k"] {
+            // Written past the name check, as a hand edit or a newer version would.
+            set_agent_selection_impl(
+                &state,
+                agent.id,
+                AgentSelection {
+                    model: Some("opus".to_owned()),
+                    compaction_limit: Some(saved.to_owned()),
+                    ..AgentSelection::default()
+                },
+            )
+            .unwrap();
+
+            let changed = change_agent_selection_impl(
+                &state,
+                agent.id,
+                &crate::ops::change::SelectionChanges {
+                    model: crate::ops::change::SelectionChange::set("claude-sonnet-4-6"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            assert_eq!(changed.model.as_deref(), Some("claude-sonnet-4-6"));
+            assert_eq!(changed.compaction_limit.as_deref(), Some(saved));
+        }
+    }
+
+    #[tokio::test]
     async fn selection_updates_refresh_the_registry_and_shared_cache() {
         let (tmp, state, _) = fresh_state_with_mock();
         let (agent, project_id) = project_with_agent(&state, &tmp);
@@ -18061,6 +18297,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             effort: Some("high".to_owned()),
             model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
             effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+            compaction_limit: None,
         };
         let updated = set_agent_selection_impl(&state, agent.id, selection).unwrap();
         assert_eq!(updated.model.as_deref(), Some("opus"));
@@ -18102,6 +18339,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             effort: Some("high".to_owned()),
             model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
             effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+            compaction_limit: None,
         };
         set_agent_selection_impl(&state, agent.id, initial.clone()).unwrap();
 
@@ -18237,6 +18475,47 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         let stored = &reloaded.list_agents().unwrap()[0];
         assert_eq!(stored.model, None);
         assert_eq!(stored.effort, None);
+    }
+
+    #[tokio::test]
+    async fn an_attached_session_takes_the_built_in_limit_not_the_settings_one() {
+        let (tmp_workdir, tmp_home, state, _) = fresh_state_with_active_project("alpha");
+        {
+            let mut preferences = lock(&state.preferences);
+            for (harness, other) in [
+                (HarnessKind::ClaudeCode, "500k"),
+                (HarnessKind::Codex, "828k"),
+            ] {
+                preferences
+                    .agent_defaults
+                    .get_mut(&harness)
+                    .unwrap()
+                    .default_compaction_limit = Some(other.to_owned());
+            }
+        }
+        let session_id = Uuid::now_v7();
+        stage_claude_session_file(tmp_home.path(), tmp_workdir.path(), &session_id);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+        stage_codex_session_file(tmp_home.path(), date, &session_id.to_string());
+
+        for (harness, limit) in [
+            (HarnessKind::ClaudeCode, "1m"),
+            (HarnessKind::Codex, "auto"),
+        ] {
+            let record = attach_agent_impl(
+                &state,
+                &format!("{harness:?}"),
+                harness,
+                &session_id.to_string(),
+                tmp_home.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                record.compaction_limit.as_deref(),
+                Some(limit),
+                "{harness:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -215,6 +215,7 @@
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: null,
   });
   /// The selection the editor opened with: what a save is measured against.
   let editBaseline = $state.raw<AgentSelection>({
@@ -222,6 +223,7 @@
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: null,
   });
   let editBusy = $state<boolean>(false);
   let editError = $state<string | null>(null);
@@ -251,6 +253,7 @@
       effort: agent.effort,
       model_choices: agent.model_choices,
       effort_choices: agent.effort_choices,
+      compaction_limit: agent.compaction_limit,
     };
   }
 

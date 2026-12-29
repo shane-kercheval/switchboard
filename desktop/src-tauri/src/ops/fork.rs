@@ -137,7 +137,7 @@ pub async fn fork(
     let (send_id, existing) =
         match ledger.claim_fork(project_id, key.as_deref(), &hash, cancel.clone()) {
             ForkClaim::Fresh { send_id } => (send_id, None),
-            ForkClaim::Resume { send_id, fork } => (send_id, Some(fork)),
+            ForkClaim::Resume { send_id, fork } => (send_id, Some(*fork)),
             ForkClaim::Joined { send_id, result } => {
                 let send = await_joined(&budget, result, send_id).await?;
                 let fork = key

@@ -102,6 +102,15 @@ export const SUPPORTS_EFFORT_SELECTION: Record<HarnessKind, boolean> = {
   antigravity: true,
 };
 
+/// Frontend mirror of whether `HarnessKind::default_compaction_limit()` gives a
+/// limit. False for Antigravity, whose CLI has no option for one. Same sync +
+/// exhaustiveness rationale as [`SUPPORTS_MODEL_SELECTION`].
+export const SUPPORTS_COMPACTION_LIMIT: Record<HarnessKind, boolean> = {
+  claude_code: true,
+  codex: true,
+  antigravity: false,
+};
+
 /// Whether a harness is auto-seeded as a default agent when a new project is
 /// created (one agent per *installed* harness with this set). This gates **only**
 /// the no-friction seeding — every harness stays fully selectable in the

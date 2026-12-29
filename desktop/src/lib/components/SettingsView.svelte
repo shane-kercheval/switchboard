@@ -206,6 +206,7 @@
       effort_choices: [...draft.effort_choices],
       default_model: draft.model,
       default_effort: draft.effort,
+      default_compaction_limit: draft.compaction_limit,
     };
     await updatePreferences({ agent_defaults: agentDefaults });
   }
@@ -225,6 +226,7 @@
       effort: defaults.default_effort,
       model_choices: defaults.model_choices,
       effort_choices: defaults.effort_choices,
+      compaction_limit: defaults.default_compaction_limit,
     };
   }
 

@@ -78,6 +78,7 @@
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: null,
   });
   let defaultsInitialized = $state<boolean>(false);
 

@@ -624,6 +624,10 @@ export type AgentSelection = {
   effort: string | null;
   model_choices: string[];
   effort_choices: string[];
+  /// The saved compaction limit by name: `auto` or a size such as `1m`. `null`
+  /// for a harness without one. `effectiveCompactionLimit` gives the limit in
+  /// effect, which differs while the model is too small for the saved size.
+  compaction_limit: string | null;
 };
 
 /// The parts of an agent's selection the user changed. An absent key leaves
@@ -680,6 +684,8 @@ export type AgentRecord = {
   effort: string | null;
   model_choices: string[];
   effort_choices: string[];
+  // See `AgentSelection`.
+  compaction_limit: string | null;
   // Set on an agent created by forking: the parent session this branch resumes
   // from until it has a session of its own. Stays set after the fork
   // materializes (it doubles as durable lineage), so it is NOT a reliable
@@ -941,6 +947,7 @@ export type Preferences = {
       effort_choices: string[];
       default_model: string | null;
       default_effort: string | null;
+      default_compaction_limit: string | null;
     }
   >;
 };

@@ -598,6 +598,7 @@ url = "http://127.0.0.1:47821/mcp"
             effort: Some("low".to_owned()),
             model_choices: Vec::new(),
             effort_choices: Vec::new(),
+            compaction_limit: None,
             forked_from_session: None,
             created_at: chrono::Utc::now(),
         };

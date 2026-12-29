@@ -42,6 +42,7 @@ const BOB: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:01Z",
 };
 const LONG_AGENT_NAME = "reviewer-with-an-unnecessarily-long-distinguishing-suffix";

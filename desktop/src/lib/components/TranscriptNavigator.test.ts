@@ -32,6 +32,7 @@ const ALICE: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-05-16T00:00:00Z",
 };
 const BOB: AgentRecord = {

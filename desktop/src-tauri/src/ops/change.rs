@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use switchboard_core::{
-    AgentId, AgentRecord, AgentSelection, CoreError, HarnessKind, ProjectId, ProjectSummary,
-    normalize_selection,
+    AUTO_COMPACTION_LIMIT, AgentId, AgentRecord, AgentSelection, CoreError, HarnessKind, ProjectId,
+    ProjectSummary, normalize_selection,
 };
 use switchboard_harness::antigravity::{EFFORT_LEVELS, model_catalog};
 use switchboard_harness::model_list;
@@ -16,9 +16,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::commands::{
-    ProjectListing, create_agent_in_project_impl, create_project_impl, list_projects_impl,
-    open_project_impl, remove_agent_impl, rename_agent_impl, rename_project_impl,
-    update_agent_selection_impl,
+    ProjectListing, check_compaction_limit_name, create_agent_in_project_impl, create_project_impl,
+    list_projects_impl, open_project_impl, remove_agent_impl, rename_agent_impl,
+    rename_project_impl, update_agent_selection_impl,
 };
 use crate::error::AppError;
 use crate::state::{AppState, lock};
@@ -113,6 +113,7 @@ pub fn create_agent(
         effort: effort.or(defaults.default_effort),
         model_choices: defaults.model_choices,
         effort_choices: defaults.effort_choices,
+        compaction_limit: defaults.default_compaction_limit,
     };
     let selection = resolve_mcp_effort(harness, selection, explicit_effort)?;
     let record = create_agent_in_project_impl(state, project_id, name, harness, selection)?;
@@ -294,14 +295,35 @@ pub struct SelectionChanges {
     pub model_choices: Option<Vec<String>>,
     #[serde(default)]
     pub effort_choices: Option<Vec<String>>,
+    /// `null` or a blank string sets `auto`, not the limit a new agent starts
+    /// with. On a harness without a limit both change nothing.
+    #[serde(default)]
+    pub compaction_limit: SelectionChange,
 }
 
 impl SelectionChanges {
     /// The whole selection to write, given the record as it is now. Called
-    /// under the registry lock, so `current` is the latest write.
-    #[must_use]
-    pub fn apply(&self, current: &AgentRecord) -> AgentSelection {
-        AgentSelection {
+    /// under the registry lock, so `current` is the latest write. Refuses a
+    /// compaction limit this change names that is not one of the harness's
+    /// options; the saved one is kept unchecked, so a record holding a name this
+    /// version does not list still takes a change of its model.
+    pub fn apply(&self, current: &AgentRecord) -> Result<AgentSelection, AppError> {
+        let compaction_limit = match &self.compaction_limit.0 {
+            None => current.compaction_limit.clone(),
+            Some(value) => {
+                let name = normalize_selection(value.clone());
+                if let Some(name) = &name {
+                    check_compaction_limit_name(current.harness, name)?;
+                }
+                name.or_else(|| {
+                    current
+                        .harness
+                        .default_compaction_limit()
+                        .map(|_| AUTO_COMPACTION_LIMIT.to_owned())
+                })
+            }
+        };
+        Ok(AgentSelection {
             model: self.model.apply(current.model.clone()),
             effort: self.effort.apply(current.effort.clone()),
             model_choices: self
@@ -312,7 +334,8 @@ impl SelectionChanges {
                 .effort_choices
                 .clone()
                 .unwrap_or_else(|| current.effort_choices.clone()),
-        }
+            compaction_limit,
+        })
     }
 }
 
@@ -337,7 +360,7 @@ pub fn set_agent_model_and_effort(
         ..SelectionChanges::default()
     };
     let record = update_agent_selection_impl(state, agent_id, |current| {
-        resolve_mcp_effort(current.harness, changes.apply(current), effort.0.is_some())
+        resolve_mcp_effort(current.harness, changes.apply(current)?, effort.0.is_some())
     })?;
     state.desktop_sync.roster_changed(project_id);
     Ok(record)
@@ -518,6 +541,40 @@ mod tests {
             set.model.apply(Some("opus".to_owned())).as_deref(),
             Some("haiku")
         );
+    }
+
+    #[test]
+    fn a_compaction_limit_change_keeps_resets_or_sets() {
+        let record = |harness: &str, saved: &str| -> AgentRecord {
+            serde_json::from_str(&format!(
+                r#"{{"id":"019e2c5f-aaaa-7000-8000-000000000001","project_id":"019e2c5f-bbbb-7000-8000-000000000002","name":"a","harness":"{harness}","session_locator":null,"compaction_limit":{saved},"created_at":"2026-05-15T12:30:45Z"}}"#
+            ))
+            .unwrap()
+        };
+        let claude = record("claude_code", r#""500k""#);
+        let antigravity = record("antigravity", "null");
+        for (changes, on_claude, on_antigravity) in [
+            ("{}", "500k", None),
+            (r#"{"compaction_limit": null}"#, "auto", None),
+            (r#"{"compaction_limit": "  "}"#, "auto", None),
+            (r#"{"compaction_limit": "300k"}"#, "300k", Some("300k")),
+        ] {
+            let parsed: SelectionChanges = serde_json::from_str(changes).unwrap();
+            assert_eq!(
+                parsed.apply(&claude).unwrap().compaction_limit.as_deref(),
+                Some(on_claude),
+                "{changes}"
+            );
+            assert_eq!(
+                parsed
+                    .apply(&antigravity)
+                    .unwrap()
+                    .compaction_limit
+                    .as_deref(),
+                on_antigravity,
+                "{changes}: a name reaches core, which refuses it"
+            );
+        }
     }
 
     fn selection_with_model_and_effort(model: &str, effort: Option<&str>) -> AgentSelection {

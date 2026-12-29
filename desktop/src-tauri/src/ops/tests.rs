@@ -208,6 +208,42 @@ async fn agent_lifecycle_on_an_unopened_project() {
 }
 
 #[tokio::test]
+async fn create_agent_saves_the_settings_compaction_limit_whether_or_not_it_fits() {
+    use switchboard_core::HarnessKind;
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let limit_of_new = |name: &str, harness: HarnessKind, model: &str| {
+        create_agent(
+            &env.state,
+            project_id,
+            name,
+            harness,
+            Some(model.to_owned()),
+            None,
+        )
+        .unwrap()
+        .compaction_limit
+    };
+    assert_eq!(
+        limit_of_new("small", HarnessKind::ClaudeCode, "claude-sonnet-4-6").as_deref(),
+        Some("1m")
+    );
+    lock(&env.state.preferences)
+        .agent_defaults
+        .get_mut(&HarnessKind::Codex)
+        .unwrap()
+        .default_compaction_limit = Some("828k".to_owned());
+    assert_eq!(
+        limit_of_new("codex", HarnessKind::Codex, "gpt-6-luna").as_deref(),
+        Some("828k")
+    );
+    assert_eq!(
+        limit_of_new("agy", HarnessKind::Antigravity, "gemini-4-neon"),
+        None
+    );
+}
+
+#[tokio::test]
 async fn create_agent_rejects_an_invalid_selection_as_invalid_argument() {
     let mut env = TestEnv::new();
     let project_id = env.project("proj");

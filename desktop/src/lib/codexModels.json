@@ -1,53 +1,85 @@
 {
-  "$comment": "Codex effort support from codex debug models (supported_reasoning_levels). The picker offers models and the levels in efforts. Rows in left_out are public catalog models the picker omits. Model rows include every provider level, even levels the picker omits. See docs/harness-behavior.md \u00a73.4.",
+  "$comment": "Codex effort support from codex debug models (supported_reasoning_levels). The picker offers models and the levels in efforts. Rows in left_out are public catalog models the picker omits. Model rows include every provider level, even levels the picker omits. See docs/harness-behavior.md \u00a73.4. context_window, auto_compaction_limit and a compaction_limits row's tokens are usable windows, which Codex records on each turn: 95% of the raw window. model_context_window is the raw window Switchboard passes. See docs/harness-behavior.md \u00a73.3.",
   "models": [
     {
       "value": "gpt-6.3-astra",
       "label": "GPT-6.3 Astra",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      "context_window": 828400,
+      "auto_compaction_limit": 258400
     },
     {
       "value": "gpt-6.2-sol",
       "label": "GPT-6.2 Sol",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "context_window": 828400,
+      "auto_compaction_limit": 475000
     },
     {
       "value": "gpt-6.1-terra",
       "label": "GPT-6.1 Terra",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "context_window": 828400,
+      "auto_compaction_limit": 475000
     },
     {
       "value": "gpt-6-luna",
       "label": "GPT-6 Luna",
-      "efforts": ["low", "medium", "high", "xhigh", "max"]
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "context_window": 828400,
+      "auto_compaction_limit": 258400
     }
   ],
   "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+  "compaction_limits": [
+    {
+      "value": "475k",
+      "label": "475K",
+      "tokens": 475000,
+      "model_context_window": 500000
+    },
+    {
+      "value": "828k",
+      "label": "828K",
+      "tokens": 828400,
+      "model_context_window": 872000
+    }
+  ],
   "left_out": [
     {
       "value": "gpt-6.2-astra",
       "label": "GPT-6.2 Astra",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "context_window": 828400,
+      "auto_compaction_limit": 258400
     },
     {
       "value": "gpt-6.1-sol",
       "label": "GPT-6.1 Sol",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "context_window": 828400,
+      "auto_compaction_limit": 475000
     },
     {
       "value": "gpt-6-astra",
       "label": "GPT-6 Astra",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "context_window": 828400,
+      "auto_compaction_limit": 258400
     },
     {
       "value": "gpt-6-sol",
       "label": "GPT-6 Sol",
-      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "context_window": 828400,
+      "auto_compaction_limit": 258400
     },
     {
       "value": "gpt-5.6-luna",
       "label": "GPT-5.6 Luna",
-      "efforts": ["low", "medium", "high", "xhigh", "max"]
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "context_window": 828400,
+      "auto_compaction_limit": 258400
     }
   ]
 }

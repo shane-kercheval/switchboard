@@ -2,6 +2,7 @@
 /// JSON imports below. Model availability depends on the harness and account.
 
 import type { AgentSelection, AgentSelectionChanges, HarnessKind, Preferences } from "./types";
+import { DEFAULT_COMPACTION_LIMIT } from "./compactionLimit";
 import { HARNESS_DEFAULT_AGENT_NAME } from "./harnessDisplay";
 import antigravityModels from "./antigravityModels.json";
 import claudeCodeModels from "./claudeCodeModels.json";
@@ -197,12 +198,14 @@ export const DEFAULT_AGENT_SELECTIONS: Preferences["agent_defaults"] = {
     effort_choices: ["xhigh", "medium"],
     default_model: "opus",
     default_effort: "xhigh",
+    default_compaction_limit: DEFAULT_COMPACTION_LIMIT.claude_code,
   },
   codex: {
     model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
     effort_choices: ["xhigh", "medium"],
     default_model: "gpt-6.2-sol",
     default_effort: "xhigh",
+    default_compaction_limit: DEFAULT_COMPACTION_LIMIT.codex,
   },
   // The window always stores an effort for a model with an effort axis (see
   // `effortIsRequired`), so the selected model must take the selected effort:
@@ -213,6 +216,7 @@ export const DEFAULT_AGENT_SELECTIONS: Preferences["agent_defaults"] = {
     effort_choices: ["xhigh", "medium"],
     default_model: "gemini-4-neon",
     default_effort: "xhigh",
+    default_compaction_limit: DEFAULT_COMPACTION_LIMIT.antigravity,
   },
 };
 
@@ -303,6 +307,9 @@ export function selectionChanges(
   if (!sameChoices(after.effort_choices, before.effort_choices)) {
     changes.effort_choices = after.effort_choices;
   }
+  if (after.compaction_limit !== before.compaction_limit) {
+    changes.compaction_limit = after.compaction_limit;
+  }
   return changes;
 }
 
@@ -330,6 +337,7 @@ export function selectionForNewAgent(
     effort: defaults.default_effort,
     model_choices: [...defaults.model_choices],
     effort_choices: [...defaults.effort_choices],
+    compaction_limit: defaults.default_compaction_limit,
   };
   if (selection.model === null) {
     return {

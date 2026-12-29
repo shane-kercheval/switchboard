@@ -1,0 +1,215 @@
+{
+  "$comment": "Cases of the compaction-limit rules, run by both copies: the window's (desktop/src/lib/compactionLimit.ts) and the backend's (crates/harness/src/model_list.rs). sizes are the sizes that fit the model, effective is the setting in effect for the saved one, tokens is what the effective setting stands for, and auto_tokens is what auto stands for on the model.",
+  "cases": [
+    {
+      "name": "a Claude alias takes its target's window",
+      "harness": "claude_code",
+      "model": "sonnet",
+      "saved": "500k",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "500k",
+      "tokens": 500000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "a pinned Claude id on auto",
+      "harness": "claude_code",
+      "model": "claude-opus-4-7",
+      "saved": "auto",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "auto",
+      "tokens": 400000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "a size as large as the model's window fits",
+      "harness": "claude_code",
+      "model": "claude-haiku-5-5",
+      "saved": "1m",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "1m",
+      "tokens": 1000000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "no size fits a 200K model, so a saved 1m is auto there",
+      "harness": "claude_code",
+      "model": "claude-sonnet-4-6",
+      "saved": "1m",
+      "sizes": [],
+      "effective": "auto",
+      "tokens": 200000,
+      "auto_tokens": 200000
+    },
+    {
+      "name": "an id ending in [1m] is not listed, so nothing is checked",
+      "harness": "claude_code",
+      "model": "claude-sonnet-4-6[1m]",
+      "saved": "1m",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "1m",
+      "tokens": 1000000,
+      "auto_tokens": null
+    },
+    {
+      "name": "auto on a model that is not listed has no number",
+      "harness": "claude_code",
+      "model": "claude-future-9",
+      "saved": "auto",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "auto",
+      "tokens": null,
+      "auto_tokens": null
+    },
+    {
+      "name": "no model set is not a listed model",
+      "harness": "claude_code",
+      "model": null,
+      "saved": "300k",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "300k",
+      "tokens": 300000,
+      "auto_tokens": null
+    },
+    {
+      "name": "a saved name that is no option is auto",
+      "harness": "claude_code",
+      "model": "opus",
+      "saved": "700k",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "auto",
+      "tokens": 400000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "a Codex model with a 258,400 default",
+      "harness": "codex",
+      "model": "gpt-6.3-astra",
+      "saved": "auto",
+      "sizes": ["475k", "828k"],
+      "effective": "auto",
+      "tokens": 258400,
+      "auto_tokens": 258400
+    },
+    {
+      "name": "a Codex model with a 475,000 default",
+      "harness": "codex",
+      "model": "gpt-6.2-sol",
+      "saved": "475k",
+      "sizes": ["475k", "828k"],
+      "effective": "475k",
+      "tokens": 475000,
+      "auto_tokens": 475000
+    },
+    {
+      "name": "Codex's largest window",
+      "harness": "codex",
+      "model": "gpt-6-luna",
+      "saved": "828k",
+      "sizes": ["475k", "828k"],
+      "effective": "828k",
+      "tokens": 828400,
+      "auto_tokens": 258400
+    },
+    {
+      "name": "a Claude size is no option for Codex",
+      "harness": "codex",
+      "model": "gpt-6.2-sol",
+      "saved": "500k",
+      "sizes": ["475k", "828k"],
+      "effective": "auto",
+      "tokens": 475000,
+      "auto_tokens": 475000
+    },
+    {
+      "name": "Antigravity has no compaction limit",
+      "harness": "antigravity",
+      "model": "gemini-4-neon",
+      "saved": null,
+      "sizes": [],
+      "effective": null,
+      "tokens": null,
+      "auto_tokens": null
+    },
+    {
+      "name": "a Claude agent with no saved value is on the built-in 1m",
+      "harness": "claude_code",
+      "model": "sonnet",
+      "saved": null,
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "1m",
+      "tokens": 1000000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "the built-in 1m does not fit a 200K model either",
+      "harness": "claude_code",
+      "model": "claude-sonnet-4-6",
+      "saved": null,
+      "sizes": [],
+      "effective": "auto",
+      "tokens": 200000,
+      "auto_tokens": 200000
+    },
+    {
+      "name": "a Codex agent with no saved value is on auto",
+      "harness": "codex",
+      "model": "gpt-6.2-sol",
+      "saved": null,
+      "sizes": ["475k", "828k"],
+      "effective": "auto",
+      "tokens": 475000,
+      "auto_tokens": 475000
+    },
+    {
+      "name": "auto with no model set has no number",
+      "harness": "claude_code",
+      "model": null,
+      "saved": "auto",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "auto",
+      "tokens": null,
+      "auto_tokens": null
+    },
+    {
+      "name": "a size on a Codex model that is not listed",
+      "harness": "codex",
+      "model": "gpt-future-9",
+      "saved": "828k",
+      "sizes": ["475k", "828k"],
+      "effective": "828k",
+      "tokens": 828400,
+      "auto_tokens": null
+    },
+    {
+      "name": "a name with spaces is not an option",
+      "harness": "claude_code",
+      "model": "opus",
+      "saved": " 500k ",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "auto",
+      "tokens": 400000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "a blank name is not an option",
+      "harness": "claude_code",
+      "model": "opus",
+      "saved": " ",
+      "sizes": ["300k", "400k", "500k", "1m"],
+      "effective": "auto",
+      "tokens": 400000,
+      "auto_tokens": 400000
+    },
+    {
+      "name": "a value on an Antigravity agent is no limit",
+      "harness": "antigravity",
+      "model": "gemini-4-neon",
+      "saved": "auto",
+      "sizes": [],
+      "effective": null,
+      "tokens": null,
+      "auto_tokens": null
+    }
+  ]
+}

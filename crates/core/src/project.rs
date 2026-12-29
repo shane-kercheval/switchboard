@@ -230,7 +230,7 @@ impl Project {
     /// The fork is an ordinary, equally first-class agent: it pre-generates its
     /// own UUID v7 session locator (exactly like [`Self::register_agent`]'s
     /// Claude arm, because Claude lets the caller choose a forked session's id)
-    /// and inherits the source's `model` / `effort` selections. What makes it a
+    /// and inherits the source's whole selection. What makes it a
     /// fork is only [`AgentRecord::forked_from_session`], carrying the source's
     /// session UUID.
     ///
@@ -437,18 +437,19 @@ impl Project {
             forked_from_session,
         } = spec;
         validate_name(name)?;
-        // Normalize **before** the capability check: a blank selection means
-        // "unset," which is allowed on any harness — it must not trip the
+        // Normalize **before** the capability check: a blank model or effort
+        // means "unset," which is allowed on any harness — it must not trip the
         // capability error (e.g. a whitespace effort is "no effort,"
         // not an unsupported effort).
-        let selection = normalize_agent_selection(selection);
+        let selection = normalize_agent_selection(selection, harness);
         let AgentSelection {
             model,
             effort,
             model_choices,
             effort_choices,
+            compaction_limit,
         } = selection;
-        // These capability gates are currently unreachable: every supported
+        // The model and effort gates are currently unreachable: every supported
         // harness drives both axes, so neither `supports_*_selection` returns
         // false for any variant. They are retained deliberately, not left as dead
         // code — they are the forcing function that makes the next harness's
@@ -479,6 +480,12 @@ impl Project {
             return Err(CoreError::SelectionUnsupported {
                 harness,
                 axis: SelectionAxis::Effort,
+            });
+        }
+        if compaction_limit.is_some() && harness.default_compaction_limit().is_none() {
+            return Err(CoreError::SelectionUnsupported {
+                harness,
+                axis: SelectionAxis::CompactionLimit,
             });
         }
         // An effort with no model is incoherent only where the harness derives
@@ -518,6 +525,7 @@ impl Project {
             effort,
             model_choices,
             effort_choices,
+            compaction_limit,
             forked_from_session,
             created_at: Utc::now(),
         };
@@ -625,7 +633,7 @@ impl Project {
             .position(|a| a.id == agent_id)
             .ok_or(CoreError::AgentNotFound(agent_id))?;
         let harness = agents[idx].harness;
-        let selection = normalize_agent_selection(selection);
+        let selection = normalize_agent_selection(selection, harness);
         if selection.model.is_some() && !harness.supports_model_selection()
             || !selection.model_choices.is_empty() && !harness.supports_model_selection()
         {
@@ -642,6 +650,12 @@ impl Project {
                 axis: SelectionAxis::Effort,
             });
         }
+        if selection.compaction_limit.is_some() && harness.default_compaction_limit().is_none() {
+            return Err(CoreError::SelectionUnsupported {
+                harness,
+                axis: SelectionAxis::CompactionLimit,
+            });
+        }
         if harness.effort_requires_model()
             && selection.effort.is_some()
             && selection.model.is_none()
@@ -652,6 +666,7 @@ impl Project {
         agents[idx].effort = selection.effort;
         agents[idx].model_choices = selection.model_choices;
         agents[idx].effort_choices = selection.effort_choices;
+        agents[idx].compaction_limit = selection.compaction_limit;
         let updated = agents[idx].clone();
         write_jsonl(&self.registry_path, &agents)?;
         Ok(updated)
@@ -963,12 +978,11 @@ mod tests {
     }
 
     fn selection(model: Option<&str>, effort: Option<&str>) -> AgentSelection {
-        normalize_agent_selection(AgentSelection {
+        AgentSelection {
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
-            model_choices: Vec::new(),
-            effort_choices: Vec::new(),
-        })
+            ..AgentSelection::default()
+        }
     }
 
     #[test]
@@ -1208,6 +1222,7 @@ mod tests {
                     effort: Some("high".to_owned()),
                     model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
                     effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+                    compaction_limit: Some("500k".to_owned()),
                 },
             )
             .unwrap();
@@ -1218,6 +1233,7 @@ mod tests {
         assert_eq!(fork.effort.as_deref(), Some("high"));
         assert_eq!(fork.model_choices, ["opus", "sonnet"]);
         assert_eq!(fork.effort_choices, ["high", "medium"]);
+        assert_eq!(fork.compaction_limit.as_deref(), Some("500k"));
     }
 
     #[test]
@@ -1380,6 +1396,7 @@ mod tests {
                     effort: Some("low".to_owned()),
                     model_choices: vec!["gpt-6-luna".to_owned()],
                     effort_choices: vec!["low".to_owned(), "high".to_owned()],
+                    compaction_limit: Some("828k".to_owned()),
                 },
             )
             .unwrap();
@@ -1393,6 +1410,7 @@ mod tests {
         assert_eq!(fork.model.as_deref(), Some("gpt-6-luna"));
         assert_eq!(fork.effort.as_deref(), Some("low"));
         assert_eq!(fork.effort_choices, ["low", "high"]);
+        assert_eq!(fork.compaction_limit.as_deref(), Some("828k"));
         assert_eq!(
             fork.session_locator,
             Some(SessionLocator::Codex {
@@ -2046,6 +2064,7 @@ mod tests {
                     effort: Some("high".to_owned()),
                     model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
                     effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+                    compaction_limit: None,
                 },
             )
             .unwrap();
@@ -2059,6 +2078,7 @@ mod tests {
                     effort: Some("medium".to_owned()),
                     model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
                     effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+                    compaction_limit: None,
                 },
             )
             .unwrap();
@@ -2101,6 +2121,7 @@ mod tests {
                     effort: Some("high".to_owned()),
                     model_choices: loaded.model_choices,
                     effort_choices: loaded.effort_choices,
+                    compaction_limit: None,
                 },
             )
             .unwrap();
@@ -2125,6 +2146,7 @@ mod tests {
                     effort: None,
                     model_choices: vec!["gemini-3.1-pro".to_owned()],
                     effort_choices: vec!["high".to_owned()],
+                    compaction_limit: None,
                 },
             )
             .unwrap();
@@ -2203,6 +2225,7 @@ mod tests {
                     effort: Some("high".to_owned()),
                     model_choices: Vec::new(),
                     effort_choices: vec!["high".to_owned()],
+                    compaction_limit: None,
                 },
             )
             .unwrap_err();
@@ -2239,6 +2262,7 @@ mod tests {
                         effort: Some("high".to_owned()),
                         model_choices: Vec::new(),
                         effort_choices: vec!["high".to_owned(), "low".to_owned()],
+                        compaction_limit: None,
                     },
                 )
                 .unwrap_or_else(|e| panic!("{harness:?} set_agent_selection: {e:?}"));
@@ -2303,12 +2327,170 @@ mod tests {
                     effort: Some(" ".to_owned()),
                     model_choices: vec![" ".to_owned()],
                     effort_choices: vec![" ".to_owned()],
+                    compaction_limit: None,
                 },
             )
             .unwrap();
         let reloaded = &project.list_agents().unwrap()[0];
         assert_eq!(reloaded.model, None);
         assert_eq!(reloaded.effort, None);
+    }
+
+    /// A caller that states no limit, on registration or on a change of the
+    /// whole selection, leaves the agent on its harness's default. An attached
+    /// session states none.
+    #[test]
+    fn a_missing_compaction_limit_is_saved_as_the_harness_default() {
+        let (_tmp, project) = fresh_project();
+        for (name, harness, limit) in [
+            ("claude", HarnessKind::ClaudeCode, Some("1m")),
+            ("codex", HarnessKind::Codex, Some("auto")),
+            ("antigravity", HarnessKind::Antigravity, None),
+        ] {
+            let agent = project
+                .register_agent(name, harness, AgentSelection::default())
+                .unwrap();
+            assert_eq!(agent.compaction_limit.as_deref(), limit, "{name}");
+
+            if limit.is_some() {
+                let sized = AgentSelection {
+                    compaction_limit: Some("500k".to_owned()),
+                    ..AgentSelection::default()
+                };
+                let sized = project.set_agent_selection(agent.id, sized).unwrap();
+                assert_eq!(sized.compaction_limit.as_deref(), Some("500k"), "{name}");
+            }
+            let reset = project
+                .set_agent_selection(agent.id, AgentSelection::default())
+                .unwrap();
+            assert_eq!(reset.compaction_limit.as_deref(), limit, "{name}");
+        }
+        let attached = project
+            .register_attached_claude_agent("attached", Uuid::now_v7())
+            .unwrap();
+        assert_eq!(attached.compaction_limit.as_deref(), Some("1m"));
+    }
+
+    /// One registry line per agent, as an earlier version or a hand edit left it.
+    fn stage_registry(project: &Project, lines: &[(&str, &str, &str)]) -> String {
+        let text: String = lines
+            .iter()
+            .map(|(name, harness, fields)| {
+                format!(
+                    r#"{{"id":"{}","project_id":"{}","name":"{name}","harness":"{harness}","session_locator":null,{fields},"created_at":"2026-05-15T12:30:45Z"}}"#,
+                    Uuid::now_v7(),
+                    project.id
+                ) + "\n"
+            })
+            .collect();
+        std::fs::write(&project.registry_path, &text).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_registry_without_compaction_limits_loads_and_is_not_rewritten() {
+        let (_tmp, project) = fresh_project();
+        let written = stage_registry(
+            &project,
+            &[
+                (
+                    "legacy",
+                    "claude_code",
+                    r#""model":"opus","effort":"high","profiles":{"secondary":null,"active":"primary"}"#,
+                ),
+                (
+                    "codex",
+                    "codex",
+                    r#""model":null,"effort":null,"model_choices":[],"effort_choices":[]"#,
+                ),
+                ("agy", "antigravity", r#""model":null,"effort":null"#),
+            ],
+        );
+
+        let limits: Vec<_> = project
+            .list_agents()
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.compaction_limit)
+            .collect();
+
+        assert_eq!(
+            limits,
+            [Some("1m".to_owned()), Some("auto".to_owned()), None]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&project.registry_path).unwrap(),
+            written
+        );
+    }
+
+    #[test]
+    fn an_unrelated_rewrite_keeps_a_stored_limit_as_written() {
+        let (_tmp, project) = fresh_project();
+        stage_registry(
+            &project,
+            &[("a", "claude_code", r#""compaction_limit":" 700k ""#)],
+        );
+        let id = project.list_agents().unwrap()[0].id;
+
+        project.rename_agent(id, "b").unwrap();
+
+        assert_eq!(
+            project.list_agents().unwrap()[0]
+                .compaction_limit
+                .as_deref(),
+            Some(" 700k ")
+        );
+    }
+
+    #[test]
+    fn an_antigravity_record_on_disk_that_holds_a_limit_fails_the_load() {
+        let (_tmp, project) = fresh_project();
+        stage_registry(
+            &project,
+            &[("agy", "antigravity", r#""compaction_limit":"auto""#)],
+        );
+        let result = project.list_agents();
+        assert!(
+            matches!(
+                result,
+                Err(CoreError::SelectionUnsupported {
+                    harness: HarnessKind::Antigravity,
+                    axis: SelectionAxis::CompactionLimit,
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_compaction_limit_on_an_antigravity_agent_is_refused_and_saves_nothing() {
+        let (_tmp, project) = fresh_project();
+        let limited = || AgentSelection {
+            compaction_limit: Some("auto".to_owned()),
+            ..AgentSelection::default()
+        };
+        let refused = |result: Result<AgentRecord>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(CoreError::SelectionUnsupported {
+                        harness: HarnessKind::Antigravity,
+                        axis: SelectionAxis::CompactionLimit,
+                    })
+                ),
+                "{result:?}"
+            );
+        };
+
+        refused(project.register_agent("a", HarnessKind::Antigravity, limited()));
+        assert!(project.list_agents().unwrap().is_empty());
+
+        let agent = project
+            .register_agent("a", HarnessKind::Antigravity, AgentSelection::default())
+            .unwrap();
+        refused(project.set_agent_selection(agent.id, limited()));
+        assert_eq!(project.list_agents().unwrap(), [agent]);
     }
 
     #[test]

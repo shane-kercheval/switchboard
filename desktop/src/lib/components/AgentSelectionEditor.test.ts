@@ -15,6 +15,7 @@ const BASE: AgentSelection = {
   effort: "high",
   model_choices: ["opus", "sonnet"],
   effort_choices: ["high", "medium"],
+  compaction_limit: "1m",
 };
 
 describe("AgentSelectionEditor", () => {
@@ -28,6 +29,7 @@ describe("AgentSelectionEditor", () => {
           effort: "ultra",
           model_choices: ["gpt-6-luna", "gpt-6.2-sol"],
           effort_choices: ["max", "ultra"],
+          compaction_limit: "auto",
         },
         context: "start",
         onChange,
@@ -166,7 +168,13 @@ describe("AgentSelectionEditor", () => {
     render(AgentSelectionEditor, {
       props: {
         harness: "claude_code",
-        selection: { model: null, effort: null, model_choices: [], effort_choices: [] },
+        selection: {
+          model: null,
+          effort: null,
+          model_choices: [],
+          effort_choices: [],
+          compaction_limit: "1m",
+        },
         context: "current",
         onChange,
       },
@@ -178,6 +186,7 @@ describe("AgentSelectionEditor", () => {
       effort: null,
       model_choices: ["haiku"],
       effort_choices: [],
+      compaction_limit: "1m",
     });
   });
 
@@ -207,6 +216,7 @@ describe("AgentSelectionEditor", () => {
           effort: "medium",
           model_choices: ["retired-model", "medium-only-model"],
           effort_choices: ["medium", "high"],
+          compaction_limit: null,
         },
         context: "current",
         onChange,
@@ -222,6 +232,7 @@ describe("AgentSelectionEditor", () => {
       effort: "medium",
       model_choices: ["retired-model", "medium-only-model"],
       effort_choices: ["medium"],
+      compaction_limit: null,
     });
   });
 
@@ -231,6 +242,7 @@ describe("AgentSelectionEditor", () => {
       effort: "high",
       model_choices: ["other-three-level-model"],
       effort_choices: ["high"],
+      compaction_limit: null,
     };
     const onChange = vi.fn((next: AgentSelection) => {
       current = next;
@@ -271,6 +283,7 @@ describe("AgentSelectionEditor", () => {
           effort: null,
           model_choices: ["no-effort-model", "three-level-model"],
           effort_choices: ["high", "medium"],
+          compaction_limit: null,
         },
         context: "current",
         onChange,
@@ -293,6 +306,7 @@ describe("AgentSelectionEditor", () => {
           effort: null,
           model_choices: [],
           effort_choices: ["high"],
+          compaction_limit: null,
         },
         context: "current",
         onChange: vi.fn(),
@@ -313,6 +327,7 @@ describe("AgentSelectionEditor", () => {
           effort: "high",
           model_choices: ["three-level-model", "medium-only-model"],
           effort_choices: ["high"],
+          compaction_limit: null,
         },
         context: "default",
         onChange: vi.fn(),
@@ -339,6 +354,7 @@ describe("AgentSelectionEditor", () => {
           effort: "high",
           model_choices: ["no-effort-model", "three-level-model"],
           effort_choices: ["high", "medium"],
+          compaction_limit: null,
         },
         context: "default",
         onChange,
@@ -361,6 +377,7 @@ describe("AgentSelectionEditor", () => {
           effort: "high",
           model_choices: ["three-level-model", "no-effort-model"],
           effort_choices: ["high", "medium"],
+          compaction_limit: null,
         },
         context: "default",
         onChange,
@@ -395,6 +412,7 @@ describe("AgentSelectionEditor", () => {
         effort: "high",
         model_choices: ["opus", "sonnet"],
         effort_choices: ["high", "medium"],
+        compaction_limit: "1m",
       },
       context: "current",
       onChange,

@@ -38,6 +38,7 @@ function rosterAgent(name: string): AgentRecord {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "1m",
     created_at: "2026-05-29T00:00:00Z",
   };
 }
@@ -120,6 +121,7 @@ describe("CreateAgentForm", () => {
         claude_code: {
           model_choices: ["sonnet", "haiku"],
           effort_choices: ["medium", "low"],
+          default_compaction_limit: "1m",
           default_model: "sonnet",
           default_effort: "medium",
         },
@@ -143,6 +145,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -160,6 +163,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.claude_code = {
       model_choices: ["sonnet", "haiku"],
       effort_choices: ["medium", "low"],
+      default_compaction_limit: "1m",
       default_model: "sonnet",
       default_effort: "medium",
     };
@@ -186,6 +190,7 @@ describe("CreateAgentForm", () => {
         effort: "medium",
         model_choices: ["sonnet", "haiku"],
         effort_choices: ["medium", "low"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -207,6 +212,7 @@ describe("CreateAgentForm", () => {
           effort: null,
           model_choices: codexLunaEffortDefault.model_choices,
           effort_choices: ["ultra"],
+          compaction_limit: "auto",
         },
       }),
     );
@@ -225,6 +231,7 @@ describe("CreateAgentForm", () => {
           effort: "ultra",
           model_choices: codexLunaEffortDefault.model_choices,
           effort_choices: ["ultra"],
+          compaction_limit: "auto",
         },
       }),
     );
@@ -245,6 +252,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -271,6 +279,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "auto",
       },
     } satisfies AgentFormSubmit);
   });
@@ -437,6 +446,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -590,6 +600,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -644,6 +655,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gemini-4-carbon", "gemini-4-neon"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: null,
       },
     } satisfies AgentFormSubmit);
   });
@@ -652,6 +664,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["gemini-4-neon", "left-out-model"],
       effort_choices: ["medium", "xhigh"],
+      default_compaction_limit: null,
       default_model: "left-out-model",
       default_effort: "medium",
     };
@@ -704,6 +717,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["no-effort-model", "three-level-model"],
       effort_choices: ["high", "medium"],
+      default_compaction_limit: null,
       default_model: "no-effort-model",
       default_effort: "high",
     };
@@ -721,6 +735,7 @@ describe("CreateAgentForm", () => {
         effort: null,
         model_choices: ["no-effort-model", "three-level-model"],
         effort_choices: ["high", "medium"],
+        compaction_limit: null,
       },
     } satisfies AgentFormSubmit);
   });
@@ -729,6 +744,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["medium-only-model"],
       effort_choices: ["high"],
+      default_compaction_limit: null,
       default_model: "medium-only-model",
       default_effort: "high",
     };
@@ -764,6 +780,7 @@ describe("CreateAgentForm", () => {
         effort: "medium",
         model_choices: [...DEFAULT_AGENT_SELECTIONS.antigravity.model_choices, "three-level-model"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: null,
       },
     } satisfies AgentFormSubmit);
   });
@@ -782,6 +799,7 @@ describe("CreateAgentForm", () => {
         effort: "max",
         model_choices: ["fable", "opus", "sonnet"],
         effort_choices: ["xhigh", "medium", "max"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -803,6 +821,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "auto",
       },
     } satisfies AgentFormSubmit);
   });
@@ -856,6 +875,7 @@ describe("CreateAgentForm", () => {
         effort: "low",
         model_choices: ["fable", "opus", "haiku"],
         effort_choices: ["xhigh", "medium", "low"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -912,6 +932,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "auto",
       },
     } satisfies AgentFormSubmit);
   });

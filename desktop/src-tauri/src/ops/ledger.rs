@@ -527,7 +527,10 @@ pub enum ForkClaim {
     },
     /// The fork exists and its message never dispatched: send it again under
     /// this fresh id.
-    Resume { send_id: SendId, fork: AgentRecord },
+    Resume {
+        send_id: SendId,
+        fork: Box<AgentRecord>,
+    },
     /// The key was used for a different request.
     Mismatch,
 }
@@ -821,7 +824,10 @@ impl SendLedger {
                 }
                 drop(inner);
                 self.bump();
-                return ForkClaim::Resume { send_id, fork };
+                return ForkClaim::Resume {
+                    send_id,
+                    fork: Box::new(fork),
+                };
             }
             return joined;
         }

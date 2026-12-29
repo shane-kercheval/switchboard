@@ -13,6 +13,7 @@ function agent(id: string, name: string): AgentRecord {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "1m",
     created_at: "2026-05-29T00:00:00Z",
   };
 }

@@ -236,8 +236,8 @@ Claude Code 2.1.358 and Codex 0.177.3. Each Claude read was `claude -p "/context
 | Claim | What would verify it |
 | --- | --- |
 | A manual Codex compaction runs with a window passed in `thread/resume`'s `config`. | The extended compaction live test in Milestone 2. |
-| A Codex terminal session runs with the window the resume command passes. | Check 7 in "Checks a person makes in the running app". |
-| A Claude terminal session runs with the size the resume command passes. The flag was run only with `-p`. | Check 8. |
+| A Codex terminal session runs with the window the resume command passes. | Verified on 2026-12-28 @ 0.177.3, in a pseudo-terminal instead of check 7's terminal app. The command built for a GPT-6 Luna agent on `828k` resumed a thread whose first turn had recorded 258,400, and the next turn's `task_started` recorded 828,400. |
+| A Claude terminal session runs with the size the resume command passes. | Verified on 2026-12-28 @ 2.1.358, in a pseudo-terminal instead of check 8's terminal app, in a folder that saves 1,000,000 for `claude-haiku-5-5`. `/context` reported 500k with the command built for an agent on `500k`, and 1m with the command for the same agent on `auto`, which holds no `--autocompact`. |
 | A harness compacts on the next message after a switch to a model whose limit is below the current size. | One turn on GPT-6.3 Astra in a thread above 258,400 tokens that ran on GPT-6.2 Sol. It sends a prompt, so ask the orchestrating agent first. |
 | Auto is 400,000 for each of the twelve Claude ids with a 1,000,000 window. It was read for the four alias targets. | The table live test in Milestone 1. Its reading decides the table's number. |
 | A Claude Code older than 2.1.288, the release that began saving the window per model, ignores a per-model `"auto"`. | Not planned. `docs/limitations.md` states 2.1.358 or later. |
@@ -540,6 +540,18 @@ An agent cannot keep `make dev` open, so a person makes these after Milestone 5.
 7. Open "Resume in terminal" for that Codex agent. The command holds `-c model_context_window=872000`. Run it, send one message in the terminal, and read the last `task_started` record of the thread's rollout file: `model_context_window` is 828400. This settles the second row under "Not verified".
 8. Set the Claude agent of check 3 to 500K again and open "Resume in terminal". The command holds `--autocompact 500000`. Run it and run `/context` in the terminal: it reports a 500k window. This settles the third row under "Not verified". Then set the agent to Auto and open the dialog again: the command holds no `--autocompact`.
 9. If a Codex agent on Auto and GPT-6.2 Sol has a conversation above 258,400 tokens, hover the model control's switch to GPT-6.3 Astra. It carries the warning, and the whole note is readable. The component and browser tests cover this when no such agent exists.
+
+### Results
+
+The orchestrating agent made checks 1, 3 and 6 in a debug build of this branch with its own empty project store. The machine's `~/.claude/settings.json` saves 1,000,000 for `claude-opus-5-6`. The implementing agent made checks 7 and 8 in a pseudo-terminal.
+
+| Check | Result |
+| --- | --- |
+| 1 | "Model settings" for a new Claude agent on the default shows 1M with the help text, and the options Auto (400K), 300K, 400K, 500K and 1M. A Codex agent shows Auto (475K) and offers 475K and 828K. |
+| 3 | With the agent on 500K and one message sent, its saved record holds `500k`, and its gauge and its context breakdown both read `61k / 500k 12%`, on `claude-opus-5-6`. The gauge's tooltip was not checked. |
+| 6 | With the agent on 828K and one message sent, its saved record holds `828k`, its gauge reads `30k / 828k 4%`, and the thread's rollout file records `model_context_window` 828400 for that turn. |
+| 7, 8 | Both match. The results are under "Not verified". |
+| 2, 4, 5, 9 | Not checked in the running app. A dialog in a covered window does not finish closing, so the checks stopped there, and 5 and 9 need a conversation larger than a limit. Component and browser tests cover all four. |
 
 ## The pull request
 

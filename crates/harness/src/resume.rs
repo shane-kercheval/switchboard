@@ -29,11 +29,12 @@ use crate::model_list::compaction_size_in_effect;
 /// into `cwd`, where Claude looks up the session. Codex finds a thread by id
 /// anywhere and would offer to open it in the folder last recorded for it, so
 /// `--cd .` opens it in `cwd` without asking, unless another Codex client has
-/// the thread open in Codex's shared server, where the session joins the open
-/// thread in that thread's folder. **Antigravity additionally needs
-/// `--add-dir <cwd>`**: `cd` alone leaves it with "no active workspace," running
-/// file/command tools against `$HOME` — so the interactive command mirrors the
-/// headless dispatch's `--add-dir` (see `antigravity::build_args`).
+/// the thread open in Codex's shared server, where a session started without
+/// `-c` joins the open thread in that thread's folder. **Antigravity
+/// additionally needs `--add-dir <cwd>`**: `cd` alone leaves it with "no active
+/// workspace," running file/command tools against `$HOME` — so the interactive
+/// command mirrors the headless dispatch's `--add-dir` (see
+/// `antigravity::build_args`).
 #[must_use]
 pub fn interactive_resume_command(
     agent: &AgentRecord,

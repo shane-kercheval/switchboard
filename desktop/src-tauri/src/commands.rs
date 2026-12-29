@@ -18037,6 +18037,27 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
     }
 
     #[tokio::test]
+    async fn create_agent_saves_the_limit_in_the_json_the_add_agent_form_sends() {
+        // Serde reads a missing `Option` as `None`, which then becomes the
+        // built-in default, so a mismatched field name would lose the picked
+        // limit without an error.
+        let (tmp, state, _) = fresh_state_with_mock();
+        register_test_directory(&state, tmp.path().to_str().unwrap());
+        let project = create_project_in_only_dir(&state, "alpha");
+        set_active_project_impl(&state, project.id).unwrap();
+        let selection: AgentSelection = serde_json::from_str(
+            r#"{"model":"sonnet","effort":"medium","model_choices":["sonnet","haiku"],"effort_choices":["medium","low"],"compaction_limit":"500k"}"#,
+        )
+        .unwrap();
+
+        create_agent_impl(&state, "a", HarnessKind::ClaudeCode, selection).unwrap();
+
+        let reloaded = lock(&state.projects).get(&project.id).cloned().unwrap();
+        let stored = &reloaded.list_agents().unwrap()[0];
+        assert_eq!(stored.compaction_limit.as_deref(), Some("500k"));
+    }
+
+    #[tokio::test]
     async fn create_agent_normalizes_blank_selections_to_none() {
         let (tmp, state, _) = fresh_state_with_mock();
         register_test_directory(&state, tmp.path().to_str().unwrap());

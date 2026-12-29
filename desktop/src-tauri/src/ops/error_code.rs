@@ -106,8 +106,8 @@ pub fn error_code(error: &AppError) -> &'static str {
         | AppError::WorkflowRunActive { .. }
         | AppError::ReplyInUserWorkflow { .. }
         | AppError::RunStartedByUser { .. } => INVALID_ARGUMENT,
-        // Includes `TimedOut`, `ListingTimedOut`, `Interrupted`,
-        // `WorkIntakeClosed`, and `Internal`: operational failures, not the
+        // Includes `TimedOut`, `ListingTimedOut`, `ContextReadPending`,
+        // `Interrupted`, `WorkIntakeClosed`, and `Internal`: operational failures, not the
         // caller's input. Their messages say to try again, except a
         // shutdown's refusal.
         _ => INTERNAL,
@@ -160,6 +160,7 @@ mod tests {
                 tool: "list_projects",
                 seconds: 50,
             },
+            AppError::ContextReadPending,
             AppError::WorkflowsDirUnavailable,
             AppError::BranchComparisonStale,
         ] {

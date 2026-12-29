@@ -10,8 +10,10 @@ use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use switchboard_core::{AgentId, AgentRecord, Project, ProjectId, SendId};
+use switchboard_harness::model_list::effective_compaction_limit;
 use switchboard_harness::{SystemMarker, Turn, TurnOutcome, TurnStatus, turn_answer_text};
 use switchboard_prompts::{PromptError, ProviderStatus};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -173,6 +175,38 @@ pub struct AgentListing {
     pub activity: Option<AgentActivity>,
 }
 
+/// `record` as a reply shows it: `compaction_limit` is the setting in effect,
+/// so a saved size the agent's model cannot take reads `auto`. For replies
+/// only: saving this record would lose the size.
+pub(crate) fn as_reported(mut record: AgentRecord) -> AgentRecord {
+    record.compaction_limit = effective_compaction_limit(
+        record.harness,
+        record.model.as_deref(),
+        record.compaction_limit.as_deref(),
+    )
+    .map(str::to_owned);
+    record
+}
+
+/// Start or join a read of the agent's session file that records its context.
+/// The receiver turns `true` when the read has finished.
+pub(crate) fn start_context_read(
+    state: &AppState,
+    project_id: ProjectId,
+    agent: &AgentRecord,
+    home_dir: &Path,
+) -> Result<watch::Receiver<bool>, AppError> {
+    let project = project_readonly(state, project_id)?;
+    let agent_id = agent.id;
+    let agent = agent.clone();
+    let home_dir = home_dir.to_path_buf();
+    Ok(state.context.ensure_reading(agent_id, async move {
+        tokio::task::spawn_blocking(move || load_agent_transcript(&project, &agent, &home_dir))
+            .await
+            .map_err(|e| AppError::Internal(format!("transcript load task failed: {e}")))?
+    }))
+}
+
 /// The project's roster with each agent's model, effort, quick choices,
 /// whether it would accept a send now, and its context fullness. An agent
 /// nothing has parsed since launch has its file read once, here, waiting
@@ -192,14 +226,7 @@ pub async fn list_agents(
         if state.context.lookup(record.id) != ContextState::Unknown {
             continue;
         }
-        let project = project_readonly(state, project_id)?;
-        let agent = record.clone();
-        let home_dir = home_dir.to_path_buf();
-        reads.push(state.context.ensure_reading(record.id, async move {
-            tokio::task::spawn_blocking(move || load_agent_transcript(&project, &agent, &home_dir))
-                .await
-                .map_err(|e| AppError::Internal(format!("transcript load task failed: {e}")))?
-        }));
+        reads.push(start_context_read(state, project_id, record, home_dir)?);
     }
     if !reads.is_empty() {
         let finished = futures::future::join_all(reads.into_iter().map(|mut done| async move {
@@ -233,7 +260,7 @@ pub async fn list_agents(
                 ContextState::Unknown => (None, true),
             };
             Some(AgentListing {
-                record,
+                record: as_reported(record),
                 busy,
                 context,
                 context_pending,

@@ -855,6 +855,16 @@ impl TestEnv {
         std::fs::write(&path, body).unwrap();
     }
 
+    /// Make every reply in the agent's current Claude session file report this
+    /// many input tokens.
+    pub fn set_claude_input_tokens(&self, project_id: ProjectId, agent_id: AgentId, tokens: u64) {
+        let path = self.current_claude_session_path(project_id, agent_id);
+        let session = std::fs::read_to_string(&path).unwrap();
+        let resized = session.replace("\"input_tokens\":10", &format!("\"input_tokens\":{tokens}"));
+        assert_ne!(resized, session, "the session has a reply");
+        std::fs::write(&path, resized).unwrap();
+    }
+
     /// Append one completed-looking turn (prompt, answer, message id `key`)
     /// to the agent's current Claude session file, as Claude writes a reply's
     /// first cycle, end-of-turn marker included, while the turn still runs.

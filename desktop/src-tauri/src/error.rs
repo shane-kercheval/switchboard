@@ -778,6 +778,14 @@ pub enum AppError {
     )]
     ListingTimedOut { tool: &'static str, seconds: u64 },
 
+    /// A new compaction limit is checked against the conversation's size, and
+    /// the read of the session file that gives it is still running. Its own
+    /// variant because [`AppError::TimedOut`] says that nothing was sent.
+    #[error(
+        "the read of the agent's session file did not finish, so the compaction limit could not be checked against the conversation's current size; nothing changed, so call set_agent_model_and_effort again"
+    )]
+    ContextReadPending,
+
     /// A fan-out under `refuse` found these recipients busy up front, so the
     /// whole send was refused and nothing was dispatched. Names rather than
     /// ids because the message is what the caller reads; the ids are in the

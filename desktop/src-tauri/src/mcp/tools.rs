@@ -29,7 +29,7 @@ use rmcp::schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use switchboard_core::{AgentId, HarnessKind, ProjectId, SendId};
+use switchboard_core::{AUTO_COMPACTION_LIMIT, AgentId, HarnessKind, ProjectId, SendId};
 use switchboard_harness::antigravity::model_catalog;
 use switchboard_harness::model_list;
 use switchboard_workflow::InputValue;
@@ -39,7 +39,7 @@ use uuid::Uuid;
 use crate::commands::ForwardSourceRef;
 use crate::error::AppError;
 use crate::ops::budget::{BudgetSpec, Budgeted, fit};
-use crate::ops::change::{self, SelectionChange};
+use crate::ops::change::{self, SelectionChange, SelectionChanges};
 use crate::ops::compact::{self, CompactRequest};
 use crate::ops::fork::{self, ForkRequest};
 use crate::ops::handle::AppStateHandle;
@@ -159,12 +159,77 @@ account. A Claude reading is as old as the newest Claude reply anywhere in the a
 Antigravity readings can predate the turn that just finished. Each window's observed_at says. \
 Call get_usage to refresh Codex and Antigravity when eligible.";
 
-/// The picker models and provider effort levels for both selection tools.
-fn known_models() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(known_models_text);
+/// What `create_agent` and `set_agent_model_and_effort` share: the rules for the
+/// values they take, then the compaction limits and the models.
+fn selection_rules() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "{SELECTION_RULES}\n{}\n{}",
+            compaction_limits_text(),
+            known_models_text()
+        )
+    });
     &TEXT
 }
 
+const SELECTION_RULES: &str = "\
+Clearing model or effort leaves that choice to the harness. Clearing compaction_limit sets auto \
+for Claude Code and Codex, and changes nothing for Antigravity. For Antigravity, clearing the \
+model while effort remains returns invalid_argument: clear both.
+An explicit effort or compaction_limit that a known model does not take returns invalid_argument \
+with the values it takes. A kept or inherited effort that the model does not take becomes the \
+highest level it takes at or below it, or the lowest if none qualifies, and is cleared when the \
+model takes none. Switchboard passes unknown model ids and retired Antigravity ids through \
+without checking effort, and an unknown id takes every compaction_limit of its harness; the next \
+turn can fail with the harness's error.
+The returned record shows what was saved, except that compaction_limit is the setting in effect: \
+auto while the model cannot take the saved size. list_agents shows the quick choices, which do \
+not restrict MCP.";
+
+fn compaction_limits_text() -> String {
+    let mut lines = vec![
+        "compaction_limit is a size in tokens. A little before the conversation reaches it, the \
+         harness replaces older messages with a summary. The values:"
+            .to_owned(),
+    ];
+    for (label, list, choice) in [
+        (
+            "claude_code",
+            model_list::claude_code(),
+            "1m is a Claude agent's default. auto is Claude Code's own lower limit, which uses \
+             less of the user's plan.",
+        ),
+        (
+            "codex",
+            model_list::codex(),
+            "auto is the default: Codex's own limit for the model. 828k is the largest limit, for \
+             more room between your own compactions, and uses more of the plan's allowance.",
+        ),
+    ] {
+        let Ok(list) = list else { continue };
+        let values: Vec<&str> = std::iter::once(AUTO_COMPACTION_LIMIT)
+            .chain(
+                list.compaction_limits
+                    .iter()
+                    .map(|limit| limit.value.as_str()),
+            )
+            .collect();
+        let mut line = format!("- {label}: {}. {choice}", values.join(", "));
+        let only_auto: Vec<&str> = list
+            .callable_models()
+            .map(|model| model.value.as_str())
+            .filter(|id| list.fitting_compaction_limits(Some(id)).next().is_none())
+            .collect();
+        if !only_auto.is_empty() {
+            line = format!("{line} Only auto on {}.", only_auto.join(", "));
+        }
+        lines.push(line);
+    }
+    lines.push("- antigravity: no compaction limit. Leave it out.".to_owned());
+    lines.join("\n")
+}
+
+/// The picker models and provider effort levels.
 fn known_models_text() -> String {
     let mut lines = vec!["Suggested model ids and provider effort levels:".to_owned()];
     for (harness, label, list) in [
@@ -227,19 +292,29 @@ fn describe_model_efforts<'a>(
         offered.collect::<Vec<_>>().join(", "),
         levels.join(", ")
     )];
-    for (id, efforts) in models {
-        if efforts.is_empty() {
-            sentences.push(format!("{id} takes no effort."));
-            continue;
-        }
+    let mut without: Vec<(String, Vec<&str>)> = Vec::new();
+    for &(id, efforts) in &models {
         let missing: Vec<_> = levels
             .iter()
             .copied()
             .filter(|level| !efforts.iter().any(|effort| effort.as_str() == *level))
             .collect();
-        if !missing.is_empty() {
-            sentences.push(format!("{id} does not support {}.", missing.join(" or ")));
+        let what = match (efforts.is_empty(), missing.is_empty()) {
+            (true, _) => "No effort level".to_owned(),
+            (false, true) => continue,
+            (false, false) => format!("Not {}", missing.join(" or ")),
+        };
+        match without.iter_mut().find(|(same, _)| *same == what) {
+            Some((_, ids)) => ids.push(id),
+            None => without.push((what, vec![id])),
         }
+    }
+    sentences.extend(
+        without
+            .into_iter()
+            .map(|(what, ids)| format!("{what} on {}.", ids.join(", "))),
+    );
+    for (id, efforts) in models {
         for effort in efforts
             .iter()
             .filter(|effort| change::mcp_effort_is_restricted(harness, effort))
@@ -345,14 +420,19 @@ tools! {
          left out, as the window's project list leaves them out; pass include_archived: true to \
          list them too. Archived projects remain readable and stoppable. Call unarchive_project before starting new work.";
     ListAgents = "list_agents" (ProjectArgs) [Read, Look]
-        "A project's agents: id, name, harness, model, effort, the quick-choice lists of models \
-         and efforts, busy, and context. busy is an observation: the user or a workflow can occupy \
+        "A project's agents: id, name, harness, model, effort, compaction_limit, the quick-choice \
+         lists of models and efforts, busy, and context. compaction_limit is the setting in effect, \
+         auto while the agent's model cannot take its saved size. busy is an observation: the user or a workflow can occupy \
          an idle agent before your next send. context is how full the agent's context is after \
          its newest finished turn, or after a newer compaction: {used_tokens, window_tokens, \
          window_fraction, compaction_limit_tokens, compaction_limit_fraction}. window_fraction is \
          the share of the model's context window in use. compaction_limit_fraction is the share of \
          the agent's compaction limit in use, the figure Switchboard's sidebar shows and the one \
-         to use for deciding when to compact the agent. context is null when nothing has reported \
+         to use for deciding when to compact the agent. Each harness compacts a little before that \
+         share reaches 1, and above 1 the conversation is larger than the limit. For a Codex agent, \
+         compaction_limit_tokens is the window its last turn ran with, so a new limit or model shows \
+         after its next turn. For a Claude agent on auto with a model Switchboard's tables do not \
+         list, it is the context window. context is null when nothing has reported \
          it or the harness reports no window (Antigravity). It is the latest Switchboard observed: \
          a turn the agent ran outside Switchboard (continued in a terminal) shows after \
          Switchboard's next turn for it or the window's next reread. context_pending is true \
@@ -493,34 +573,27 @@ tools! {
          the project as list_projects lists it but without status, with changed: false when it \
          was not archived. Call separately before retrying work that returned project_archived.";
     CreateAgent = "create_agent" (CreateAgentArgs) [Additive, SetUp]
-        format!("Add an agent to a project. An archived project returns project_archived. Call unarchive_project first. harness is claude_code, codex, or antigravity. Omitted or null model and effort \
-         inherit Settings. A blank string clears a field, which leaves that choice to the harness. \
-         For Antigravity, clearing the model while effort remains returns invalid_argument. \
-         Pass a blank effort too, since null inherits Settings. For a known model, the tool refuses \
-         incompatible explicit effort with invalid_argument and lists accepted levels or says \
-         the model takes no effort. Switchboard replaces an incompatible inherited effort \
-         with the highest accepted level at or below it, or the lowest accepted level if none \
-         qualifies. It clears inherited effort for a model that takes none. Switchboard passes \
-         unknown model ids and retired Antigravity ids through without checking effort. The next turn can fail \
-         with the harness's error. The returned record shows what was saved. list_agents shows \
-         the quick choices, which do not restrict MCP. To change the selection later, use \
-         set_agent_model_and_effort.\n{}", known_models());
+        format!("Add an agent to a project. An archived project returns project_archived. Call unarchive_project first. \
+         harness is claude_code, codex, or antigravity. An omitted or null model, effort, or \
+         compaction_limit inherits Settings, and a blank string clears it. An inherited compaction_limit the model \
+         cannot take is saved, and the agent is on auto. To change the selection later, use \
+         set_agent_model_and_effort.\n{}", selection_rules());
     RenameAgent = "rename_agent" (RenameAgentArgs) [Additive, SetUp]
         "Rename an agent. Its id does not change.";
     SetAgentModelAndEffort = "set_agent_model_and_effort" (SetAgentModelAndEffortArgs) [Additive, SetUp]
-        format!("Change the model, effort, or both for the agent's next turn. Omit a field to keep it, \
-         or pass null or a blank string to clear it, which leaves that choice to the harness. \
-         With neither field, it returns the current record and leaves the saved selection as it is. \
-         For Antigravity, clearing the model while effort remains \
-         returns invalid_argument. Clear the effort too with null or a blank string. For a known model, \
-         the tool refuses incompatible explicit effort with \
-         invalid_argument and lists accepted levels or says the model takes no effort. On a \
-         model-only update, Switchboard replaces an incompatible kept effort with the highest \
-         accepted level at or below it, or the lowest accepted level if none qualifies. It clears \
-         kept effort for a model that takes none. Switchboard passes unknown model ids and retired \
-         Antigravity ids through without checking effort. The next turn can fail with the harness's error. The \
-         returned record shows what was saved. list_agents shows the quick choices, which do \
-         not restrict MCP.\n{}", known_models());
+        format!("Change an agent's model, effort, and compaction_limit, in any combination, for its next turn. \
+         Omit a field to keep it, or pass null or a blank string to clear it. With none of them, it \
+         returns the current record and changes nothing.\n\
+         A new compaction_limit has to be larger than the conversation, or the harness would \
+         compact at once: otherwise the call returns invalid_argument with both numbers and the \
+         lowest limit that can be set now, and nothing changes. The limit already in effect is \
+         always accepted. When Switchboard has to read the conversation's size from its session \
+         file and the read is still running, the call returns an error that says to call again.\n\
+         A change of model that leaves the limit as it was is saved even when the conversation has \
+         reached the limit on the new model. The result then carries warning, which says the \
+         harness may replace older messages with a summary on the next message. It carries none \
+         while Switchboard holds no size for the agent, such as after a restart: call list_agents \
+         first, which reads it.\n{}", selection_rules());
     RemoveAgent = "remove_agent" (AgentArgs) [Acts, SetUp]
         "Remove an agent from its project for good: Switchboard's record of it goes, and its \
          card and conversation leave the window. Nothing brings it back; only the harness's own \
@@ -539,9 +612,9 @@ tools! {
          the window, so read it. Refuses a running or completed run.";
     CompactAgent = "compact_agent" (CompactArgs) [Acts, Act]
         "Call unarchive_project first if the destination is archived (project_archived). Compact an agent's conversation: its harness summarizes the history so far and continues \
-         from the summary, freeing context. Read context from list_agents to decide when: the \
-         harness compacts on its own once the context fills, possibly mid-task, so compact between \
-         tasks while context is high. Claude Code and Codex agents only (compaction_unsupported \
+         from the summary, freeing context. Read compaction_limit_fraction in the agent's context (list_agents, or a finished wait) to decide when: \
+         the harness compacts on its own a little before it reaches 1, possibly mid-task, so compact between \
+         tasks while it is high. Claude Code and Codex agents only (compaction_unsupported \
          otherwise); the agent must have replied \
          at least once (no_session), and a Claude fork must have had its first turn \
          (fork_not_materialized). The compaction waits behind the agent's running and queued work \
@@ -961,6 +1034,11 @@ pub struct CreateAgentArgs {
     /// Settings, or pass a blank string to clear it.
     #[serde(default)]
     effort: Option<String>,
+    /// The size near which the harness replaces older messages with a summary: a
+    /// value from this tool's description that the model takes. Omit or pass
+    /// null to inherit Settings, or pass a blank string to clear it.
+    #[serde(default)]
+    compaction_limit: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -994,6 +1072,13 @@ pub struct SetAgentModelAndEffortArgs {
     #[serde(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
     effort: SelectionChange,
+    /// The size near which the harness replaces older messages with a summary: a
+    /// value from this tool's description that the model takes. A new limit has
+    /// to be larger than the conversation. Omit to keep it, or pass null or a
+    /// blank string to clear it.
+    #[serde(default)]
+    #[schemars(with = "Option<String>", transform = without_default)]
+    compaction_limit: SelectionChange,
 }
 
 /// Drops the `"default": null` that `#[serde(default)]` writes into a field's
@@ -1652,6 +1737,7 @@ pub async fn call(tool: ToolName, args: JsonObject, cx: &CallContext) -> Result<
                 a.harness.into(),
                 a.model,
                 a.effort,
+                a.compaction_limit,
             )?)
         }
         ToolName::RenameAgent => {
@@ -1665,13 +1751,23 @@ pub async fn call(tool: ToolName, args: JsonObject, cx: &CallContext) -> Result<
         }
         ToolName::SetAgentModelAndEffort => {
             let a: SetAgentModelAndEffortArgs = parse(args)?;
-            Reply::plain(&change::set_agent_model_and_effort(
-                state,
-                a.project_id,
-                a.agent_id,
-                &a.model,
-                &a.effort,
-            )?)
+            let changes = SelectionChanges {
+                model: a.model,
+                effort: a.effort,
+                compaction_limit: a.compaction_limit,
+                ..SelectionChanges::default()
+            };
+            Reply::plain(
+                &change::set_agent_model_and_effort(
+                    state,
+                    a.project_id,
+                    a.agent_id,
+                    &changes,
+                    cx.home(),
+                    &cx.cancel,
+                )
+                .await?,
+            )
         }
         ToolName::RemoveAgent => {
             let a: AgentArgs = parse(args)?;

@@ -53,6 +53,7 @@ pub(crate) struct CompactionTarget<'a> {
     pub cwd: &'a Path,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    pub context_window: Option<u32>,
 }
 
 /// The three requests, in the order they are written.
@@ -61,10 +62,11 @@ pub(crate) struct CompactionTarget<'a> {
 /// next turn, because Codex records each turn's settings in its `turn_context`
 /// and the compaction is a turn:
 ///
-/// - The agent's model, and its effort through `config`, mirroring the `-m`
-///   and `-c model_reasoning_effort=…` that `build_args` passes. Absent when
-///   the agent has none, as there. Verified 2026-10-12: a compaction resumed
-///   with effort `medium` on a `low` thread recorded `medium`.
+/// - The agent's model, and its effort and context window through `config`,
+///   mirroring the `-m`, `-c model_reasoning_effort=…` and `-c
+///   model_context_window=…` that `build_args` passes. Absent when the agent
+///   has none, as there. Verified 2026-10-12: a compaction resumed with effort
+///   `medium` on a `low` thread recorded `medium`.
 /// - `sandbox: "danger-full-access"` and `approvalPolicy: "never"`, the
 ///   settings `--dangerously-bypass-approvals-and-sandbox` gives `codex exec`.
 ///   Without them the compaction turn records sandbox `read-only` (both
@@ -84,8 +86,15 @@ pub(crate) fn requests(target: &CompactionTarget<'_>) -> [String; 3] {
     if let Some(model) = target.model {
         resume["model"] = model.into();
     }
+    let mut config = serde_json::Map::new();
     if let Some(effort) = target.effort {
-        resume["config"] = serde_json::json!({ "model_reasoning_effort": effort });
+        config.insert("model_reasoning_effort".to_owned(), effort.into());
+    }
+    if let Some(window) = target.context_window {
+        config.insert("model_context_window".to_owned(), window.into());
+    }
+    if !config.is_empty() {
+        resume["config"] = config.into();
     }
     [
         app_server::initialize_request(INITIALIZE_ID),

@@ -549,6 +549,69 @@ async fn the_requests_resume_the_thread_with_the_agents_settings_then_compact_it
     assert_eq!(requests[2]["params"]["threadId"], THREAD);
 }
 
+/// The `config` an agent's compaction puts in its `thread/resume` request.
+async fn resume_config_of(agent: &AgentRecord) -> Option<serde_json::Value> {
+    let root = tempfile::TempDir::new().unwrap();
+    let requests_path = root.path().join("requests.jsonl");
+    let staged = Staged::new(&format!(
+        "// stdin_lines_to:3:{}\n{}",
+        requests_path.display(),
+        ended("completed", &serde_json::Value::Null)
+    ));
+    let Ok(stream) = staged
+        .adapter()
+        .compact(
+            agent,
+            &staged.cwd,
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+    else {
+        panic!("compact should start");
+    };
+    let _: Vec<AdapterEvent> = stream.collect().await;
+    let requests = std::fs::read_to_string(&requests_path).unwrap();
+    let resume: serde_json::Value = serde_json::from_str(requests.lines().nth(1).unwrap()).unwrap();
+    resume["params"].get("config").cloned()
+}
+
+#[tokio::test]
+async fn a_compaction_resumes_the_thread_with_the_agents_window() {
+    for (effort, limit, config) in [
+        (
+            Some("medium"),
+            "828k",
+            Some(serde_json::json!({
+                "model_reasoning_effort": "medium",
+                "model_context_window": 872_000,
+            })),
+        ),
+        (
+            None,
+            "475k",
+            Some(serde_json::json!({ "model_context_window": 500_000 })),
+        ),
+        (
+            Some("medium"),
+            "auto",
+            Some(serde_json::json!({ "model_reasoning_effort": "medium" })),
+        ),
+        (None, "auto", None),
+    ] {
+        let agent = AgentRecord {
+            effort: effort.map(str::to_owned),
+            compaction_limit: Some(limit.to_owned()),
+            ..agent()
+        };
+        assert_eq!(
+            resume_config_of(&agent).await,
+            config,
+            "{effort:?} on {limit}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_agent_with_no_model_or_effort_sends_neither() {
     // As `codex exec` gets no `-m` or `-c` for them, so Codex picks.

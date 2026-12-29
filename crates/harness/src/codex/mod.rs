@@ -59,6 +59,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapter::{DispatchError, EventStream, HarnessAdapter};
 use crate::events::{AdapterEvent, FailureKind, TurnId, TurnOutcome, TurnUsage};
 use crate::facets::ToolFacet;
+use crate::model_list;
 
 use parser::{CodexParserState, parse_line};
 use session_file::{Enrichment, TokioSleeper};
@@ -400,6 +401,7 @@ impl HarnessAdapter for CodexAdapter {
             cwd,
             model: agent.model.as_deref(),
             effort: agent.effort.as_deref(),
+            context_window: context_window_override(agent),
         });
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -459,6 +461,7 @@ fn build_args(
         ];
         push_trust_flag(&mut args, trust);
         push_selection_flags(&mut args, agent.model.as_deref(), agent.effort.as_deref());
+        push_window_flag(&mut args, agent);
         args.extend_from_slice(overrides);
         // End-of-options separator so the positionals (session id and,
         // critically, the prompt) are never parsed as flags. Without it a
@@ -480,6 +483,7 @@ fn build_args(
         // sets to the project's folder.
         args.extend(["-C".to_owned(), ".".to_owned()]);
         push_selection_flags(&mut args, agent.model.as_deref(), agent.effort.as_deref());
+        push_window_flag(&mut args, agent);
         args.extend_from_slice(overrides);
         // End-of-options separator (see the resume branch) — guards the
         // prompt positional against a leading `-`.
@@ -512,6 +516,23 @@ fn push_selection_flags(args: &mut Vec<String>, model: Option<&str>, effort: Opt
     if let Some(effort) = effort {
         args.push("-c".to_owned());
         args.push(format!("model_reasoning_effort={effort}"));
+    }
+}
+
+/// The raw context window to run `agent` with, or `None` for Codex's own
+/// default. Codex has no separate compaction limit: it compacts near the end of
+/// its window, so the agent's limit sets the window.
+fn context_window_override(agent: &AgentRecord) -> Option<u32> {
+    model_list::compaction_size_in_effect(agent)?.model_context_window
+}
+
+/// Append the agent's window. Codex keeps none with a thread, so every turn
+/// passes it. Not part of [`push_selection_flags`], which a fork uses too: a
+/// fork calls no model, and its first turn passes the window.
+fn push_window_flag(args: &mut Vec<String>, agent: &AgentRecord) {
+    if let Some(window) = context_window_override(agent) {
+        args.push("-c".to_owned());
+        args.push(format!("model_context_window={window}"));
     }
 }
 
@@ -2048,6 +2069,36 @@ mod tests {
         let sep = args.iter().position(|a| a == "--").unwrap();
         assert!(model_pos < sep, "-m must precede `--`; got {args:?}");
         assert!(effort_pos < sep, "-c must precede `--`; got {args:?}");
+    }
+
+    #[test]
+    fn build_args_passes_the_window_of_a_size_on_a_first_turn_and_a_resume() {
+        for (model, saved, window) in [
+            (Some("gpt-6.2-sol"), "475k", Some("500000")),
+            (None, "828k", Some("872000")),
+            (Some("gpt-6.2-sol"), "auto", None),
+            (Some("gpt-6.2-sol"), "700k", None),
+        ] {
+            let agent = AgentRecord {
+                model: model.map(str::to_owned),
+                compaction_limit: Some(saved.to_owned()),
+                ..codex_test_agent()
+            };
+            for resume in [None, Some(RESUME_THREAD_ID)] {
+                let args = build_args(&agent, "hello", resume, &[], true);
+                let sep = args.iter().position(|a| a == "--").unwrap();
+                let passed: Vec<&str> = args[..sep]
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-c")
+                    .filter_map(|pair| pair[1].strip_prefix("model_context_window="))
+                    .collect();
+                assert_eq!(
+                    passed,
+                    Vec::from_iter(window),
+                    "{saved} on {resume:?}: {args:?}"
+                );
+            }
+        }
     }
 
     #[test]

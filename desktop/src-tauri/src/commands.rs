@@ -6123,9 +6123,7 @@ pub fn agent_session_info_impl(
     };
 
     let resume_command = resume_ref
-        .and_then(|r| {
-            switchboard_harness::interactive_resume_command(agent.harness, &r, &directory)
-        })
+        .and_then(|r| switchboard_harness::interactive_resume_command(&agent, &r, &directory))
         .map(|tokens| {
             let args = tokens
                 .iter()
@@ -12174,6 +12172,9 @@ mod tests {
         );
     }
 
+    /// The model, effort and compaction limit in effect a dispatch ran with.
+    type RecordedSelection = (Option<String>, Option<String>, Option<String>);
+
     /// Claude adapter for the forward↔queue tests. Records every dispatched
     /// prompt in dispatch order, and parks its `park_at`-th dispatch until `gate`
     /// fires — holding that turn deterministically in flight so a send queues
@@ -12188,8 +12189,6 @@ mod tests {
     /// exactly one agent may dispatch through it per test. A second dispatching
     /// Claude agent would interleave into the same counter and silently draw
     /// another agent's scripted turn.
-    type RecordedSelection = (Option<String>, Option<String>);
-
     struct GatedRecordingAdapter {
         prompts: Arc<Mutex<Vec<String>>>,
         selections: Option<Arc<Mutex<Vec<RecordedSelection>>>>,
@@ -12262,7 +12261,16 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             lock(&self.prompts).push(prompt.to_owned());
             if let Some(selections) = &self.selections {
-                lock(selections).push((agent.model.clone(), agent.effort.clone()));
+                lock(selections).push((
+                    agent.model.clone(),
+                    agent.effort.clone(),
+                    model_list::effective_compaction_limit(
+                        agent.harness,
+                        agent.model.as_deref(),
+                        agent.compaction_limit.as_deref(),
+                    )
+                    .map(str::to_owned),
+                ));
             }
             if let Some(chrome) = &self.chrome {
                 lock(chrome).push(options.chrome_integration);
@@ -18339,7 +18347,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             effort: Some("high".to_owned()),
             model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
             effort_choices: vec!["high".to_owned(), "medium".to_owned()],
-            compaction_limit: None,
+            compaction_limit: Some("500k".to_owned()),
         };
         set_agent_selection_impl(&state, agent.id, initial.clone()).unwrap();
 
@@ -18355,8 +18363,11 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             &state,
             agent.id,
             AgentSelection {
-                model: Some("sonnet".to_owned()),
+                // A 200K model, which no size fits, so its own send runs on `auto`
+                // while the send queued before it keeps 500k.
+                model: Some("claude-sonnet-4-6".to_owned()),
                 effort: Some("medium".to_owned()),
+                compaction_limit: Some("1m".to_owned()),
                 ..initial
             },
         )
@@ -18370,12 +18381,19 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             emitter.wait_for_type("agent_idle", 1),
         )
         .await;
+        let recorded = |model: &str, effort: &str, limit: &str| {
+            (
+                Some(model.to_owned()),
+                Some(effort.to_owned()),
+                Some(limit.to_owned()),
+            )
+        };
         assert_eq!(
             *lock(&selections),
             vec![
-                (Some("opus".to_owned()), Some("high".to_owned())),
-                (Some("opus".to_owned()), Some("high".to_owned())),
-                (Some("sonnet".to_owned()), Some("medium".to_owned())),
+                recorded("opus", "high", "500k"),
+                recorded("opus", "high", "500k"),
+                recorded("claude-sonnet-4-6", "medium", "auto"),
             ]
         );
     }

@@ -312,13 +312,16 @@ pub enum TurnKind {
     ContextReport,
 }
 
-/// The model/effort-dependent part of an agent record captured for one send.
-/// Ephemeral by design: it rides only in the in-memory queue; durable history
-/// records the harness-reported model/effort on the resulting turn.
+/// The part of an agent record captured for one send. Ephemeral by design: it
+/// rides only in the in-memory queue; durable history records the
+/// harness-reported model/effort on the resulting turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectionSnapshot {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The saved setting. The adapter works out the one in effect from it and
+    /// the model above when the turn starts.
+    pub compaction_limit: Option<String>,
 }
 
 /// Delivered once, when an awaited send's turn reaches a terminal state, over
@@ -2449,6 +2452,10 @@ async fn run_turn(
     if let Some(selection) = &item.selection {
         context.agent.model.clone_from(&selection.model);
         context.agent.effort.clone_from(&selection.effort);
+        context
+            .agent
+            .compaction_limit
+            .clone_from(&selection.compaction_limit);
     }
     let DispatchContext {
         adapter,

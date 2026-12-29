@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/svelte";
+import { tick } from "svelte";
 import type {
   AgentRecord,
   AgentSelectionChanges,
@@ -474,7 +475,7 @@ describe("Sidebar", () => {
     await openAgentActions();
     await fireEvent.click(screen.getByTestId("agent-action-resume"));
     await waitFor(() => expect(screen.getByTestId("resume-panel")).toBeInTheDocument());
-    expect(screen.getByTestId("resume-command")).toHaveTextContent("claude --resume abc");
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("claude --resume abc");
 
     await fireEvent.click(screen.getByTestId("resume-copy"));
     expect(copyTextMock).toHaveBeenCalledWith(
@@ -498,12 +499,138 @@ describe("Sidebar", () => {
     render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] } });
     await openAgentActions();
     await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    await screen.findByTestId("resume-command");
     await fireEvent.click(screen.getByTestId("resume-run-terminal"));
 
     expect(await screen.findByTestId("resume-launch-error")).toHaveTextContent(
       "Terminal automation was denied",
     );
     expect(screen.getByTestId("resume-panel")).toBeInTheDocument();
+  });
+
+  it("shows the resume command for the limit the agent has now, and none until it is known", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    const command = (extra: string) => ({
+      session_file: "/sessions/alice.jsonl",
+      resume_command: `cd '/proj' && claude --resume abc --dangerously-skip-permissions${extra}`,
+    });
+    agentSessionInfoMock.mockResolvedValue(command(" --autocompact 1000000"));
+    const { rerender } = render(Sidebar, {
+      props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] },
+    });
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("--autocompact 1000000");
+    await fireEvent.click(screen.getByTestId("dialog-close"));
+
+    await rerender({ agents: [{ ...CLAUDE_AGENT, compaction_limit: "auto" }] });
+    let answer!: (info: ReturnType<typeof command>) => void;
+    agentSessionInfoMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+
+    expect(await screen.findByTestId("resume-command-unavailable")).toHaveTextContent("Loading");
+    expect(screen.queryByTestId("resume-command")).toBeNull();
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+    expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
+
+    answer(command(""));
+    expect(await screen.findByTestId("resume-command")).not.toHaveTextContent("--autocompact");
+    await fireEvent.click(screen.getByTestId("resume-copy"));
+    expect(copyTextMock).toHaveBeenLastCalledWith(command("").resume_command);
+    expect(screen.getByTestId("resume-run-terminal")).toBeEnabled();
+  });
+
+  it("ignores a resume command that arrives after its dialog closed, and shows a failed fetch", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    agentSessionInfoMock.mockResolvedValue({
+      session_file: "/sessions/alice.jsonl",
+      resume_command: "stale",
+    });
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] } });
+    let answer!: (info: { session_file: string; resume_command: string }) => void;
+    await openAgentActions();
+    const resume = await screen.findByTestId("agent-action-resume");
+    agentSessionInfoMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await fireEvent.click(resume);
+    await fireEvent.click(await screen.findByTestId("dialog-close"));
+
+    agentSessionInfoMock.mockRejectedValue(new Error("the project folder is gone"));
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    await waitFor(() =>
+      expect(screen.getByTestId("resume-command-unavailable")).toHaveTextContent(
+        "Couldn't get the command: the project folder is gone",
+      ),
+    );
+    answer({ session_file: "/sessions/alice.jsonl", resume_command: "stale" });
+    await tick();
+    expect(screen.queryByTestId("resume-command")).toBeNull();
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+    expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
+  });
+
+  it("says so when the agent no longer has a session to resume", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    agentSessionInfoMock.mockResolvedValue({
+      session_file: "/sessions/alice.jsonl",
+      resume_command: "resume alice",
+    });
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] } });
+    await openAgentActions();
+    const resume = await screen.findByTestId("agent-action-resume");
+    agentSessionInfoMock.mockResolvedValue({ session_file: null, resume_command: null });
+    await fireEvent.click(resume);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("resume-command-unavailable")).toHaveTextContent(
+        "Couldn't get the command: This agent has no session to resume.",
+      ),
+    );
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+    expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
+  });
+
+  it("does not show one agent's late resume command in another agent's dialog", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    await state.registerAgent(CODEX_AGENT);
+    const info = (name: string) => ({
+      session_file: `/sessions/${name}.jsonl`,
+      resume_command: `resume ${name}`,
+    });
+    agentSessionInfoMock.mockImplementation(async (id: string) =>
+      info(id === CLAUDE_AGENT.id ? "alice" : "bob"),
+    );
+    render(Sidebar, {
+      props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT, CODEX_AGENT] },
+    });
+    await openAgentActions(0);
+    const resumeAlice = await screen.findByTestId("agent-action-resume");
+    let answerAlice!: (value: ReturnType<typeof info>) => void;
+    let answerBob!: (value: ReturnType<typeof info>) => void;
+    agentSessionInfoMock.mockImplementation(
+      (id: string) =>
+        new Promise((resolve) => {
+          if (id === CLAUDE_AGENT.id) answerAlice = resolve;
+          else answerBob = resolve;
+        }),
+    );
+    await fireEvent.click(resumeAlice);
+    await fireEvent.click(await screen.findByTestId("dialog-close"));
+    await openAgentActions(1);
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+
+    answerAlice(info("alice"));
+    await tick();
+    expect(screen.queryByTestId("resume-command")).toBeNull();
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+
+    answerBob(info("bob"));
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("resume bob");
   });
 
   it("says a session file Codex has compressed opens as a copy", async () => {
@@ -572,13 +699,14 @@ describe("Sidebar", () => {
 
     await openAgentActions(0);
     await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    await screen.findByTestId("resume-command");
     await fireEvent.click(screen.getByTestId("resume-run-terminal"));
     expect(resumeAgentInTerminalMock).toHaveBeenCalledTimes(1);
 
     await fireEvent.click(screen.getByTestId("dialog-close"));
     await openAgentActions(1);
     await fireEvent.click(await screen.findByTestId("agent-action-resume"));
-    expect(screen.getByTestId("resume-command")).toHaveTextContent("resume bob");
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("resume bob");
     expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
 
     rejectLaunch(new Error("alice launch failed late"));

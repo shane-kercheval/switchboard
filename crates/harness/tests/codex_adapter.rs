@@ -2056,6 +2056,21 @@ async fn a_turn_reads_the_codex_version_in_its_own_folder() {
 }
 
 #[tokio::test]
+async fn a_turn_hands_the_process_its_context_window() {
+    let agent = AgentRecord {
+        compaction_limit: Some("828k".to_owned()),
+        ..codex_agent()
+    };
+    let (_, argv) = turn_with_own_server(&agent, "").await;
+    assert!(
+        argv[..separator_at(&argv)]
+            .windows(2)
+            .any(|pair| pair == ["-c", "model_context_window=872000"]),
+        "{argv:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_first_turn_passes_the_own_server_overrides_before_the_prompt() {
     let (events, argv) = turn_with_own_server(&codex_agent(), SWITCHBOARD_ENTRY).await;
 

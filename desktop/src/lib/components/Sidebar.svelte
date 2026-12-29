@@ -312,11 +312,38 @@
   const resumeAgent = $derived(
     resumeAgentId === null ? null : (agents.find((agent) => agent.id === resumeAgentId) ?? null),
   );
-  const resumeInfo = $derived(
-    resumeAgentId === null ? null : (sessionInfoByAgent[resumeAgentId] ?? null),
+  /// The open dialog's command, or why there is none. `null` while it loads.
+  /// Fetched for each opening instead of read from `sessionInfoByAgent`, which
+  /// keeps the first command it got: the command carries the agent's compaction
+  /// limit, so a kept one can name a limit the agent no longer has.
+  let resumeCommand = $state<{ ok: true; text: string } | { ok: false; reason: string } | null>(
+    null,
   );
+  let resumeOpening = 0;
+
+  function openResume(agentId: AgentId): void {
+    const opening = ++resumeOpening;
+    resumeAgentId = agentId;
+    resumeLaunchError = null;
+    resumeCommand = null;
+    resumeOpen = true;
+    const settle = (result: NonNullable<typeof resumeCommand>): void => {
+      if (opening === resumeOpening) resumeCommand = result;
+    };
+    agentSessionInfo(agentId).then(
+      ({ resume_command }) =>
+        settle(
+          resume_command === null
+            ? { ok: false, reason: "This agent has no session to resume." }
+            : { ok: true, text: resume_command },
+        ),
+      (err: unknown) =>
+        settle({ ok: false, reason: err instanceof Error ? err.message : String(err) }),
+    );
+  }
 
   function closeResume(): void {
+    resumeOpening += 1;
     resumeAgentId = null;
     resumeLaunchError = null;
   }
@@ -394,7 +421,7 @@
     if (forkError !== null && !ids.has(forkError.agentId)) forkError = null;
     if (openSessionError !== null && !ids.has(openSessionError.agentId)) openSessionError = null;
     if (resumeAgentId !== null && !ids.has(resumeAgentId)) {
-      resumeAgentId = null;
+      closeResume();
       resumeOpen = false;
     }
     if (selectionEditingAgentId !== null && !ids.has(selectionEditingAgentId)) closeChange();
@@ -1651,11 +1678,7 @@
                     {/if}
                     {#if sessionInfo?.resume_command}
                       <DropdownMenuItem
-                        onSelect={() => {
-                          resumeAgentId = agent.id;
-                          resumeLaunchError = null;
-                          resumeOpen = true;
-                        }}
+                        onSelect={() => openResume(agent.id)}
                         class="gap-2"
                         data-testid="agent-action-resume"
                       >
@@ -2090,12 +2113,28 @@
       Run this in your terminal to resume this session interactively.
     </p>
     <div class="flex items-center gap-2">
-      <code
-        class="bg-panel text-fg min-w-0 flex-1 rounded-md px-2.5 py-2 font-mono text-xs leading-5 break-all whitespace-pre-wrap"
-        data-testid="resume-command">{resumeInfo?.resume_command ?? ""}</code
-      >
+      {#if resumeCommand?.ok}
+        <code
+          class="bg-panel text-fg min-w-0 flex-1 rounded-md px-2.5 py-2 font-mono text-xs leading-5 break-all whitespace-pre-wrap"
+          data-testid="resume-command">{resumeCommand.text}</code
+        >
+      {:else}
+        <p
+          class={cn(
+            "bg-panel min-w-0 flex-1 rounded-md px-2.5 py-2 text-xs leading-5",
+            resumeCommand === null ? "text-muted" : "text-status-failed",
+          )}
+          role="status"
+          data-testid="resume-command-unavailable"
+        >
+          {resumeCommand === null
+            ? "Loading the command…"
+            : `Couldn't get the command: ${resumeCommand.reason}`}
+        </p>
+      {/if}
       <CopyButton
-        text={resumeInfo?.resume_command ?? ""}
+        text={resumeCommand?.ok ? resumeCommand.text : ""}
+        disabled={!resumeCommand?.ok}
         label="Copy command"
         testid="resume-copy"
         class="shrink-0"
@@ -2105,8 +2144,13 @@
           <button
             {...props}
             type="button"
-            class={cn(ICON_BUTTON_CLASS, "shrink-0")}
-            disabled={resumeLaunching || (resumeAgent !== null && isActive(resumeAgent.id))}
+            class={cn(
+              ICON_BUTTON_CLASS,
+              "shrink-0 disabled:opacity-40 disabled:hover:bg-transparent",
+            )}
+            disabled={!resumeCommand?.ok ||
+              resumeLaunching ||
+              (resumeAgent !== null && isActive(resumeAgent.id))}
             aria-label={`Run in ${preferences.terminal_app}`}
             data-testid="resume-run-terminal"
             onclick={() => void launchResumeInTerminal()}

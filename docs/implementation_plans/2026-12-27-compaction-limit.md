@@ -338,7 +338,7 @@ Each path uses the agent's effective setting, so a record that holds `1m` on a 2
    { "modelSettings": { "opus": { "autoCompactWindow": "auto" } } }
    ```
 
-   Claude Code takes one `--settings`, so the deny list and this member belong to one object, built in one place, and the flag is passed once when the object has any member. The deny list's entries do not change. For `auto` on an agent with no model set, nothing is added, so Claude Code uses the size saved for its default model. A size adds no `modelSettings` member. A setting name the table does not hold adds neither the flag nor a member, and logs a warning.
+   Claude Code takes one `--settings`, so the deny list and this member belong to one object, built in one place, and the flag is passed once when the object has any member. The deny list's entries do not change. For `auto` on an agent with no model set, nothing is added, so Claude Code uses the size saved for its default model. A size adds no `modelSettings` member. A setting name the table does not hold has the effective setting `auto`, so it is passed as `auto` is, with no case of its own and no warning.
 
 2. **Codex.** For a size, `build_args` adds `-c model_context_window=<n>` with the option's `model_context_window`, on a first turn and on a resume, among the flags before the `--` separator. `auto` adds nothing. `fork_args` adds nothing for the limit. `CompactionTarget` carries the same number into `thread/resume`'s `config`.
 

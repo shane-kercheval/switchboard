@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 
 use serde::Deserialize;
-use switchboard_core::{AUTO_COMPACTION_LIMIT, HarnessKind};
+use switchboard_core::{AUTO_COMPACTION_LIMIT, AgentRecord, HarnessKind};
 
 const CLAUDE_CODE: &str = include_str!("../../../desktop/src/lib/claudeCodeModels.json");
 const CODEX: &str = include_str!("../../../desktop/src/lib/codexModels.json");
@@ -172,6 +172,21 @@ pub fn codex() -> Result<&'static ModelList, &'static serde_json::Error> {
     static LIST: LazyLock<Result<ModelList, serde_json::Error>> =
         LazyLock::new(|| serde_json::from_str(CODEX));
     LIST.as_ref()
+}
+
+/// The size in effect for `agent`, or `None` on `auto` and on a harness without
+/// a limit. What a process started for the agent has to be told.
+#[must_use]
+pub fn compaction_size_in_effect(agent: &AgentRecord) -> Option<&'static CompactionLimit> {
+    let effective = effective_compaction_limit(
+        agent.harness,
+        agent.model.as_deref(),
+        agent.compaction_limit.as_deref(),
+    )?;
+    for_harness(agent.harness)?
+        .compaction_limits
+        .iter()
+        .find(|limit| limit.value == effective)
 }
 
 #[cfg(test)]

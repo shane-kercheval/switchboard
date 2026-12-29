@@ -1028,6 +1028,49 @@ async fn dispatch_seeded(
     (terminal_usage(&events), child_home.trim().to_owned())
 }
 
+/// No stream event of a real turn reports the limit, so this is what shows a
+/// turn's process receives it.
+#[tokio::test]
+async fn a_turn_hands_the_process_its_compaction_limit() {
+    let scratch = tempfile::TempDir::new().unwrap();
+    let argv_path = scratch.path().join("argv");
+    let fixture_path = scratch.path().join("turn.jsonl");
+    let recorded = std::fs::read_to_string(fixture("text-only")).unwrap();
+    std::fs::write(
+        &fixture_path,
+        format!("// argv_to:{}\n{recorded}", argv_path.display()),
+    )
+    .unwrap();
+    let agent = AgentRecord {
+        model: Some("opus".to_owned()),
+        compaction_limit: Some("500k".to_owned()),
+        ..fake_agent()
+    };
+
+    let events: Vec<AdapterEvent> = adapter()
+        .with_home_dir(scratch.path())
+        .dispatch(
+            &agent,
+            scratch.path(),
+            fixture_path.to_str().unwrap(),
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+        .expect("dispatch should succeed")
+        .collect()
+        .await;
+
+    assert!(!events.is_empty());
+    let argv = std::fs::read_to_string(&argv_path).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--autocompact", "500000"]),
+        "{argv:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_resumed_dispatch_reports_its_own_usage_from_the_seed_it_resumes() {
     // The wiring end to end: the adapter finds the session file under its home,

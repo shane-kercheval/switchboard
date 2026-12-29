@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{DispatchError, EventStream, HarnessAdapter};
 use crate::events::{AdapterEvent, FailureKind, TurnId, TurnOutcome};
+use crate::model_list;
 use crate::own_mcp::{CLAUDE_DESKTOP_ENTRY_NAME, OWN_MCP_SERVER_NAME, OwnMcpServer};
 use crate::parser::{self, ParseOutcome, ParserState, StreamMode, UsageSeed};
 
@@ -211,7 +212,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
     }
 
     /// Compact this agent's conversation. Shares every dispatch flag with a
-    /// send — resume, model, effort, chrome, `--add-dir`,
+    /// send — resume, model, effort, compaction limit, chrome, `--add-dir`,
     /// `--include-partial-messages` — because the summarization call is real,
     /// billed work that must run under the model the user chose for this agent.
     ///
@@ -492,11 +493,35 @@ struct BuildArgsInput<'a> {
     home: Option<&'a Path>,
     /// Emitted as `--add-dir` entries (see [`root_grant`]).
     grants: &'a [PathBuf],
-    /// Turned off for this run through `--settings` (see [`own_server_settings`]).
+    /// Turned off for this run through `--settings` (see [`own_server_deny_list`]).
     own_mcp_server: Option<OwnMcpServer>,
 }
 
-/// The `--settings` JSON that keeps a run off Switchboard's own MCP server.
+/// The one `--settings` object of a run, or `None` when the run needs none.
+/// Everything a run sets goes in here: Claude Code takes one `--settings`, and a
+/// second flag would replace the first.
+///
+/// `auto_limit_model` is the model to keep on Claude Code's own compaction
+/// limit, as `--model` receives it. Only a per-model `auto` overrides a size
+/// saved for that model in Claude Code; `--autocompact auto` and a top-level
+/// `auto` leave it in force. Verified @ 2.1.358 (`docs/harness-behavior.md`
+/// §3.3).
+fn run_settings(own: Option<OwnMcpServer>, auto_limit_model: Option<&str>) -> Option<String> {
+    let mut settings = serde_json::Map::new();
+    if let Some(own) = own {
+        settings.insert("deniedMcpServers".to_owned(), own_server_deny_list(own));
+    }
+    if let Some(model) = auto_limit_model {
+        settings.insert(
+            "modelSettings".to_owned(),
+            serde_json::json!({ model: { "autoCompactWindow": "auto" } }),
+        );
+    }
+    (!settings.is_empty()).then(|| serde_json::Value::Object(settings).to_string())
+}
+
+/// The `deniedMcpServers` setting that keeps a run off Switchboard's own MCP
+/// server.
 ///
 /// `deniedMcpServers` merges across every settings source, the flag included,
 /// and a denied server is never started, so the run gets neither its tools nor
@@ -510,7 +535,7 @@ struct BuildArgsInput<'a> {
 /// `.mcp.json` and from `~/.claude.json`. Compaction passes the same arguments
 /// as a turn, which `maintenance_argv_matches_send_argv_except_the_positional`
 /// tests.
-fn own_server_settings(own: OwnMcpServer) -> String {
+fn own_server_deny_list(own: OwnMcpServer) -> serde_json::Value {
     let mut denied = vec![
         serde_json::json!({ "serverName": OWN_MCP_SERVER_NAME }),
         serde_json::json!({ "serverName": CLAUDE_DESKTOP_ENTRY_NAME }),
@@ -520,7 +545,7 @@ fn own_server_settings(own: OwnMcpServer) -> String {
             .into_iter()
             .map(|pattern| serde_json::json!({ "serverUrl": pattern })),
     );
-    serde_json::json!({ "deniedMcpServers": denied }).to_string()
+    denied.into()
 }
 
 fn build_args(input: &BuildArgsInput<'_>) -> Vec<String> {
@@ -620,6 +645,14 @@ fn build_args(input: &BuildArgsInput<'_>) -> Vec<String> {
         args.push("--effort".to_owned());
         args.push(effort.clone());
     }
+    // The agent's compaction limit: a size through its flag, `auto` through the
+    // settings below. With no model set, `auto` names no model to set it for, so
+    // Claude Code applies whatever is saved for its default model.
+    let size = model_list::compaction_size_in_effect(agent);
+    if let Some(size) = size {
+        args.push("--autocompact".to_owned());
+        args.push(size.tokens.to_string());
+    }
     // Browser tools, from the user-global preference. Stated in both directions
     // so dispatch always says what it means rather than inheriting a default
     // from somewhere else. Probed @ 2.1.251: Claude Code's own persisted
@@ -634,11 +667,10 @@ fn build_args(input: &BuildArgsInput<'_>) -> Vec<String> {
         args.push("--add-dir".to_owned());
         args.push(grant.to_string_lossy().into_owned());
     }
-    // Claude Code takes one `--settings`: merge any other setting into this
-    // object, since a second flag would replace the deny list.
-    if let Some(own) = own_mcp_server {
+    let auto_limit_model = agent.model.as_deref().filter(|_| size.is_none());
+    if let Some(settings) = run_settings(own_mcp_server, auto_limit_model) {
         args.push("--settings".to_owned());
-        args.push(own_server_settings(own));
+        args.push(settings);
     }
     // `claude -p` takes the prompt as a positional. Pass it last, after a `--`
     // end-of-options separator, so a prompt beginning with `-` (e.g. a markdown
@@ -1224,8 +1256,8 @@ mod tests {
     fn maintenance_argv_matches_send_argv_except_the_positional() {
         // The property that keeps them from drifting: a maintenance invocation
         // runs with the agent's *entire* dispatch configuration — resume, model,
-        // effort, chrome, --add-dir, --include-partial-messages — because it
-        // acts on the conversation the user configured that way. (A compaction's
+        // effort, compaction limit, chrome, --add-dir,
+        // --include-partial-messages — because it acts on the conversation the user configured that way. (A compaction's
         // summarization is real billed work under the chosen model; a context
         // report measures the window that model runs in.) Any flag a future
         // change adds to a send lands on both, or this fails.
@@ -1233,44 +1265,151 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let session_id = Uuid::now_v7();
         materialize_session(home.path(), project.path(), session_id);
-        let agent = AgentRecord {
-            model: Some("claude-opus-5".to_owned()),
-            effort: Some("high".to_owned()),
-            ..agent_with_session(session_id)
-        };
+        for limit in ["500k", "auto"] {
+            let agent = AgentRecord {
+                model: Some("claude-opus-5".to_owned()),
+                effort: Some("high".to_owned()),
+                compaction_limit: Some(limit.to_owned()),
+                ..agent_with_session(session_id)
+            };
 
-        let send = build_args(&BuildArgsInput {
-            chrome: true,
-            ..input(&agent, project.path(), home.path())
-        });
-
-        for (invocation, positional) in [
-            (Invocation::Compact, "/compact"),
-            (Invocation::Context, "/context"),
-        ] {
-            let args = build_args(&BuildArgsInput {
-                invocation,
+            let send = build_args(&BuildArgsInput {
                 chrome: true,
                 ..input(&agent, project.path(), home.path())
             });
 
-            assert_eq!(
-                send.len(),
-                args.len(),
-                "same argv shape for {positional}: {send:?} vs {args:?}"
-            );
-            assert_eq!(
-                send[..send.len() - 1],
-                args[..args.len() - 1],
-                "every flag identical for {positional}; only the positional may differ"
-            );
-            assert_eq!(
-                args.last().map(String::as_str),
-                Some(positional),
-                "bare and UNESCAPED — the transport space-prefix is never on this path"
-            );
-            assert_eq!(args[args.len() - 2], "--");
+            for (invocation, positional) in [
+                (Invocation::Compact, "/compact"),
+                (Invocation::Context, "/context"),
+            ] {
+                let args = build_args(&BuildArgsInput {
+                    invocation,
+                    chrome: true,
+                    ..input(&agent, project.path(), home.path())
+                });
+
+                assert_eq!(
+                    send.len(),
+                    args.len(),
+                    "same argv shape for {positional}: {send:?} vs {args:?}"
+                );
+                assert_eq!(
+                    send[..send.len() - 1],
+                    args[..args.len() - 1],
+                    "every flag identical for {positional}; only the positional may differ"
+                );
+                assert_eq!(
+                    args.last().map(String::as_str),
+                    Some(positional),
+                    "bare and UNESCAPED — the transport space-prefix is never on this path"
+                );
+                assert_eq!(args[args.len() - 2], "--");
+                // The lists above would also be equal if none carried the limit.
+                assert_eq!(
+                    limit_in(&args),
+                    match limit {
+                        "auto" => Limit::Auto("claude-opus-5".to_owned()),
+                        _ => Limit::Size("500000".to_owned()),
+                    },
+                    "{positional} on {limit}"
+                );
+            }
         }
+    }
+
+    /// What an argument list tells Claude Code about the compaction limit.
+    #[derive(Debug, PartialEq)]
+    enum Limit {
+        Nothing,
+        Size(String),
+        Auto(String),
+    }
+
+    fn limit_in(args: &[String]) -> Limit {
+        let sep = args.iter().position(|arg| arg == "--").unwrap();
+        let values_of = |flag: &str| -> Vec<&String> {
+            args[..sep]
+                .iter()
+                .zip(&args[1..sep])
+                .filter(|(name, _)| *name == flag)
+                .map(|(_, value)| value)
+                .collect()
+        };
+        let settings = values_of("--settings");
+        assert!(settings.len() <= 1, "one --settings at most: {args:?}");
+        let models = settings
+            .first()
+            .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .and_then(|settings| settings.get("modelSettings").cloned());
+        match (values_of("--autocompact")[..].first(), models) {
+            (None, None) => Limit::Nothing,
+            (Some(size), None) => Limit::Size((*size).clone()),
+            (None, Some(models)) => {
+                let (model, setting) = models.as_object().unwrap().iter().next().unwrap();
+                assert_eq!(
+                    models,
+                    serde_json::json!({ model: { "autoCompactWindow": "auto" } }),
+                    "one model and one key, so nothing else saved in Claude Code changes"
+                );
+                assert!(setting.is_object());
+                Limit::Auto(model.clone())
+            }
+            both => panic!("a size and `auto` at once: {both:?}"),
+        }
+    }
+
+    #[test]
+    fn build_args_passes_the_compaction_limit_in_effect() {
+        let home = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().unwrap();
+        let auto = |model: &str| Limit::Auto(model.to_owned());
+        let size = |tokens: &str| Limit::Size(tokens.to_owned());
+        for (model, saved, passed) in [
+            (Some("opus"), Some("500k"), size("500000")),
+            (None, Some("1m"), size("1000000")),
+            (Some("opus"), Some("auto"), auto("opus")),
+            // An id not in the table still names itself to Claude Code.
+            (Some("opus[1m]"), Some("auto"), auto("opus[1m]")),
+            // Too small for the saved size, and a name the table does not hold:
+            // passing nothing would leave a size saved in Claude Code in force.
+            (
+                Some("claude-sonnet-4-6"),
+                Some("1m"),
+                auto("claude-sonnet-4-6"),
+            ),
+            (Some("opus"), Some("700k"), auto("opus")),
+            // No model to set `auto` for.
+            (None, Some("auto"), Limit::Nothing),
+            (None, Some("700k"), Limit::Nothing),
+        ] {
+            let agent = AgentRecord {
+                model: model.map(str::to_owned),
+                compaction_limit: saved.map(str::to_owned),
+                ..agent_with_session(Uuid::now_v7())
+            };
+            for own_mcp_server in [Some(OwnMcpServer::new(47821)), None] {
+                let args = build_args(&BuildArgsInput {
+                    own_mcp_server,
+                    ..input(&agent, project.path(), home.path())
+                });
+                assert_eq!(limit_in(&args), passed, "{model:?} on {saved:?}: {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_auto_entry_and_the_deny_list_share_one_settings_object() {
+        let own = OwnMcpServer::new(47821);
+        let settings = |auto: Option<&str>| -> serde_json::Value {
+            serde_json::from_str(&run_settings(Some(own), auto).unwrap()).unwrap()
+        };
+        let mut with_auto = settings(Some("opus"));
+        let models = with_auto.as_object_mut().unwrap().remove("modelSettings");
+        assert_eq!(
+            models,
+            Some(serde_json::json!({ "opus": { "autoCompactWindow": "auto" } }))
+        );
+        assert_eq!(with_auto, settings(None), "the deny list is unchanged");
     }
 
     #[test]

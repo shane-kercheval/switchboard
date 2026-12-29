@@ -454,6 +454,8 @@ mod tests {
         let selection = AgentSelection {
             model: Some("gpt-6-luna".to_owned()),
             effort: Some("low".to_owned()),
+            // Not passed: a fork calls no model.
+            compaction_limit: Some("828k".to_owned()),
             ..AgentSelection::default()
         };
         assert_eq!(

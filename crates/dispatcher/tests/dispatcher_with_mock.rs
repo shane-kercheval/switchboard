@@ -206,6 +206,7 @@ impl DispatchContextFactory for TestFactory {
         Some(SelectionSnapshot {
             model: self.agent.model.clone(),
             effort: self.agent.effort.clone(),
+            compaction_limit: self.agent.compaction_limit.clone(),
         })
     }
 

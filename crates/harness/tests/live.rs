@@ -5975,6 +5975,15 @@ fn codex_rollout_records(thread_id: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The window Codex recorded for each turn of the thread, in order.
+fn codex_recorded_windows(thread_id: &str) -> Vec<Option<u64>> {
+    codex_rollout_records(thread_id)
+        .iter()
+        .filter(|record| record["payload"]["type"] == "task_started")
+        .map(|record| record["payload"]["model_context_window"].as_u64())
+        .collect()
+}
+
 fn codex_rollout_count(records: &[serde_json::Value], record_type: &str) -> usize {
     records
         .iter()
@@ -6053,6 +6062,50 @@ fn agent_reply(events: &[AdapterEvent]) -> String {
 
 #[tokio::test]
 #[ignore = "requires codex installed — run with: make test-live"]
+async fn live_codex_compaction_limit_sets_the_window_codex_records() {
+    // Codex keeps no window with a thread, so the third turn, on `auto`, goes
+    // back to the model's own default although the thread last ran at 828,400.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let adapter = CodexAdapter::new();
+    let mut agent = live_codex_agent();
+    agent.model = Some("gpt-6-luna".to_owned());
+    agent.effort = Some("low".to_owned());
+
+    let mut thread_id = None;
+    for limit in ["475k", "828k", "auto"] {
+        agent.compaction_limit = Some(limit.to_owned());
+        let events = live_codex_turn(
+            &adapter,
+            &agent,
+            tmp.path(),
+            "Reply with the single word 'ack'",
+        )
+        .await;
+        if let Some((id, partition_date)) = codex_capture(&events) {
+            agent.session_locator = Some(SessionLocator::Codex {
+                thread_id: id.clone(),
+                partition_date,
+            });
+            thread_id = Some(id);
+        }
+    }
+
+    let windows =
+        codex_recorded_windows(&thread_id.expect("the first dispatch captures a locator"));
+    let auto = model_list::codex()
+        .unwrap()
+        .auto_compaction_limit(Some("gpt-6-luna"))
+        .map(u64::from);
+    assert_eq!(
+        windows,
+        [Some(475_000), Some(828_400), auto],
+        "if only the last window differs, look for a `model_context_window` in your \
+         ~/.codex/config.toml: Codex uses it on `auto`, and this test then fails"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires codex installed — run with: make test-live"]
 #[allow(clippy::too_many_lines)]
 async fn live_codex_compact_succeeds_and_the_conversation_continues() {
     // The end-to-end proof that a compaction through a short-lived app-server
@@ -6066,6 +6119,7 @@ async fn live_codex_compact_succeeds_and_the_conversation_continues() {
     let mut agent = live_codex_agent();
     agent.model = Some("gpt-6-luna".to_owned());
     agent.effort = Some("low".to_owned());
+    agent.compaction_limit = Some("475k".to_owned());
 
     let first = live_codex_turn(
         &adapter,
@@ -6081,16 +6135,20 @@ async fn live_codex_compact_succeeds_and_the_conversation_continues() {
         partition_date,
     });
 
-    // A different effort from the thread's last turn, so the compaction turn's
-    // record proves the compaction ran with the agent's selection rather than
-    // inheriting the thread's.
+    assert_eq!(codex_recorded_windows(&thread_id), [Some(475_000)]);
+
+    // A different effort and window from the thread's last turn, so the
+    // compaction turn's record proves the compaction ran with the agent's
+    // selection rather than inheriting the thread's.
     agent.effort = Some("medium".to_owned());
+    agent.compaction_limit = Some("828k".to_owned());
     let started = std::time::Instant::now();
     let events = live_codex_compact(&adapter, &agent, tmp.path()).await;
     println!("compaction took {:?}", started.elapsed());
     let (outcome, usage) = single_terminal(&events);
     assert!(matches!(outcome, TurnOutcome::Completed), "got {outcome:?}");
     let usage = usage.expect("a completed compaction reports the compacted size");
+    assert_eq!(usage.context_window, Some(828_400), "{usage:?}");
     assert!(
         events
             .iter()
@@ -7643,6 +7701,66 @@ async fn live_claude_compact_refusal_surfaces_as_a_failed_turn() {
     );
     assert_eq!(*stable_message_id, None);
     assert_eq!(*first_message_id, None);
+}
+
+#[tokio::test]
+#[ignore = "requires claude installed — run with: make test-live"]
+async fn live_claude_compaction_limit_sets_the_window_claude_reports() {
+    // The folder saves a size for the model, as a person's own `/autocompact`
+    // does for every folder. A size has to win over it, and so does `auto`,
+    // which Claude Code ignores in some of the places it accepts it.
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(tmp.path().join(".claude")).unwrap();
+    std::fs::write(
+        tmp.path().join(".claude/settings.local.json"),
+        json!({"modelSettings": {"claude-haiku-5-5": {"autoCompactWindow": 1_000_000}}})
+            .to_string(),
+    )
+    .unwrap();
+    let adapter = ClaudeCodeAdapter::new();
+    let mut agent = live_agent();
+    // The full id, so the turn runs on the model the folder saves a size for
+    // whatever the `haiku` alias points to.
+    agent.model = Some("claude-haiku-5-5".to_owned());
+    agent.compaction_limit = Some("500k".to_owned());
+
+    let turn = adapter
+        .dispatch(
+            &agent,
+            tmp.path(),
+            "Reply with the single word ack",
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+        .expect("dispatch should succeed with real claude");
+    let events: Vec<AdapterEvent> = turn.collect().await;
+    let (outcome, _) = single_terminal(&events);
+    assert!(matches!(outcome, TurnOutcome::Completed), "got {outcome:?}");
+
+    let auto = model_list::claude_code()
+        .unwrap()
+        .auto_compaction_limit(Some("claude-haiku-5-5"))
+        .map(u64::from);
+    for (limit, window) in [("500k", Some(500_000)), ("auto", auto)] {
+        agent.compaction_limit = Some(limit.to_owned());
+        let events: Vec<AdapterEvent> = adapter
+            .context_report(
+                &agent,
+                tmp.path(),
+                Uuid::now_v7(),
+                DispatchOptions::default(),
+            )
+            .await
+            .expect("a report should launch against the session the turn created")
+            .collect()
+            .await;
+        let reported = events.iter().find_map(|event| match event {
+            AdapterEvent::ContextReport { report, .. } => Some(report.max_tokens),
+            _ => None,
+        });
+        assert_eq!(reported, Some(window), "{limit}: {events:?}");
+    }
 }
 
 #[tokio::test]

@@ -46,7 +46,11 @@
   } from "$lib/state/workspace.svelte";
   import { DRAG_SLOP_PX, dropIndexForPointer, movedOrder } from "$lib/agentReorder";
   import ExpandCollapseIcon from "$lib/components/ui/ExpandCollapseIcon.svelte";
-  import { SUPPORTS_EFFORT_SELECTION, SUPPORTS_MODEL_SELECTION } from "$lib/harnessDisplay";
+  import {
+    SUPPORTS_COMPACTION_LIMIT,
+    SUPPORTS_EFFORT_SELECTION,
+    SUPPORTS_MODEL_SELECTION,
+  } from "$lib/harnessDisplay";
   import {
     effortSupportFor,
     modelSwitchNote,
@@ -1982,6 +1986,16 @@
                 <span class="text-muted text-xs" data-testid="agent-effort-default">
                   Effort: Harness/session default
                 </span>
+              {/if}
+              {#if SUPPORTS_COMPACTION_LIMIT[agent.harness]}
+                <AgentSelectionChip
+                  axis="limit"
+                  harness={agent.harness}
+                  selection={agentSelection}
+                  currentSize={currentSize(agent.id)}
+                  busy={selectionBusy(agent.id)}
+                  onActivate={(selection) => void activateSelection(agent, selection)}
+                />
               {/if}
             </div>
           {/if}

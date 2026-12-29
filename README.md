@@ -29,7 +29,7 @@ This project has three agents, one on each CLI. The transcript is split into two
 ## More features
 
 - **Forks.** Create a new Claude Code or Codex agent that inherits a conversation so far, to try another approach while the original stays untouched.
-- **A model and reasoning effort for each agent.** You can change either one from the agent's card. For a Claude Code or Codex agent, you can also set how large its conversation can grow before the CLI replaces older messages with a summary, and the card shows how close it is to that limit.
+- **A model and reasoning effort for each agent.** You can change either one from the agent's card. For a Claude Code or Codex agent, you can also set from the card how large its conversation can grow before the CLI replaces older messages with a summary, and the card shows how close the conversation is to that limit.
 - **Panes, search, and pins.** Split the transcript into side-by-side panes, for example the implementer in one and the reviewers in another, search message text across agents, and pin messages so they stay in view.
 - **Git view.** See a branch's changes against a comparison base, uncommitted changes, commits, and file diffs. It is read-only: Switchboard does not stage or commit.
 - **Notifications.** Switchboard posts a macOS notification when a project's agents finish and when a workflow run ends.

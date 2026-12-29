@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronsUpDown } from "@lucide/svelte";
+  import { Check, ChevronsUpDown } from "@lucide/svelte";
   import type { AgentSelection, HarnessKind } from "$lib/types";
   import {
     EFFORT_OPTIONS,
@@ -9,18 +9,23 @@
     resolveModelChange,
     type SelectionOption,
   } from "$lib/agentSelection";
+  import {
+    AUTO_COMPACTION_LIMIT,
+    compactionLimitOptions,
+    effectiveCompactionLimit,
+  } from "$lib/compactionLimit";
   import DropdownMenu from "$lib/components/ui/DropdownMenu.svelte";
   import DropdownMenuItem from "$lib/components/ui/DropdownMenuItem.svelte";
   import Tooltip from "$lib/components/ui/Tooltip.svelte";
-  import { cn } from "$lib/utils";
+  import { cn, formatTokens } from "$lib/utils";
 
-  type Axis = "model" | "effort";
+  type Axis = "model" | "effort" | "limit";
   type Props = {
     axis: Axis;
     harness: HarnessKind;
     selection: AgentSelection;
-    /// The tokens in the agent's conversation, for the note on a model whose
-    /// limit it has already reached.
+    /// The tokens in the agent's conversation, for the limits it has already
+    /// reached: a model's gets a note, and one in the limit menu is unavailable.
     currentSize?: number | null;
     busy?: boolean;
     onActivate: (selection: AgentSelection) => void;
@@ -28,10 +33,23 @@
 
   let { axis, harness, selection, currentSize = null, busy = false, onActivate }: Props = $props();
 
-  const values = $derived(axis === "model" ? selection.model_choices : selection.effort_choices);
-  const current = $derived(axis === "model" ? selection.model : selection.effort);
+  const limitInEffect = $derived(
+    effectiveCompactionLimit(harness, selection.model, selection.compaction_limit),
+  );
+  const limitOptions = $derived(
+    compactionLimitOptions(harness, selection.model, currentSize, limitInEffect),
+  );
+  const values = $derived(
+    {
+      model: selection.model_choices,
+      effort: selection.effort_choices,
+      limit: limitOptions.map(({ value }) => value),
+    }[axis],
+  );
+  const current = $derived(
+    { model: selection.model, effort: selection.effort, limit: limitInEffect }[axis],
+  );
   const activatableEfforts = $derived(activatableEffortValues(selection, harness));
-  const axisName = $derived(axis === "model" ? "model" : "reasoning effort");
   // One configured current choice is metadata, two preserve the old one-click
   // swap, and larger sets use a menu so activation never depends on cycling order.
   const presentation = $derived(
@@ -45,11 +63,28 @@
   function label(value: string | null): string {
     if (value === null) return "Harness default";
     if (axis === "model") return modelLabel(harness, value);
+    if (axis === "limit") {
+      return limitOptions.find((option) => option.value === value)?.label ?? value;
+    }
     return (
       EFFORT_OPTIONS[harness].find((option: SelectionOption) => option.value === value)?.label ??
       value
     );
   }
+
+  const axisName = $derived(axis === "model" ? "model" : "reasoning effort");
+  const currentDescription = $derived(
+    axis === "limit"
+      ? `Compaction limit: ${label(current)}`
+      : `Current ${axisName}: ${label(current)}`,
+  );
+  const menuDescription = $derived(
+    axis === "limit" ? currentDescription : `${currentDescription}. Choose ${axisName}.`,
+  );
+  /// Auto's number is left to the description, because the card has little room.
+  const chipText = $derived(
+    axis === "limit" && current === AUTO_COMPACTION_LIMIT ? "Auto" : label(current),
+  );
 
   function resultFor(
     value: string,
@@ -59,6 +94,13 @@
       return result.ok
         ? result
         : { ok: false, reason: `${result.reason} Open Model settings to add one.` };
+    }
+    if (axis === "limit") {
+      const reached = limitOptions.some((option) => option.value === value && option.disabled);
+      if (reached && currentSize !== null) {
+        return { ok: false, reason: `The conversation is ${formatTokens(currentSize)} tokens.` };
+      }
+      return { ok: true, selection: { ...selection, compaction_limit: value } };
     }
     if (!activatableEfforts.has(value)) {
       return { ok: false, reason: "Unavailable for the current model" };
@@ -101,8 +143,8 @@
     return `effort becomes ${effortLabel}`;
   }
 
-  // The model's compaction note is a full sentence, so it wraps. An effort never
-  // carries one.
+  // The model's compaction note is a full sentence, so it wraps. The other
+  // controls carry none.
   const tooltipClass = $derived(
     cn("text-[13px] font-medium", axis === "model" && "max-w-xs break-words"),
   );
@@ -115,20 +157,15 @@
 </script>
 
 {#if presentation === "static"}
-  <Tooltip
-    label={`Current ${axisName}: ${label(current)}`}
-    side="top"
-    focusable={false}
-    disableHoverableContent
-  >
+  <Tooltip label={currentDescription} side="top" focusable={false} disableHoverableContent>
     {#snippet trigger(props)}
       <span
         {...props}
         class={cn(CHIP_CLASS, "cursor-default")}
-        aria-label={`Current ${axisName}: ${label(current)}`}
+        aria-label={currentDescription}
         data-testid={`agent-${axis}-chip`}
       >
-        <span class="truncate">{label(current)}</span>
+        <span class="truncate">{chipText}</span>
       </span>
     {/snippet}
   </Tooltip>
@@ -147,13 +184,13 @@
           result?.ok === false && "cursor-not-allowed opacity-60",
         )}
         disabled={busy || target === null || result?.ok === false}
-        aria-label={`Current ${axisName}: ${label(current)}. Switch to ${target === null ? "another choice" : activationLabel(target)}`}
+        aria-label={`${currentDescription}. Switch to ${target === null ? "another choice" : activationLabel(target)}`}
         data-testid={`agent-${axis}-chip`}
         onclick={() => {
           if (target !== null) activate(target);
         }}
       >
-        <span class="truncate">{label(current)}</span>
+        <span class="truncate">{chipText}</span>
         <ChevronsUpDown size={10} strokeWidth={1.8} class="shrink-0" aria-hidden="true" />
       </button>
     {/snippet}
@@ -170,29 +207,31 @@
       "hover:bg-hover hover:text-fg gap-1 transition-colors",
       busy && "pointer-events-none opacity-60",
     )}
-    triggerLabel={`Current ${axisName}: ${label(current)}. Choose ${axisName}.`}
+    triggerLabel={menuDescription}
     triggerTestid={`agent-${axis}-chip`}
     triggerDisabled={busy}
-    tooltipLabel={`Current ${axisName}: ${label(current)}. Choose ${axisName}.`}
+    tooltipLabel={menuDescription}
     tooltipSide="top"
     contentTestid={`agent-${axis}-menu`}
     contentClass={menuClass}
     align="start"
   >
     {#snippet trigger()}
-      <span class="truncate">{label(current)}</span>
+      <span class="truncate">{chipText}</span>
       <ChevronsUpDown size={10} strokeWidth={1.8} class="shrink-0" aria-hidden="true" />
     {/snippet}
-    {#each values.filter((value) => value !== current) as value (value)}
+    {#each values.filter((value) => axis === "limit" || value !== current) as value (value)}
       {@const result = resultFor(value)}
       <DropdownMenuItem
         onSelect={() => activate(value)}
         disabled={busy || !result.ok}
-        tooltip={!result.ok ? result.reason : undefined}
-        class="rounded px-2 py-1 leading-4"
+        tooltip={!result.ok ? result.reason : null}
+        class="gap-2 rounded px-2 py-1 leading-4"
         data-testid={`agent-${axis}-option-${value}`}
       >
-        {activationLabel(value)}
+        {activationLabel(value)}{#if value === current}<span class="sr-only">, current</span>
+          <Check size={12} strokeWidth={2} class="ml-auto shrink-0" aria-hidden="true" />
+        {/if}
       </DropdownMenuItem>
     {/each}
   </DropdownMenu>

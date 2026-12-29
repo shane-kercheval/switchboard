@@ -3248,6 +3248,219 @@ describe("the compaction limit in Model settings and on the model control", () =
   });
 });
 
+describe("the compaction limit control on the card", () => {
+  const SONNET: AgentRecord = {
+    ...CLAUDE_AGENT,
+    model: "sonnet",
+    effort: "high",
+    model_choices: ["sonnet"],
+    effort_choices: ["high"],
+  };
+  const SOL: AgentRecord = {
+    ...CODEX_AGENT,
+    model: "gpt-6.2-sol",
+    effort: "high",
+    model_choices: ["gpt-6.2-sol"],
+    effort_choices: ["high"],
+  };
+
+  function turnOf(agent: AgentRecord, used: number, at = "2026-05-16T00:00:01Z"): Turn {
+    return {
+      role: "agent",
+      turn_id: `turn-${at}`,
+      agent_id: agent.id,
+      started_at: at,
+      ended_at: at,
+      status: "complete",
+      items: [],
+      usage: { input_tokens: 10, output_tokens: 5, context_tokens_after_turn: used },
+    };
+  }
+
+  async function renderAt(agent: AgentRecord, used: number | null = null) {
+    const state = await loadState();
+    await state.registerAgent(agent);
+    if (used !== null) state.transcripts[agent.id] = [turnOf(agent, used)];
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+    return state;
+  }
+
+  async function openMenu(): Promise<HTMLElement> {
+    await fireEvent.click(screen.getByTestId("agent-limit-chip"));
+    return screen.findByTestId("agent-limit-menu");
+  }
+
+  function optionsIn(menu: HTMLElement): { text: string; available: boolean }[] {
+    return within(menu)
+      .getAllByRole("menuitem")
+      .map((item) => ({
+        text: item.textContent?.trim() ?? "",
+        available: !item.hasAttribute("data-disabled"),
+      }));
+  }
+
+  it.each<[string, AgentRecord, string, string]>([
+    ["a size", { ...SONNET, compaction_limit: "500k" }, "500K", "Compaction limit: 500K"],
+    [
+      "Auto, with its number in the name only",
+      { ...SONNET, compaction_limit: "auto" },
+      "Auto",
+      "Compaction limit: Auto (400K)",
+    ],
+    ["a Codex size", { ...SOL, compaction_limit: "828k" }, "828K", "Compaction limit: 828K"],
+    [
+      "Auto for a saved name the table does not hold",
+      { ...SOL, compaction_limit: "700k" },
+      "Auto",
+      "Compaction limit: Auto (475K)",
+    ],
+    [
+      "Auto without a number on an unlisted model",
+      { ...SONNET, model: "claude-unlisted", compaction_limit: "auto" },
+      "Auto",
+      "Compaction limit: Auto",
+    ],
+  ])("shows %s", async (_name, agent, text, name) => {
+    await renderAt(agent);
+    const chip = screen.getByTestId("agent-limit-chip");
+    expect(chip.textContent?.trim()).toBe(text);
+    expect(chip).toHaveAccessibleName(name);
+  });
+
+  it("lists every option for Claude Code and marks the one in effect", async () => {
+    await renderAt(SONNET);
+    expect(optionsIn(await openMenu())).toEqual([
+      { text: "Auto (400K)", available: true },
+      { text: "300K", available: true },
+      { text: "400K", available: true },
+      { text: "500K", available: true },
+      { text: "1M, current", available: true },
+    ]);
+  });
+
+  it("lists every option for Codex and marks the one in effect", async () => {
+    await renderAt(SOL);
+    expect(optionsIn(await openMenu())).toEqual([
+      { text: "Auto (475K), current", available: true },
+      { text: "475K", available: true },
+      { text: "828K", available: true },
+    ]);
+  });
+
+  it("saves only the limit as soon as one is picked", async () => {
+    await renderAt(SONNET);
+    await openMenu();
+    await fireEvent.click(screen.getByTestId("agent-limit-option-500k"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SONNET.id, {
+      compaction_limit: "500k",
+    });
+  });
+
+  it("saves nothing when the option in effect is picked", async () => {
+    // A saved size the model cannot take counts as Auto. Picking Auto keeps it.
+    await renderAt({ ...SOL, compaction_limit: "700k" });
+    await openMenu();
+    await fireEvent.click(screen.getByTestId("agent-limit-option-auto"));
+
+    expect(setAgentSelectionMock).not.toHaveBeenCalled();
+  });
+
+  it("makes each limit the conversation has reached unavailable, except the one in effect", async () => {
+    await renderAt({ ...SONNET, compaction_limit: "300k" }, 400_000);
+    expect(optionsIn(await openMenu())).toEqual([
+      { text: "Auto (400K) · Would compact now", available: false },
+      { text: "300K, current", available: true },
+      { text: "400K · Would compact now", available: false },
+      { text: "500K", available: true },
+      { text: "1M", available: true },
+    ]);
+
+    await fireEvent.click(screen.getByTestId("agent-limit-option-400k"));
+    expect(setAgentSelectionMock).not.toHaveBeenCalled();
+  });
+
+  it("checks a pick against a reply that arrives while the menu is open", async () => {
+    const state = await renderAt(SONNET, 320_000);
+    await openMenu();
+    const option = screen.getByTestId("agent-limit-option-400k");
+    expect(option).not.toHaveAttribute("data-disabled");
+
+    state.transcripts[SONNET.id] = [
+      turnOf(SONNET, 320_000),
+      turnOf(SONNET, 410_000, "2026-05-16T00:00:05Z"),
+    ];
+    await fireEvent.click(option);
+
+    expect(setAgentSelectionMock).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-limit-option-400k")).toHaveTextContent(
+        "400K · Would compact now",
+      ),
+    );
+  });
+
+  it("is a label, not a menu, when the model takes only Auto", async () => {
+    await renderAt({
+      ...SONNET,
+      model: "claude-sonnet-4-6",
+      model_choices: ["claude-sonnet-4-6"],
+      compaction_limit: "500k",
+    });
+    const chip = screen.getByTestId("agent-limit-chip");
+    expect(chip.tagName).toBe("SPAN");
+    expect(chip.textContent?.trim()).toBe("Auto");
+    expect(chip).toHaveAccessibleName("Compaction limit: Auto (200K)");
+  });
+
+  it("shows the saved size again when the agent is back on a model it fits", async () => {
+    const onSonnet46: AgentRecord = {
+      ...SONNET,
+      model: "claude-sonnet-4-6",
+      model_choices: ["sonnet", "claude-sonnet-4-6"],
+      compaction_limit: "500k",
+    };
+    const state = await loadState();
+    await state.registerAgent(onSonnet46);
+    const { rerender } = render(Sidebar, {
+      props: { projectId: PROJECT_ID, agents: [onSonnet46] },
+    });
+    expect(screen.getByTestId("agent-limit-chip")).toHaveTextContent("Auto");
+
+    await rerender({ projectId: PROJECT_ID, agents: [{ ...onSonnet46, model: "sonnet" }] });
+
+    expect(screen.getByTestId("agent-limit-chip")).toHaveTextContent("500K");
+    expect(optionsIn(await openMenu())).toContainEqual({ text: "500K, current", available: true });
+  });
+
+  it("is shown for an agent with no model, effort or quick choices", async () => {
+    await renderAt(CLAUDE_AGENT);
+    expect(screen.getByTestId("agent-selection-default")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-limit-chip")).toHaveTextContent("1M");
+  });
+
+  it("is absent for Antigravity", async () => {
+    await renderAt({
+      ...ANTIGRAVITY_AGENT,
+      model: "gemini-4-carbon",
+      model_choices: ["gemini-4-carbon"],
+    });
+    expect(screen.getByTestId("agent-model-chip")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-limit-chip")).toBeNull();
+  });
+
+  it("is disabled while another control of the card is saving", async () => {
+    const pending = deferred();
+    setAgentSelectionMock.mockReturnValueOnce(pending.promise);
+    await renderAt({ ...SONNET, model_choices: ["sonnet", "opus"] });
+
+    await fireEvent.click(screen.getByTestId("agent-model-chip"));
+    expect(screen.getByTestId("agent-limit-chip")).toBeDisabled();
+    pending.resolve(undefined);
+    await waitFor(() => expect(screen.getByTestId("agent-limit-chip")).toBeEnabled());
+  });
+});
+
 describe("history Retry", () => {
   async function failedHistory(): Promise<void> {
     const state = await loadState();

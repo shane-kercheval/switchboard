@@ -35,7 +35,7 @@ A harness compacts before the gauge reaches 100%: Claude Code when it reads 92% 
 
 ## The setting
 
-The field, labelled "Compaction limit", would sit below "Reasoning Effort" in three places: the add-agent form, above "Agent name"; an agent's "Model settings" dialog; and Agent Defaults in Settings, where it sets the limit a new agent starts with. Help text under it would read, with the harness's name: "When the conversation nears this size, Claude Code replaces its older messages with a summary. A higher limit uses more of your plan. Auto is Claude Code's own limit." An Antigravity agent would have no field, because Antigravity's CLI has no option for a compaction limit.
+The field, labelled "Compaction limit", would sit below "Reasoning Effort" in three places: the add-agent form, above "Agent name"; an agent's "Model settings" dialog; and Agent Defaults in Settings, where it sets the limit a new agent starts with. Help text under it would read, with the harness's name: "When the conversation nears this size, Claude Code replaces its older messages with a summary. A higher limit uses more of your plan. Auto is Claude Code's own limit." An agent's card would also have a dropdown for the limit, after the model and effort dropdowns. An Antigravity agent would have no field, because Antigravity's CLI has no option for a compaction limit.
 
 A Claude agent's options would be Auto, 300K, 400K, 500K and 1M, and a Codex agent's Auto, 475K and 828K. An option is offered in the window, and accepted over MCP, only if it is no larger than the model's context window:
 
@@ -114,9 +114,9 @@ This section can be read on its own. Until the update, a Claude agent in Switchb
 
 > **Switchboard's Claude agents now use a 1M compaction limit, and each agent has its own setting.**
 >
-> Claude Code compacts a conversation, replacing its older messages with a summary, when the conversation nears a limit. Until this version, Switchboard's Claude agents used Claude Code's own limit of 400K, or the size you picked under "Auto-compact at" in Claude's desktop app or with `/autocompact`. That size no longer applies to Switchboard's agents: each agent now has a "Compaction limit" in its Model settings, which starts at 1M for a Claude agent.
+> Claude Code compacts a conversation, replacing its older messages with a summary, when the conversation nears a limit. Until this version, Switchboard's Claude agents used Claude Code's own limit of 400K, or the size you picked under "Auto-compact at" in Claude's desktop app or with `/autocompact`. That size no longer applies to Switchboard's agents: each agent now has a compaction limit that you set from its card, which starts at 1M for a Claude agent.
 >
-> If you never picked a size in Claude, your agents' conversations can now grow to about 967K tokens before Claude Code compacts them, where it compacted them at about 367K. Each turn of a conversation past 400K uses more of your plan. To go back, pick Auto in an agent's Model settings, and under Agent Defaults in Settings for new agents. Codex agents are unchanged.
+> If you never picked a size in Claude, your agents' conversations can now grow to about 967K tokens before Claude Code compacts them, where it compacted them at about 367K. Each turn of a conversation past 400K uses more of your plan. To go back, pick Auto from the limit menu on an agent's card, and under Agent Defaults in Settings for new agents. Codex agents are unchanged.
 >
 > If you call Switchboard's MCP tools from a script: in the `context` object, `fraction` is now `window_fraction`, and `compaction_limit_tokens` and `compaction_limit_fraction` are new.
 
@@ -155,6 +155,7 @@ The whole change is one pull request. Each milestone is one commit, and each com
 - Switchboard states no figure for where compaction starts. Window text and tool descriptions say only that a harness compacts a little before the limit.
 - The rule that a limit must be larger than the current size compares those two numbers and uses no figure for how early a harness compacts.
 - A gauge whose reading would be above 100% stays hidden.
+- An agent's card has a compaction limit dropdown after the effort dropdown, for Claude Code and Codex. It lists every option that fits the agent's model instead of a set of quick choices, and shows a label with no menu when only Auto fits. A pick is saved at once and applies to messages sent after it. The user decided this after trying a debug build with Milestones 1 to 6.
 - Where two ways to build something exist, choose the one with less mechanism. For a rare case, add an entry to `docs/limitations.md` and build nothing.
 - Installing an older Switchboard after this update loses each agent's compaction limit, and `docs/limitations.md` says so. The setting stays on the agent's record, because the in-app updater only moves forward and no conversation is lost.
 - The compaction limit needs Claude Code 2.1.358 or later, and `docs/limitations.md` says so. The adapter checks no version, because 2.1.358 is the only release on which the flag and the per-model `"auto"` were run.
@@ -190,7 +191,7 @@ The whole change is one pull request. Each milestone is one commit, and each com
 | P7 | When the current size is above the limit and not above the context window, `context` is reported with `compaction_limit_fraction` above 1, and the gauge is hidden. | A caller that compares the fraction with a threshold has to receive the state in which compaction is due. |
 | P8 | A Claude id that ends in `[1m]` is not a listed model for windows. | `claude-sonnet-4-6[1m]` reported a 1,000,000 window where `claude-sonnet-4-6` has 200,000. |
 | P9 | An attached session takes the built-in default, not the Agent Defaults limit. | Attach takes no model or effort from Agent Defaults today. |
-| P10 | The current-size rule is enforced in the "Model settings" dialog and in the MCP tool, not in the write path they share. | Effort validity is split the same way today. |
+| P10 | The current-size rule is enforced on the agent's card, in the "Model settings" dialog and in the MCP tool, not in the write path they share. | Effort validity is split the same way today. |
 | P11 | For a limit change, the MCP tool gets the current size from what Switchboard holds. When nothing has reported for the agent since launch, it starts or joins one read of the session file, as `list_agents` does, and waits up to `CONTEXT_READ_WAIT`. | The rule cannot be applied without the size. |
 | P12 | The model-switch warning says the harness "may compact". | Whether either harness compacts on the next message after such a switch is not probed. |
 | P13 | A manual Codex compaction passes the window in `thread/resume`'s `config`, beside the effort. | The compaction is a turn that Codex records with the settings it resumed with. |

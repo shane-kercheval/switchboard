@@ -82,11 +82,7 @@
     !validateActivePair || effortDefaultIsIndependent || selectionIsValid(selection, harness),
   );
   const limitOptions = $derived(
-    compactionLimitOptions(harness, selection.model).map((option) => {
-      const reached =
-        option.tokens !== null && currentSize !== null && option.tokens <= currentSize;
-      return { ...option, reached, disabled: reached && option.value !== openingLimit };
-    }),
+    compactionLimitOptions(harness, selection.model, currentSize, openingLimit),
   );
   /// What limits are left, shown while one is greyed out.
   const limitRoom = $derived.by((): string | null => {
@@ -396,11 +392,7 @@
           value={effectiveCompactionLimit(harness, selection.model, selection.compaction_limit) ??
             ""}
           {disabled}
-          options={limitOptions.map(({ value, label, disabled: unavailable }) => ({
-            value,
-            label: unavailable ? `${label} · Would compact now` : label,
-            disabled: unavailable,
-          }))}
+          options={limitOptions}
           aria-describedby={helpId}
           data-testid={`${testidPrefix}-compaction-limit`}
           onchange={(event) =>

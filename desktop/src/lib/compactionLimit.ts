@@ -118,13 +118,25 @@ export function formatLimit(tokens: number): string {
   return formatTokens(tokens).toUpperCase();
 }
 
-export type CompactionLimitOption = { value: string; label: string; tokens: number | null };
+export type CompactionLimitOption = {
+  value: string;
+  label: string;
+  tokens: number | null;
+  /// The conversation is already at or over this limit.
+  reached: boolean;
+  disabled: boolean;
+};
 
 /// The limits an agent on `model` can take: `auto` with its number when that is
-/// known, then the sizes that fit, smallest first.
+/// known, then the sizes that fit, smallest first. One that a conversation of
+/// `size` tokens has reached cannot be picked, because the harness would compact
+/// at once, and its label says so. `kept` is the limit in effect, which can
+/// always be picked, because picking it changes nothing.
 export function compactionLimitOptions(
   harness: HarnessKind,
   model: string | null,
+  size: number | null,
+  kept: string | null,
 ): CompactionLimitOption[] {
   const auto = autoCompactionLimitTokens(harness, model);
   return [
@@ -134,7 +146,17 @@ export function compactionLimitOptions(
       tokens: auto,
     },
     ...fittingCompactionLimits(harness, model),
-  ];
+  ].map(({ value, label, tokens }) => {
+    const reached = tokens !== null && size !== null && tokens <= size;
+    const disabled = reached && value !== kept;
+    return {
+      value,
+      label: disabled ? `${label} · Would compact now` : label,
+      tokens,
+      reached,
+      disabled,
+    };
+  });
 }
 
 /// The tokens of `selection`'s limit when a conversation of `size` tokens is

@@ -18,6 +18,7 @@ import type {
 } from "$lib/types";
 import { ALL_HARNESSES } from "$lib/harnessDisplay";
 import { DEFAULT_AGENT_SELECTIONS } from "$lib/agentSelection";
+import { DEFAULT_COMPACTION_LIMIT } from "$lib/compactionLimit";
 import folderChangeAgentEvents from "../tests/fixtures/folder-change-agent-events.json";
 
 // No model agy offers today lacks an effort axis, but the pickers still handle
@@ -308,6 +309,7 @@ const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>): Pr
             effort: null,
             model_choices: [],
             effort_choices: [],
+            compaction_limit: DEFAULT_COMPACTION_LIMIT[args?.harness as AgentRecord["harness"]],
           }),
           created_at: "2026-05-20T00:00:01Z",
         } satisfies AgentRecord);
@@ -504,6 +506,7 @@ function agent(over: Partial<AgentRecord> & { id: string; project_id: string }):
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: DEFAULT_COMPACTION_LIMIT[over.harness ?? "claude_code"],
     created_at: "2026-05-20T00:00:01Z",
     ...over,
   };
@@ -889,6 +892,7 @@ describe("App", () => {
           effort: "xhigh",
           model_choices: ["fable", "opus"],
           effort_choices: ["xhigh", "medium"],
+          compaction_limit: "1m",
         },
       },
       {
@@ -899,6 +903,7 @@ describe("App", () => {
           effort: "xhigh",
           model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
           effort_choices: ["xhigh", "medium"],
+          compaction_limit: "auto",
         },
       },
       {
@@ -909,6 +914,7 @@ describe("App", () => {
           effort: "xhigh",
           model_choices: ["gemini-4-carbon", "gemini-4-neon"],
           effort_choices: ["xhigh", "medium"],
+          compaction_limit: null,
         },
       },
     ]);
@@ -918,6 +924,7 @@ describe("App", () => {
     backend.agentDefaults.claude_code = {
       model_choices: ["sonnet", "haiku"],
       effort_choices: ["medium", "low"],
+      default_compaction_limit: "1m",
       default_model: "sonnet",
       default_effort: "medium",
     };
@@ -938,6 +945,7 @@ describe("App", () => {
         effort: "medium",
         model_choices: ["sonnet", "haiku"],
         effort_choices: ["medium", "low"],
+        compaction_limit: "1m",
       },
     });
   });
@@ -946,6 +954,7 @@ describe("App", () => {
     backend.agentDefaults.antigravity = {
       model_choices: ["no-effort-model", "three-level-model"],
       effort_choices: ["high", "medium"],
+      default_compaction_limit: null,
       default_model: "no-effort-model",
       default_effort: "high",
     };
@@ -964,6 +973,7 @@ describe("App", () => {
         effort: null,
         model_choices: ["no-effort-model", "three-level-model"],
         effort_choices: ["high", "medium"],
+        compaction_limit: null,
       },
     });
   });
@@ -972,6 +982,7 @@ describe("App", () => {
     backend.agentDefaults.antigravity = {
       model_choices: ["medium-only-model"],
       effort_choices: ["high"],
+      default_compaction_limit: null,
       default_model: "medium-only-model",
       default_effort: "high",
     };
@@ -988,6 +999,7 @@ describe("App", () => {
     backend.agentDefaults.claude_code = {
       model_choices: ["sonnet", "haiku"],
       effort_choices: ["medium", "low"],
+      default_compaction_limit: "1m",
       default_model: "sonnet",
       default_effort: "medium",
     };
@@ -1015,6 +1027,7 @@ describe("App", () => {
         effort: "medium",
         model_choices: ["sonnet", "haiku"],
         effort_choices: ["medium", "low"],
+        compaction_limit: "1m",
       },
     });
   });
@@ -1654,6 +1667,7 @@ describe("App", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     });
   });

@@ -49,6 +49,7 @@ function codexAgent(id: string, name: string): AgentRecord {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "auto",
     created_at: "2026-05-16T00:00:00Z",
   };
 }

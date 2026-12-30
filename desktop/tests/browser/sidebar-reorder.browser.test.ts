@@ -46,6 +46,7 @@ const BOB: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:01Z",
 };
 
@@ -59,6 +60,7 @@ const CAROL: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: null,
   created_at: "2026-05-16T00:00:02Z",
 };
 

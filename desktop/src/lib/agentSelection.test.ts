@@ -17,6 +17,7 @@ import {
   effortSupportFor,
   modelLabel,
   resolveModelChange,
+  selectionChanges,
   selectionForNewAgent,
   selectionIsValid,
 } from "./agentSelection";
@@ -36,6 +37,7 @@ function selection(over: Partial<AgentSelection> = {}): AgentSelection {
     effort: "high",
     model_choices: ["opus", "sonnet"],
     effort_choices: ["high", "medium"],
+    compaction_limit: "1m",
     ...over,
   };
 }
@@ -64,18 +66,21 @@ describe("agent selection catalogs", () => {
     expect(DEFAULT_AGENT_SELECTIONS.claude_code).toEqual({
       model_choices: ["fable", "opus"],
       effort_choices: ["xhigh", "medium"],
+      default_compaction_limit: "1m",
       default_model: "opus",
       default_effort: "xhigh",
     });
     expect(DEFAULT_AGENT_SELECTIONS.codex).toEqual({
       model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
       effort_choices: ["xhigh", "medium"],
+      default_compaction_limit: "auto",
       default_model: "gpt-6.2-sol",
       default_effort: "xhigh",
     });
     expect(DEFAULT_AGENT_SELECTIONS.antigravity).toEqual({
       model_choices: ["gemini-4-carbon", "gemini-4-neon"],
       effort_choices: ["xhigh", "medium"],
+      default_compaction_limit: null,
       default_model: "gemini-4-neon",
       default_effort: "xhigh",
     });
@@ -176,6 +181,7 @@ describe("Antigravity effort support", () => {
       effort: "medium",
       model_choices: ["left-out-model"],
       effort_choices: ["medium", "xhigh"],
+      compaction_limit: null,
     });
     expect(MODEL_OPTIONS.antigravity.map(({ value }) => value)).not.toContain("left-out-model");
     expect(effortSupportFor("antigravity", "left-out-model").kind).toBe("known");
@@ -190,6 +196,7 @@ describe("Antigravity effort support", () => {
       effort: "medium",
       model_choices: ["retired-table-model"],
       effort_choices: ["medium", "xhigh"],
+      compaction_limit: null,
     });
     expect(MODEL_OPTIONS.antigravity.map(({ value }) => value)).not.toContain(
       "retired-table-model",
@@ -211,6 +218,7 @@ describe("Antigravity effort support", () => {
       effort: "medium",
       model_choices: ["medium-only-model"],
       effort_choices: ["medium", "high"],
+      compaction_limit: null,
     });
     expect(configured.effort_choices).toEqual(["medium", "high"]);
     expect([...activatableEffortValues(configured, "antigravity")]).toEqual(["medium"]);
@@ -224,6 +232,7 @@ describe("selectionForNewAgent", () => {
         {
           model_choices: ["no-effort-model", "three-level-model"],
           effort_choices: ["high", "medium"],
+          default_compaction_limit: null,
           default_model: "no-effort-model",
           default_effort: "high",
         },
@@ -236,6 +245,7 @@ describe("selectionForNewAgent", () => {
         effort: null,
         model_choices: ["no-effort-model", "three-level-model"],
         effort_choices: ["high", "medium"],
+        compaction_limit: null,
       },
     });
   });
@@ -246,6 +256,7 @@ describe("selectionForNewAgent", () => {
         {
           model_choices: ["low-high-model"],
           effort_choices: ["low", "medium", "high"],
+          default_compaction_limit: null,
           default_model: "low-high-model",
           default_effort: "medium",
         },
@@ -260,6 +271,7 @@ describe("selectionForNewAgent", () => {
         {
           model_choices: ["medium-only-model"],
           effort_choices: ["high", "medium"],
+          default_compaction_limit: null,
           default_model: "medium-only-model",
           default_effort: "high",
         },
@@ -272,6 +284,7 @@ describe("selectionForNewAgent", () => {
         {
           model_choices: ["medium-only-model"],
           effort_choices: ["high"],
+          default_compaction_limit: null,
           default_model: "medium-only-model",
           default_effort: "high",
         },
@@ -284,12 +297,37 @@ describe("selectionForNewAgent", () => {
   });
 });
 
+describe("the compaction limit in a selection", () => {
+  it("comes from the defaults, whether or not it fits the default model", () => {
+    for (const default_model of ["claude-sonnet-4-6", null]) {
+      const created = selectionForNewAgent(
+        {
+          ...DEFAULT_AGENT_SELECTIONS.claude_code,
+          default_model,
+          default_compaction_limit: "500k",
+        },
+        "claude_code",
+      );
+      expect(created.selection.compaction_limit).toBe("500k");
+    }
+  });
+
+  it("is sent only when it changed", () => {
+    const before = selection({ compaction_limit: "1m" });
+    expect(selectionChanges(before, { ...before, compaction_limit: "auto" })).toEqual({
+      compaction_limit: "auto",
+    });
+    expect(selectionChanges(before, { ...before, model: "sonnet" })).toEqual({ model: "sonnet" });
+  });
+});
+
 describe("resolveModelChange", () => {
   const configured = selection({
     model: "three-level-model",
     effort: "high",
     model_choices: ["three-level-model", "medium-only-model"],
     effort_choices: ["high", "medium", "low"],
+    compaction_limit: null,
   });
 
   it("preserves valid effort and otherwise chooses the nearest compatible configured effort below it", () => {
@@ -428,6 +466,7 @@ describe("default agent naming", () => {
         effort: defaults.default_effort,
         model_choices: defaults.model_choices,
         effort_choices: defaults.effort_choices,
+        compaction_limit: defaults.default_compaction_limit,
       });
       expect(validateAgentName(name, [])).toEqual({ ok: true });
     });
@@ -442,6 +481,7 @@ describe("default agent naming", () => {
           effort: defaults.default_effort,
           model_choices: defaults.model_choices,
           effort_choices: defaults.effort_choices,
+          compaction_limit: defaults.default_compaction_limit,
         }),
       );
     });

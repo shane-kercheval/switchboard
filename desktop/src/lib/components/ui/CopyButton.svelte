@@ -10,8 +10,15 @@
     text,
     label = "Copy",
     testid,
+    disabled = false,
     class: className = "",
-  }: { text: string; label?: string; testid?: string; class?: string } = $props();
+  }: {
+    text: string;
+    label?: string;
+    testid?: string;
+    disabled?: boolean;
+    class?: string;
+  } = $props();
 
   let copied = $state(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -32,8 +39,10 @@
 
 <button
   type="button"
+  {disabled}
   class={cn(
     "flex h-[26px] w-[26px] items-center justify-center rounded-full border border-transparent transition-colors",
+    "disabled:pointer-events-none disabled:opacity-40",
     className,
     copied
       ? "bg-accent-soft text-accent hover:bg-accent-soft hover:text-accent"

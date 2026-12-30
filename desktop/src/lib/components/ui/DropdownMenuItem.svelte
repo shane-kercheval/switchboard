@@ -14,7 +14,10 @@
     onSelect?: () => void;
     disabled?: boolean;
     closeOnSelect?: boolean;
-    tooltip?: string;
+    /// `null` is for an item that has a tooltip only at times. Going between
+    /// `undefined` and a string replaces the item, so an open menu would move
+    /// keyboard focus from it to the first item.
+    tooltip?: string | null;
     /// Multi-line tooltip body, for an item whose explanation doesn't fit the
     /// one-line `tooltip`. Takes precedence when both are set, so a caller can
     /// keep `tooltip` as the plain-string fallback. Sharing one snippet with
@@ -56,9 +59,13 @@
     {#snippet trigger(props)}{@render item(props)}{/snippet}
     {@render tooltipContent()}
   </Tooltip>
-{:else if tooltip}
-  <Tooltip label={tooltip} side="left">
-    {#snippet trigger(props)}{@render item(props)}{/snippet}
+{:else if tooltip || tooltip === null}
+  <Tooltip label={tooltip ?? ""} disabled={tooltip === null} side="left">
+    <!-- A disabled tooltip marks its trigger disabled, and the menu would then
+         skip an item that is not. -->
+    {#snippet trigger(props)}{@render item(
+        tooltip === null ? { ...props, "data-disabled": undefined } : props,
+      )}{/snippet}
   </Tooltip>
 {:else}
   {@render item()}

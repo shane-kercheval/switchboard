@@ -46,8 +46,17 @@
   } from "$lib/state/workspace.svelte";
   import { DRAG_SLOP_PX, dropIndexForPointer, movedOrder } from "$lib/agentReorder";
   import ExpandCollapseIcon from "$lib/components/ui/ExpandCollapseIcon.svelte";
-  import { SUPPORTS_EFFORT_SELECTION, SUPPORTS_MODEL_SELECTION } from "$lib/harnessDisplay";
-  import { effortSupportFor, selectionChanges, selectionIsValid } from "$lib/agentSelection";
+  import {
+    SUPPORTS_COMPACTION_LIMIT,
+    SUPPORTS_EFFORT_SELECTION,
+    SUPPORTS_MODEL_SELECTION,
+  } from "$lib/harnessDisplay";
+  import {
+    effortSupportFor,
+    modelSwitchNote,
+    selectionChanges,
+    selectionIsValid,
+  } from "$lib/agentSelection";
   import { preferences } from "$lib/preferences.svelte";
   import {
     AGENTS_SIDEBAR_DEFAULT_WIDTH,
@@ -70,9 +79,16 @@
   import { cn, formatDuration, formatTokens, isIsoTimestampAfter } from "$lib/utils";
   import {
     contextOccupancy as occupancyFrom,
+    contextReading,
     type CompactedReading,
     type ContextOccupancy,
+    type ContextReading,
   } from "$lib/contextOccupancy";
+  import {
+    effectiveCompactionLimit,
+    formatLimit,
+    reachedCompactionLimit,
+  } from "$lib/compactionLimit";
   import ResizeHandle from "$lib/components/ui/ResizeHandle.svelte";
   import SidebarPanel from "$lib/components/ui/SidebarPanel.svelte";
   import SidebarSection from "$lib/components/ui/SidebarSection.svelte";
@@ -215,6 +231,7 @@
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: null,
   });
   /// The selection the editor opened with: what a save is measured against.
   let editBaseline = $state.raw<AgentSelection>({
@@ -222,6 +239,7 @@
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: null,
   });
   let editBusy = $state<boolean>(false);
   let editError = $state<string | null>(null);
@@ -237,9 +255,40 @@
   const activePairChanged = $derived(
     selectionPatch.model !== undefined || selectionPatch.effort !== undefined,
   );
+  const editingSize = $derived(editingAgent === null ? null : currentSize(editingAgent.id));
+  const openingLimit = $derived(
+    editingAgent === null
+      ? null
+      : effectiveCompactionLimit(
+          editingAgent.harness,
+          editBaseline.model,
+          editBaseline.compaction_limit,
+        ),
+  );
+  /// Picking the option the dialog opened on undoes the pick. The saved setting
+  /// comes back, which can be one that only counts as Auto.
+  function draftSelection(selection: AgentSelection): AgentSelection {
+    return selection.model === editBaseline.model && selection.compaction_limit === openingLimit
+      ? { ...selection, compaction_limit: editBaseline.compaction_limit }
+      : selection;
+  }
+  /// Checked on every reply, because one can take the conversation past the
+  /// drafted limit while the dialog is open. A limit the user did not change is
+  /// never checked.
+  const pickedLimitReached = $derived(
+    editingAgent !== null &&
+      selectionPatch.compaction_limit !== undefined &&
+      reachedCompactionLimit(editingAgent.harness, editSelection, editingSize) !== null,
+  );
+  const editSwitchNote = $derived(
+    editingAgent === null || selectionPatch.model === undefined
+      ? null
+      : modelSwitchNote(editingAgent.harness, editSelection, editingSize),
+  );
   const canSaveSelection = $derived(
     editingAgent !== null &&
-      (!activePairChanged || selectionIsValid(editSelection, editingAgent.harness)),
+      (!activePairChanged || selectionIsValid(editSelection, editingAgent.harness)) &&
+      !pickedLimitReached,
   );
   function canConfigureSelection(agent: AgentRecord): boolean {
     return SUPPORTS_MODEL_SELECTION[agent.harness] || SUPPORTS_EFFORT_SELECTION[agent.harness];
@@ -251,6 +300,7 @@
       effort: agent.effort,
       model_choices: agent.model_choices,
       effort_choices: agent.effort_choices,
+      compaction_limit: agent.compaction_limit,
     };
   }
 
@@ -309,11 +359,38 @@
   const resumeAgent = $derived(
     resumeAgentId === null ? null : (agents.find((agent) => agent.id === resumeAgentId) ?? null),
   );
-  const resumeInfo = $derived(
-    resumeAgentId === null ? null : (sessionInfoByAgent[resumeAgentId] ?? null),
+  /// The open dialog's command, or why there is none. `null` while it loads.
+  /// Fetched for each opening instead of read from `sessionInfoByAgent`, which
+  /// keeps the first command it got: the command carries the agent's compaction
+  /// limit, so a kept one can name a limit the agent no longer has.
+  let resumeCommand = $state<{ ok: true; text: string } | { ok: false; reason: string } | null>(
+    null,
   );
+  let resumeOpening = 0;
+
+  function openResume(agentId: AgentId): void {
+    const opening = ++resumeOpening;
+    resumeAgentId = agentId;
+    resumeLaunchError = null;
+    resumeCommand = null;
+    resumeOpen = true;
+    const settle = (result: NonNullable<typeof resumeCommand>): void => {
+      if (opening === resumeOpening) resumeCommand = result;
+    };
+    agentSessionInfo(agentId).then(
+      ({ resume_command }) =>
+        settle(
+          resume_command === null
+            ? { ok: false, reason: "This agent has no session to resume." }
+            : { ok: true, text: resume_command },
+        ),
+      (err: unknown) =>
+        settle({ ok: false, reason: err instanceof Error ? err.message : String(err) }),
+    );
+  }
 
   function closeResume(): void {
+    resumeOpening += 1;
     resumeAgentId = null;
     resumeLaunchError = null;
   }
@@ -391,7 +468,7 @@
     if (forkError !== null && !ids.has(forkError.agentId)) forkError = null;
     if (openSessionError !== null && !ids.has(openSessionError.agentId)) openSessionError = null;
     if (resumeAgentId !== null && !ids.has(resumeAgentId)) {
-      resumeAgentId = null;
+      closeResume();
       resumeOpen = false;
     }
     if (selectionEditingAgentId !== null && !ids.has(selectionEditingAgentId)) closeChange();
@@ -972,10 +1049,32 @@
     if (compactAllArmed && compactibleAgentIds.length === 0) disarmCompactAll();
   });
 
-  /// The context bar's figure for one agent: the rule lives in
-  /// `$lib/contextOccupancy`, shared with agent access's copy.
-  function contextOccupancy(agentId: AgentId): ContextOccupancy | undefined {
-    return occupancyFrom(transcripts[agentId] ?? [], latestCompactedContexts.get(agentId));
+  function readingFor(agentId: AgentId): ContextReading | undefined {
+    return contextReading(transcripts[agentId] ?? [], latestCompactedContexts.get(agentId));
+  }
+
+  /// The tokens in an agent's conversation, known even when its harness reported
+  /// no window and the card shows no bar.
+  function currentSize(agentId: AgentId): number | null {
+    return readingFor(agentId)?.usedTokens ?? null;
+  }
+
+  /// The context bar's figures for one agent, or `undefined` when the card shows
+  /// no bar: the rule lives in `$lib/contextOccupancy`, shared with agent
+  /// access's copy, which also reports a conversation larger than its limit.
+  function contextOccupancy(agent: AgentRecord): ContextOccupancy | undefined {
+    const occupancy = occupancyFrom(readingFor(agent.id), agent);
+    return occupancy !== undefined && occupancy.compactionLimitFraction <= 1
+      ? occupancy
+      : undefined;
+  }
+
+  function contextTooltip(context: ContextOccupancy): string {
+    const limit = formatLimit(context.compactionLimitTokens);
+    // "an" before a number spoken from "eight", "eleven" or "eighteen".
+    const article = /^(?:8|1[18](?!\d))/.test(limit) ? "an" : "a";
+    const kind = context.limitIsWindow ? "context window" : "compaction limit";
+    return `${formatTokens(context.usedTokens)} tokens in the conversation, of ${article} ${limit} ${kind}`;
   }
 
   function toggleCollapsed(agentId: AgentId): void {
@@ -1350,7 +1449,7 @@
     <div class="flex flex-col gap-1.5 px-2 pt-1 pb-2" bind:this={agentListEl}>
       {#each displayAgents as agent (agent.id)}
         {@const runtime = runtimes[agent.id]}
-        {@const context = contextOccupancy(agent.id)}
+        {@const context = contextOccupancy(agent)}
         {@const agentSelection = selectionForAgent(agent)}
         {@const effortSupport = effortSupportFor(agent.harness, agent.model)}
         {@const emptySelection =
@@ -1648,11 +1747,7 @@
                     {/if}
                     {#if sessionInfo?.resume_command}
                       <DropdownMenuItem
-                        onSelect={() => {
-                          resumeAgentId = agent.id;
-                          resumeLaunchError = null;
-                          resumeOpen = true;
-                        }}
+                        onSelect={() => openResume(agent.id)}
                         class="gap-2"
                         data-testid="agent-action-resume"
                       >
@@ -1870,6 +1965,7 @@
                   axis="model"
                   harness={agent.harness}
                   selection={agentSelection}
+                  currentSize={currentSize(agent.id)}
                   busy={selectionBusy(agent.id)}
                   onActivate={(selection) => void activateSelection(agent, selection)}
                 />
@@ -1890,6 +1986,16 @@
                 <span class="text-muted text-xs" data-testid="agent-effort-default">
                   Effort: Harness/session default
                 </span>
+              {/if}
+              {#if SUPPORTS_COMPACTION_LIMIT[agent.harness]}
+                <AgentSelectionChip
+                  axis="limit"
+                  harness={agent.harness}
+                  selection={agentSelection}
+                  currentSize={currentSize(agent.id)}
+                  busy={selectionBusy(agent.id)}
+                  onActivate={(selection) => void activateSelection(agent, selection)}
+                />
               {/if}
             </div>
           {/if}
@@ -1912,14 +2018,26 @@
                      beside the meter and the longer label no longer fits — it
                      clipped by 11px at the default sidebar width, measured in
                      WebKit. Nothing is lost, since the detail beside it already
-                     reads "121.1k / 1M · 12%". Pinned by
+                     reads "121k / 1M 12%". Pinned by
                      `tests/browser/agent-context-row-fit.browser.test.ts`. -->
-              <Meter
-                label="Context"
-                value={context.fraction}
-                detail="{formatTokens(context.usedTokens)} / {formatTokens(context.windowTokens)}"
-                class="flex-1"
-              />
+              <Tooltip
+                label={contextTooltip(context)}
+                side="top"
+                delayDuration={SUPPLEMENTAL_TOOLTIP_DELAY}
+                focusable={false}
+              >
+                {#snippet trigger(props)}
+                  <div {...props} class="min-w-0 flex-1" data-testid="agent-context-meter">
+                    <Meter
+                      label="Context"
+                      value={context.compactionLimitFraction}
+                      detail="{formatTokens(context.usedTokens)} / {formatTokens(
+                        context.compactionLimitTokens,
+                      )}"
+                    />
+                  </div>
+                {/snippet}
+              </Tooltip>
               {#if supportsContextReport(agent.harness)}
                 <!-- The meter says how full; this asks for a fresh breakdown
                      and opens the result panel immediately. -->
@@ -2087,12 +2205,28 @@
       Run this in your terminal to resume this session interactively.
     </p>
     <div class="flex items-center gap-2">
-      <code
-        class="bg-panel text-fg min-w-0 flex-1 rounded-md px-2.5 py-2 font-mono text-xs leading-5 break-all whitespace-pre-wrap"
-        data-testid="resume-command">{resumeInfo?.resume_command ?? ""}</code
-      >
+      {#if resumeCommand?.ok}
+        <code
+          class="bg-panel text-fg min-w-0 flex-1 rounded-md px-2.5 py-2 font-mono text-xs leading-5 break-all whitespace-pre-wrap"
+          data-testid="resume-command">{resumeCommand.text}</code
+        >
+      {:else}
+        <p
+          class={cn(
+            "bg-panel min-w-0 flex-1 rounded-md px-2.5 py-2 text-xs leading-5",
+            resumeCommand === null ? "text-muted" : "text-status-failed",
+          )}
+          role="status"
+          data-testid="resume-command-unavailable"
+        >
+          {resumeCommand === null
+            ? "Loading the command…"
+            : `Couldn't get the command: ${resumeCommand.reason}`}
+        </p>
+      {/if}
       <CopyButton
-        text={resumeInfo?.resume_command ?? ""}
+        text={resumeCommand?.ok ? resumeCommand.text : ""}
+        disabled={!resumeCommand?.ok}
         label="Copy command"
         testid="resume-copy"
         class="shrink-0"
@@ -2102,8 +2236,13 @@
           <button
             {...props}
             type="button"
-            class={cn(ICON_BUTTON_CLASS, "shrink-0")}
-            disabled={resumeLaunching || (resumeAgent !== null && isActive(resumeAgent.id))}
+            class={cn(
+              ICON_BUTTON_CLASS,
+              "shrink-0 disabled:opacity-40 disabled:hover:bg-transparent",
+            )}
+            disabled={!resumeCommand?.ok ||
+              resumeLaunching ||
+              (resumeAgent !== null && isActive(resumeAgent.id))}
             aria-label={`Run in ${preferences.terminal_app}`}
             data-testid="resume-run-terminal"
             onclick={() => void launchResumeInTerminal()}
@@ -2155,10 +2294,17 @@
         selection={editSelection}
         context="current"
         validateActivePair={activePairChanged}
-        onChange={(selection) => (editSelection = selection)}
+        currentSize={editingSize}
+        {openingLimit}
+        onChange={(selection) => (editSelection = draftSelection(selection))}
         disabled={editBusy}
         testidPrefix="change-selection"
       />
+    {/if}
+    {#if editSwitchNote !== null}
+      <p class="text-fg text-xs leading-relaxed" role="status" data-testid="change-switch-note">
+        {editSwitchNote}
+      </p>
     {/if}
     <p class="text-muted text-xs leading-relaxed">
       The active configuration applies to new messages. Already queued messages keep their original

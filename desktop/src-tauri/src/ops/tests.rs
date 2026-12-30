@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use crate::workflow_commands::ProjectDispatchFactoryProvider;
 
 use super::budget::fit;
 use super::change::{
-    SelectionChange, SelectionChanges, archive_project, create_agent, create_project,
+    ChangedAgent, SelectionChange, SelectionChanges, archive_project, create_agent, create_project,
     dismiss_workflow_run, rename_agent, set_agent_model_and_effort, unarchive_project,
 };
 use super::desktop_sync::{Hearing, SyncAck, SyncFork};
@@ -148,6 +148,7 @@ async fn agent_lifecycle_on_an_unopened_project() {
         switchboard_core::HarnessKind::ClaudeCode,
         None,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -160,28 +161,28 @@ async fn agent_lifecycle_on_an_unopened_project() {
     let renamed = rename_agent(&env.state, project_id, created.id, "builder").unwrap();
     assert_eq!(renamed.name, "builder");
 
-    let changed = set_agent_model_and_effort(
-        &env.state,
+    let changed = change_model(
+        &env,
         project_id,
         created.id,
-        &SelectionChange::set("haiku"),
-        &SelectionChange::unchanged(),
+        SelectionChange::set("haiku"),
+        SelectionChange::unchanged(),
     )
-    .unwrap();
+    .await;
     assert_eq!(changed.model.as_deref(), Some("haiku"));
     assert!(
         changed.model_choices.contains(&"haiku".to_owned()),
         "a new value joins the list"
     );
 
-    let reset = set_agent_model_and_effort(
-        &env.state,
+    let reset = change_model(
+        &env,
         project_id,
         created.id,
-        &SelectionChange::reset(),
-        &SelectionChange::unchanged(),
+        SelectionChange::reset(),
+        SelectionChange::unchanged(),
     )
-    .unwrap();
+    .await;
     assert_eq!(reset.model, None, "null resets to the harness default");
 
     let listed = list_agents(
@@ -207,6 +208,839 @@ async fn agent_lifecycle_on_an_unopened_project() {
     );
 }
 
+async fn change_agent(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    changes: SelectionChanges,
+) -> Result<ChangedAgent, AppError> {
+    set_agent_model_and_effort(
+        &env.state,
+        project_id,
+        agent_id,
+        &changes,
+        &env.home(),
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+async fn change_model(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    model: SelectionChange,
+    effort: SelectionChange,
+) -> switchboard_core::AgentRecord {
+    let changes = SelectionChanges {
+        model,
+        effort,
+        ..SelectionChanges::default()
+    };
+    change_agent(env, project_id, agent_id, changes)
+        .await
+        .unwrap()
+        .record
+}
+
+fn to_model(model: &str) -> SelectionChanges {
+    SelectionChanges {
+        model: SelectionChange::set(model),
+        ..SelectionChanges::default()
+    }
+}
+
+fn to_limit(limit: &str) -> SelectionChanges {
+    SelectionChanges {
+        compaction_limit: SelectionChange::set(limit),
+        ..SelectionChanges::default()
+    }
+}
+
+/// An agent on `model` with `limit` saved, made as the window makes one.
+fn agent_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    harness: switchboard_core::HarnessKind,
+    model: &str,
+    limit: Option<&str>,
+) -> AgentId {
+    crate::commands::create_agent_in_project_impl(
+        &env.state,
+        project_id,
+        &format!("a{}", Uuid::now_v7().simple()),
+        harness,
+        switchboard_core::AgentSelection {
+            model: Some(model.to_owned()),
+            compaction_limit: limit.map(str::to_owned),
+            ..switchboard_core::AgentSelection::default()
+        },
+    )
+    .unwrap()
+    .id
+}
+
+fn saved_limit(env: &TestEnv, project_id: ProjectId, agent_id: AgentId) -> Option<String> {
+    super::read::agent_in_project(&env.state, project_id, agent_id)
+        .unwrap()
+        .compaction_limit
+}
+
+/// The agent's conversation is `size` tokens, as a turn that just ended says.
+fn holds(env: &TestEnv, agent_id: AgentId, size: u64) {
+    env.state.context.note_live(
+        agent_id,
+        Utc::now(),
+        &super::test_support::turn_usage(size, Some(1_000_000)),
+    );
+}
+
+#[tokio::test]
+async fn create_agent_saves_the_settings_compaction_limit_whether_or_not_it_fits() {
+    use switchboard_core::HarnessKind;
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    lock(&env.state.preferences)
+        .agent_defaults
+        .get_mut(&HarnessKind::Codex)
+        .unwrap()
+        .default_compaction_limit = Some("828k".to_owned());
+    for (name, harness, model, reported, saved) in [
+        (
+            "small",
+            HarnessKind::ClaudeCode,
+            "claude-sonnet-4-6",
+            Some("auto"),
+            Some("1m"),
+        ),
+        (
+            "codex",
+            HarnessKind::Codex,
+            "gpt-6-luna",
+            Some("828k"),
+            Some("828k"),
+        ),
+        ("agy", HarnessKind::Antigravity, "gemini-4-neon", None, None),
+    ] {
+        let created = create_agent(
+            &env.state,
+            project_id,
+            name,
+            harness,
+            Some(model.to_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(created.compaction_limit.as_deref(), reported, "{name}");
+        assert_eq!(
+            saved_limit(&env, project_id, created.id).as_deref(),
+            saved,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_agent_takes_a_compaction_limit_the_model_accepts() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let create = |harness, model: &str, limit: &str| {
+        create_agent(
+            &env.state,
+            project_id,
+            &format!("a{}", Uuid::now_v7().simple()),
+            harness,
+            Some(model.to_owned()),
+            None,
+            Some(limit.to_owned()),
+        )
+    };
+    for (harness, model, limit, saved) in [
+        (ClaudeCode, "sonnet", " 500k ", Some("500k")),
+        (ClaudeCode, "sonnet", " ", Some("auto")),
+        (ClaudeCode, "claude-sonnet-4-6", "auto", Some("auto")),
+        (ClaudeCode, "claude-unlisted", "1m", Some("1m")),
+        (Codex, "gpt-6.2-sol", "828k", Some("828k")),
+        (Codex, "gpt-6.2-sol", "", Some("auto")),
+        (Antigravity, "gemini-4-neon", "", None),
+    ] {
+        let created = create(harness, model, limit).unwrap();
+        assert_eq!(
+            saved_limit(&env, project_id, created.id).as_deref(),
+            saved,
+            "{harness} on {model}: {limit:?}"
+        );
+    }
+
+    let before = list_project_agents_readonly_impl(&env.state, project_id).unwrap();
+    for (harness, model, limit, message) in [
+        (
+            ClaudeCode,
+            "claude-sonnet-4-6",
+            "300k",
+            "Model \"claude-sonnet-4-6\" does not accept compaction limit \"300k\". Accepted values: auto.",
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "475k",
+            "Model \"sonnet\" does not accept compaction limit \"475k\". Accepted values: auto, 300k, 400k, 500k, 1m.",
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "1m",
+            "Model \"gpt-6.2-sol\" does not accept compaction limit \"1m\". Accepted values: auto, 475k, 828k.",
+        ),
+        (
+            Antigravity,
+            "gemini-4-neon",
+            "auto",
+            "Antigravity has no compaction limit to set. Leave compaction_limit out.",
+        ),
+    ] {
+        let refused = create(harness, model, limit).unwrap_err();
+        assert_eq!(error_code(&refused), error_code::INVALID_ARGUMENT);
+        assert_eq!(refused.to_string(), message);
+    }
+    assert_eq!(
+        list_project_agents_readonly_impl(&env.state, project_id).unwrap(),
+        before,
+        "a refused create adds no agent"
+    );
+}
+
+#[tokio::test]
+async fn a_change_keeps_clears_or_sets_the_compaction_limit() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let cleared = SelectionChanges {
+        compaction_limit: SelectionChange::reset(),
+        ..SelectionChanges::default()
+    };
+    let small_and_auto = SelectionChanges {
+        compaction_limit: SelectionChange::set("auto"),
+        ..to_model("claude-sonnet-4-6")
+    };
+    for (harness, model, start, changes, saved) in [
+        // Left out, whatever the call does to the model.
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            to_model("opus"),
+            Some("500k"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            to_model("claude-sonnet-4-6"),
+            Some("500k"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            cleared.clone(),
+            Some("auto"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            to_limit(" "),
+            Some("auto"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("1m"),
+            to_limit(" 300k "),
+            Some("300k"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("1m"),
+            small_and_auto,
+            Some("auto"),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            Some("auto"),
+            to_limit("828k"),
+            Some("828k"),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            Some("828k"),
+            cleared.clone(),
+            Some("auto"),
+        ),
+        (Antigravity, "gemini-4-neon", None, cleared, None),
+        (Antigravity, "gemini-4-neon", None, to_limit(""), None),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, start);
+        let what = format!("{harness} on {model} at {start:?}: {changes:?}");
+        change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_limit(&env, project_id, agent_id).as_deref(),
+            saved,
+            "{what}"
+        );
+    }
+}
+
+/// The window can leave an agent on an effort its model does not take, and a
+/// request that names only the limit says nothing about it.
+#[tokio::test]
+async fn a_change_of_the_limit_alone_leaves_an_unsupported_effort_as_it_was() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let cleared = SelectionChanges {
+        compaction_limit: SelectionChange::reset(),
+        ..SelectionChanges::default()
+    };
+    for (harness, model, changes) in [
+        (Antigravity, "gemini-4-carbon", cleared),
+        (Antigravity, "gemini-4-carbon", to_limit("")),
+        (ClaudeCode, "claude-sonnet-4-6", to_limit("auto")),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, None);
+        crate::commands::change_agent_selection_impl(
+            &env.state,
+            agent_id,
+            &SelectionChanges {
+                effort: SelectionChange::set("xhigh"),
+                ..SelectionChanges::default()
+            },
+        )
+        .unwrap();
+        let changed = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap();
+        assert_eq!(changed.record.effort.as_deref(), Some("xhigh"), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_compaction_limit_is_checked_against_every_value_when_no_model_is_set() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let message = "\"700k\" is not a compaction limit for Claude Code. Accepted values: auto, 300k, \
+         400k, 500k, 1m.";
+    let agent_id = env.agent(project_id, "a");
+    let refused = change_agent(&env, project_id, agent_id, to_limit("700k"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), message);
+
+    let refused = create_agent(
+        &env.state,
+        project_id,
+        "b",
+        switchboard_core::HarnessKind::ClaudeCode,
+        Some(String::new()),
+        None,
+        Some("700k".to_owned()),
+    )
+    .unwrap_err();
+    assert_eq!(refused.to_string(), message);
+}
+
+/// A saved size the model cannot take counts as `auto` already, so naming
+/// `auto` replaces the size without a check on the conversation.
+#[tokio::test]
+async fn an_explicit_auto_replaces_a_saved_size_the_model_cannot_take() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = agent_on(
+        &env,
+        project_id,
+        switchboard_core::HarnessKind::ClaudeCode,
+        "claude-sonnet-4-6",
+        Some("500k"),
+    );
+    holds(&env, agent_id, 200_000);
+    change_agent(&env, project_id, agent_id, to_limit("auto"))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("auto")
+    );
+}
+
+/// The model a name is checked against is the one the call leaves the agent on.
+#[tokio::test]
+async fn a_change_refuses_a_compaction_limit_the_model_does_not_accept() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let small = |limit: &str| SelectionChanges {
+        compaction_limit: SelectionChange::set(limit),
+        ..to_model("claude-sonnet-4-6")
+    };
+    for (harness, model, changes, message) in [
+        (
+            ClaudeCode,
+            "sonnet",
+            small("300k"),
+            "Model \"claude-sonnet-4-6\" does not accept compaction limit \"300k\". Accepted values: auto.",
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            to_limit("300k"),
+            "Model \"gpt-6.2-sol\" does not accept compaction limit \"300k\". Accepted values: auto, 475k, 828k.",
+        ),
+        (
+            Antigravity,
+            "gemini-4-neon",
+            to_limit("auto"),
+            "Antigravity has no compaction limit to set. Leave compaction_limit out.",
+        ),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, None);
+        let before = super::read::agent_in_project(&env.state, project_id, agent_id).unwrap();
+        let refused = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&refused), error_code::INVALID_ARGUMENT);
+        assert_eq!(refused.to_string(), message);
+        assert_eq!(
+            super::read::agent_in_project(&env.state, project_id, agent_id).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_limit_the_conversation_has_reached_is_refused_and_changes_nothing() {
+    use switchboard_core::HarnessKind::{ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let to_astra_on_auto = SelectionChanges {
+        compaction_limit: SelectionChange::set("auto"),
+        ..to_model("gpt-6.3-astra")
+    };
+    let cleared = SelectionChanges {
+        compaction_limit: SelectionChange::reset(),
+        ..SelectionChanges::default()
+    };
+    let auto_is_reached = "Compaction limit auto is 400,000 tokens, which is not larger than the \
+         conversation's current size of 400,000 tokens. The lowest limit that can be set now is \
+         500k. Nothing changed.";
+    for (harness, model, start, size, changes, message) in [
+        // 400k and Auto have the same number, and the size is the one named.
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            320_000,
+            to_limit("300k"),
+            "Compaction limit 300k is 300,000 tokens, which is not larger than the conversation's \
+             current size of 320,000 tokens. The lowest limit that can be set now is 400k. Nothing \
+             changed.",
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            400_000,
+            to_limit("auto"),
+            auto_is_reached,
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            400_000,
+            to_limit(" "),
+            auto_is_reached,
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            400_000,
+            cleared,
+            auto_is_reached,
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "828k",
+            300_000,
+            to_astra_on_auto,
+            "Compaction limit auto is 258,400 tokens, which is not larger than the conversation's \
+             current size of 300,000 tokens. The lowest limit that can be set now is 475k. Nothing \
+             changed.",
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "828k",
+            828_400,
+            to_limit("475k"),
+            "Compaction limit 475k is 475,000 tokens, which is not larger than the conversation's \
+             current size of 828,400 tokens. No limit is larger, so compact the agent first \
+             (compact_agent). Nothing changed.",
+        ),
+        (
+            ClaudeCode,
+            "claude-unlisted",
+            "1m",
+            1_000_000,
+            to_limit("500k"),
+            "Compaction limit 500k is 500,000 tokens, which is not larger than the conversation's \
+             current size of 1,000,000 tokens. No size is larger, so only auto can be set until \
+             the agent is compacted (compact_agent). Nothing changed.",
+        ),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, Some(start));
+        holds(&env, agent_id, size);
+        let before = super::read::agent_in_project(&env.state, project_id, agent_id).unwrap();
+        let notified = lock(&env.sync.roster_changed).len();
+        let refused = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&refused), error_code::INVALID_ARGUMENT);
+        assert_eq!(refused.to_string(), message);
+        assert_eq!(
+            super::read::agent_in_project(&env.state, project_id, agent_id).unwrap(),
+            before
+        );
+        assert_eq!(lock(&env.sync.roster_changed).len(), notified);
+    }
+}
+
+#[tokio::test]
+async fn restating_the_limit_in_effect_is_not_refused() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = agent_on(
+        &env,
+        project_id,
+        switchboard_core::HarnessKind::ClaudeCode,
+        "sonnet",
+        Some("300k"),
+    );
+    holds(&env, agent_id, 320_000);
+    let restated = SelectionChanges {
+        effort: SelectionChange::set("high"),
+        ..to_limit("300k")
+    };
+    let changed = change_agent(&env, project_id, agent_id, restated)
+        .await
+        .unwrap();
+    assert_eq!(changed.record.effort.as_deref(), Some("high"));
+    assert_eq!(changed.warning, None);
+}
+
+/// Rewrite the agent's session file as one turn that left `size` tokens.
+fn seed_session_of(env: &TestEnv, project_id: ProjectId, agent_id: AgentId, size: u64) {
+    let at = Utc::now() - chrono::Duration::hours(1);
+    env.seed_claude_turns(project_id, agent_id, &[("one", "answer", "a1", at)]);
+    env.set_claude_input_tokens(project_id, agent_id, size);
+}
+
+#[tokio::test]
+async fn a_limit_is_checked_against_a_session_file_nothing_has_read_since_launch() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    seed_session_of(&env, project_id, agent_id, 320_000);
+    let env = env.restart();
+
+    let refused = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap_err();
+
+    assert!(
+        refused
+            .to_string()
+            .contains("current size of 320,005 tokens"),
+        "{refused}"
+    );
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("1m")
+    );
+}
+
+#[tokio::test]
+async fn a_settled_context_with_no_size_refuses_nothing_and_is_not_read_again() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    let home = env.home();
+    list_agents(&env.state, project_id, &home, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.state.context.lookup(agent_id),
+        super::context::ContextState::Known(None)
+    );
+    // A second read would find this and refuse the limit.
+    seed_session_of(&env, project_id, agent_id, 320_000);
+
+    let changed = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap();
+
+    assert_eq!(changed.record.compaction_limit.as_deref(), Some("300k"));
+}
+
+/// A read of the agent's session file that ends when the gate fires.
+fn held_context_read(env: &TestEnv, agent_id: AgentId) -> Arc<Notify> {
+    let gate = Arc::new(Notify::new());
+    let held = Arc::clone(&gate);
+    let _ = env.state.context.ensure_reading(agent_id, async move {
+        held.notified().await;
+        Ok(switchboard_harness::LoadedTranscript::default())
+    });
+    gate
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_change_says_to_call_again_while_the_context_is_still_being_read() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    let gate = held_context_read(&env, agent_id);
+    let started = tokio::time::Instant::now();
+
+    let refused = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap_err();
+
+    assert!(started.elapsed() >= super::context::CONTEXT_READ_WAIT);
+    assert!(
+        matches!(refused, AppError::ContextReadPending),
+        "{refused:?}"
+    );
+    assert_eq!(error_code(&refused), error_code::INTERNAL);
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("1m")
+    );
+
+    gate.notify_one();
+    let changed = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap();
+    assert_eq!(changed.record.compaction_limit.as_deref(), Some("300k"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_change_cancelled_during_its_context_read_is_interrupted() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    let _gate = held_context_read(&env, agent_id);
+    let cancel = CancellationToken::new();
+    let call = tokio::spawn({
+        let (state, home, cancel) = (Arc::clone(&env.state), env.home(), cancel.clone());
+        async move {
+            set_agent_model_and_effort(
+                &state,
+                project_id,
+                agent_id,
+                &to_limit("300k"),
+                &home,
+                &cancel,
+            )
+            .await
+        }
+    });
+    // One virtual second in: the call is inside its five-second wait.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cancelled_at = tokio::time::Instant::now();
+    cancel.cancel();
+
+    let result = call.await.unwrap();
+
+    assert!(matches!(result, Err(AppError::Interrupted)), "{result:?}");
+    assert_eq!(cancelled_at.elapsed(), Duration::ZERO);
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("1m")
+    );
+}
+
+#[tokio::test]
+async fn a_model_switch_warns_when_the_conversation_has_reached_the_limit_it_leads_to() {
+    use switchboard_core::HarnessKind::{ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let restated = SelectionChanges {
+        compaction_limit: SelectionChange::set("auto"),
+        ..to_model("gpt-6.3-astra")
+    };
+    let codex_warning = "The conversation is 400,000 tokens and the compaction limit on \
+         gpt-6.3-astra is 258,400, so Codex may replace older messages with a summary on the next \
+         message.";
+    for (harness, model, start, size, changes, warning) in [
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            400_000,
+            to_model("gpt-6.3-astra"),
+            Some(codex_warning),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            400_000,
+            restated,
+            Some(codex_warning),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            258_399,
+            to_model("gpt-6.3-astra"),
+            None,
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "828k",
+            400_000,
+            to_model("gpt-6.3-astra"),
+            None,
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            400_000,
+            to_model("gpt-unlisted"),
+            None,
+        ),
+        // No model leaves the harness's default, and the size still applies.
+        (
+            ClaudeCode,
+            "sonnet",
+            "300k",
+            320_000,
+            SelectionChanges {
+                model: SelectionChange::reset(),
+                ..SelectionChanges::default()
+            },
+            Some(
+                "The conversation is 320,000 tokens and the compaction limit on the harness's \
+                 default model is 300,000, so Claude Code may replace older messages with a \
+                 summary on the next message.",
+            ),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "500k",
+            250_000,
+            to_model("claude-sonnet-4-6"),
+            Some(
+                "The conversation is 250,000 tokens and the compaction limit on claude-sonnet-4-6 \
+                 is 200,000, so Claude Code may replace older messages with a summary on the next \
+                 message.",
+            ),
+        ),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, Some(start));
+        holds(&env, agent_id, size);
+        let model = changes.model.clone();
+        let outcome = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap();
+        assert_eq!(SelectionChange(Some(outcome.record.model.clone())), model);
+        assert_eq!(outcome.warning.as_deref(), warning, "{outcome:?}");
+        assert_eq!(
+            saved_limit(&env, project_id, agent_id).as_deref(),
+            Some(start)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_model_switch_reads_no_session_file_and_gives_no_warning_without_a_size() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    seed_session_of(&env, project_id, agent_id, 320_000);
+    let env = env.restart();
+
+    let changed = change_agent(&env, project_id, agent_id, to_model("claude-sonnet-4-6"))
+        .await
+        .unwrap();
+
+    assert_eq!(changed.record.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(changed.warning, None);
+    assert_eq!(
+        env.state.context.lookup(agent_id),
+        super::context::ContextState::Unknown,
+        "no read was started"
+    );
+}
+
+#[tokio::test]
+async fn every_reply_shows_the_limit_in_effect_and_the_record_keeps_the_saved_one() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = agent_on(
+        &env,
+        project_id,
+        switchboard_core::HarnessKind::ClaudeCode,
+        "sonnet",
+        Some("500k"),
+    );
+    let home = env.home();
+    let cancel = CancellationToken::new();
+    for (model, in_effect) in [("claude-sonnet-4-6", "auto"), ("sonnet", "500k")] {
+        let changed = change_agent(&env, project_id, agent_id, to_model(model))
+            .await
+            .unwrap();
+        let unchanged = change_agent(&env, project_id, agent_id, SelectionChanges::default())
+            .await
+            .unwrap();
+        let renamed =
+            rename_agent(&env.state, project_id, agent_id, &format!("on-{model}")).unwrap();
+        let listed = list_agents(&env.state, project_id, &home, &cancel)
+            .await
+            .unwrap();
+        for record in [
+            &changed.record,
+            &unchanged.record,
+            &renamed,
+            &listed[0].record,
+        ] {
+            assert_eq!(
+                record.compaction_limit.as_deref(),
+                Some(in_effect),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            saved_limit(&env, project_id, agent_id).as_deref(),
+            Some("500k"),
+            "{model}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn create_agent_rejects_an_invalid_selection_as_invalid_argument() {
     let mut env = TestEnv::new();
@@ -223,6 +1057,7 @@ async fn create_agent_rejects_an_invalid_selection_as_invalid_argument() {
         switchboard_core::HarnessKind::Antigravity,
         None,
         Some("high".to_owned()),
+        None,
     )
     .expect_err("Antigravity's effort is meaningful only with a model");
     assert_eq!(error_code(&err), error_code::INVALID_ARGUMENT);
@@ -2400,6 +3235,7 @@ async fn create_send_forward_and_read_leave_the_expected_files() {
         switchboard_core::HarnessKind::ClaudeCode,
         None,
         None,
+        None,
     )
     .unwrap();
     let reviewer = create_agent(
@@ -2407,6 +3243,7 @@ async fn create_send_forward_and_read_leave_the_expected_files() {
         project.id,
         "reviewer",
         switchboard_core::HarnessKind::ClaudeCode,
+        None,
         None,
         None,
     )
@@ -2809,26 +3646,36 @@ async fn concurrent_selection_changes_both_survive() {
     let barrier = env.seam(TestSeam::SelectionUpdate);
     let state = Arc::clone(&env.state);
     let first = tokio::task::spawn_blocking(move || {
-        set_agent_model_and_effort(
+        tokio::runtime::Handle::current().block_on(set_agent_model_and_effort(
             &state,
             project_id,
             agent_id,
-            &SelectionChange::set("opus"),
-            &SelectionChange::unchanged(),
-        )
+            &SelectionChanges {
+                model: SelectionChange::set("opus"),
+                effort: SelectionChange::unchanged(),
+                ..SelectionChanges::default()
+            },
+            Path::new("/nonexistent"),
+            &CancellationToken::new(),
+        ))
     });
     barrier.entered.notified().await;
     // The first holds the registry lock between its read and its write; the
     // second must wait for it rather than merge onto a stale read.
     let state = Arc::clone(&env.state);
     let second = tokio::task::spawn_blocking(move || {
-        set_agent_model_and_effort(
+        tokio::runtime::Handle::current().block_on(set_agent_model_and_effort(
             &state,
             project_id,
             agent_id,
-            &SelectionChange::unchanged(),
-            &SelectionChange::set("high"),
-        )
+            &SelectionChanges {
+                model: SelectionChange::unchanged(),
+                effort: SelectionChange::set("high"),
+                ..SelectionChanges::default()
+            },
+            Path::new("/nonexistent"),
+            &CancellationToken::new(),
+        ))
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -2838,7 +3685,7 @@ async fn concurrent_selection_changes_both_survive() {
     env.clear_seam(TestSeam::SelectionUpdate);
     barrier.release.notify_one();
     first.await.unwrap().unwrap();
-    let record = second.await.unwrap().unwrap();
+    let record = second.await.unwrap().unwrap().record;
     assert_eq!(record.model.as_deref(), Some("opus"));
     assert_eq!(record.effort.as_deref(), Some("high"));
 }
@@ -2871,6 +3718,7 @@ async fn a_workflow_runs_the_agent_an_id_names_even_after_a_rename_and_name_reus
         project_id,
         "coder",
         switchboard_core::HarnessKind::ClaudeCode,
+        None,
         None,
         None,
     )
@@ -7310,6 +8158,7 @@ async fn changes_that_start_no_turn_notify_the_window_without_waiting() {
         switchboard_core::HarnessKind::ClaudeCode,
         None,
         None,
+        None,
     )
     .unwrap();
     rename_agent(&env.state, project_id, agents[0], "renamed").unwrap();
@@ -7429,13 +8278,18 @@ async fn a_window_model_change_and_an_ops_effort_change_made_together_both_survi
     barrier.entered.notified().await;
     let state = Arc::clone(&env.state);
     let orchestrator = tokio::task::spawn_blocking(move || {
-        set_agent_model_and_effort(
+        tokio::runtime::Handle::current().block_on(set_agent_model_and_effort(
             &state,
             project_id,
             agent_id,
-            &SelectionChange::unchanged(),
-            &SelectionChange::set("high"),
-        )
+            &SelectionChanges {
+                model: SelectionChange::unchanged(),
+                effort: SelectionChange::set("high"),
+                ..SelectionChanges::default()
+            },
+            Path::new("/nonexistent"),
+            &CancellationToken::new(),
+        ))
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -7445,7 +8299,7 @@ async fn a_window_model_change_and_an_ops_effort_change_made_together_both_survi
     env.clear_seam(TestSeam::SelectionUpdate);
     barrier.release.notify_one();
     window.await.unwrap().unwrap();
-    let record = orchestrator.await.unwrap().unwrap();
+    let record = orchestrator.await.unwrap().unwrap().record;
     assert_eq!(record.model.as_deref(), Some("opus"));
     assert_eq!(record.effort.as_deref(), Some("high"));
 }
@@ -7604,13 +8458,30 @@ async fn a_workflow_step_naming_an_agent_created_after_the_window_answered_is_re
 
 // --- context fullness ------------------------------------------------------------
 
+/// The figures of a Claude agent with no model set, whose limit is the window
+/// when that is no larger than its saved 1M.
 #[allow(clippy::cast_precision_loss)] // Test figures are small.
 fn context_figures(used: u64, window: u32) -> super::context::ContextFigures {
+    let fraction = used as f64 / f64::from(window);
     super::context::ContextFigures {
         used_tokens: used,
         window_tokens: window,
-        fraction: used as f64 / f64::from(window),
+        window_fraction: fraction,
+        compaction_limit_tokens: window,
+        compaction_limit_fraction: fraction,
     }
+}
+
+/// `context` as a caller reads it for a Sonnet agent on Auto whose turn ended
+/// at 350,000 tokens in a 1M window.
+fn sonnet_on_auto_context() -> serde_json::Value {
+    serde_json::json!({
+        "used_tokens": 350_000,
+        "window_tokens": 1_000_000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 400_000,
+        "compaction_limit_fraction": 0.875,
+    })
 }
 
 /// A seeded Claude turn's figures: the parser's after-turn count for the
@@ -7674,6 +8545,124 @@ async fn list_agents_reports_the_context_a_live_turn_ended_with() {
     .unwrap();
     assert_eq!(listed[0].context, Some(context_figures(1_200, 200_000)));
     assert!(!listed[0].context_pending);
+}
+
+#[tokio::test]
+async fn list_agents_measures_the_context_against_the_limit_the_agent_has_now() {
+    let mut env =
+        TestEnv::with_scripts(vec![Script::reply("ack").with_context(350_000, 1_000_000)]);
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agent_id], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    let cancel = CancellationToken::new();
+    let home = env.home();
+
+    let listed = list_agents(&env.state, project_id, &home, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].context, Some(context_figures(350_000, 1_000_000)));
+
+    // No turn has run since: only the agent's record changed.
+    env.put_on_sonnet_auto(agent_id);
+    let listed = list_agents(&env.state, project_id, &home, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(listed[0])["context"],
+        sonnet_on_auto_context()
+    );
+}
+
+#[tokio::test]
+async fn a_finished_reply_carries_the_context_of_an_agent_in_a_project_that_is_not_loaded() {
+    let mut env =
+        TestEnv::with_scripts(vec![Script::reply("ack").with_context(350_000, 1_000_000)]);
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    env.put_on_sonnet_auto(agent_id);
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agent_id], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    unload(&env, project_id);
+    lock(&env.state.agents_by_id).clear();
+
+    let latest = read_latest_reply(&env.state, project_id, agent_id, &env.home())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(latest)["context"],
+        sonnet_on_auto_context()
+    );
+    let waited = wait_done(&env, project_id, receipt.send_id).await;
+    assert_eq!(
+        serde_json::json!(waited)["recipients"][0]["context"],
+        sonnet_on_auto_context()
+    );
+    let any = wait_any_send(
+        &env.state,
+        project_id,
+        vec![receipt.send_id],
+        &short(),
+        &env.home(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::json!(any)["sends"][0]["recipients"][0]["context"],
+        sonnet_on_auto_context()
+    );
+    assert!(
+        !lock(&env.state.projects).contains_key(&project_id),
+        "the project was read without being loaded"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_wait_leaves_out_the_context_of_a_recipient_removed_since() {
+    let mut env = TestEnv::with_scripts(vec![
+        Script::reply("ack").with_context(1_200, 200_000),
+        Script::reply("ack").with_context(1_200, 200_000),
+    ]);
+    let project_id = env.project("p");
+    let (kept, removed) = (
+        env.agent(project_id, "kept"),
+        env.agent(project_id, "removed"),
+    );
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![kept, removed], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    crate::commands::remove_agent_impl(&env.state, removed)
+        .await
+        .unwrap();
+
+    let reply = wait_done(&env, project_id, receipt.send_id).await;
+
+    let recipient = |id: AgentId| {
+        let found = reply.recipients.iter().find(|r| r.agent_id == id).unwrap();
+        (found.status, found.context)
+    };
+    assert_eq!(
+        recipient(kept),
+        (SendStatus::Completed, Some(context_figures(1_200, 200_000)))
+    );
+    assert_eq!(recipient(removed), (SendStatus::Completed, None));
 }
 
 #[tokio::test]
@@ -7796,7 +8785,36 @@ async fn read_latest_reply_records_the_figures_it_parsed() {
         .unwrap();
     assert_eq!(
         env.state.context.lookup(agent_id),
-        super::context::ContextState::Known(Some(context_figures(SEEDED_AFTER_TURN, 200_000)))
+        super::context::ContextState::Known(Some(super::context::ContextReading {
+            used_tokens: Some(SEEDED_AFTER_TURN),
+            window_tokens: Some(200_000),
+        }))
+    );
+}
+
+#[tokio::test]
+async fn read_latest_reply_measures_the_context_against_the_limit_the_agent_has_after_its_read() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let at = Utc::now() - chrono::Duration::hours(1);
+    env.seed_claude_turns(project_id, agent_id, &[("one", "answer", "a1", at)]);
+    save_window_for(&env, project_id, agent_id, "a1", 1_000_000);
+    let reading = env.seam(TestSeam::JournalRead);
+    let call = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move { read_latest_reply(&state, project_id, agent_id, &home).await }
+    });
+    within(STEP_WITHIN, "the read began", reading.entered.notified()).await;
+    env.clear_seam(TestSeam::JournalRead);
+
+    env.put_on_sonnet_auto(agent_id);
+    reading.release.notify_one();
+
+    let context = call.await.unwrap().unwrap().context.unwrap();
+    assert_eq!(
+        (context.window_tokens, context.compaction_limit_tokens),
+        (1_000_000, 400_000)
     );
 }
 
@@ -7836,6 +8854,42 @@ async fn list_agents_reports_pending_context_when_a_read_outlasts_its_wait() {
         super::context::ContextState::Known(None),
         "the read finished on its own"
     );
+}
+
+/// The listing's wait for a session file can outlast a change of the agent's
+/// model or limit, so the record it started with is out of date by the time it
+/// answers.
+#[tokio::test(start_paused = true)]
+async fn list_agents_answers_with_the_record_as_it_is_after_its_context_wait() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let gate = Arc::new(Notify::new());
+    let _reading = env.state.context.ensure_reading(agent_id, {
+        let gate = Arc::clone(&gate);
+        async move {
+            gate.notified().await;
+            Ok(switchboard_harness::LoadedTranscript::default())
+        }
+    });
+    let call = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move { list_agents(&state, project_id, &home, &CancellationToken::new()).await }
+    });
+    // One virtual second in: the call is inside its five-second wait.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    env.state.context.note_live(
+        agent_id,
+        Utc::now(),
+        &super::test_support::turn_usage(350_000, Some(1_000_000)),
+    );
+    env.put_on_sonnet_auto(agent_id);
+    gate.notify_one();
+
+    let listed = serde_json::json!(call.await.unwrap().unwrap());
+
+    assert_eq!(listed[0]["context"], sonnet_on_auto_context());
+    assert_eq!(listed[0]["model"], "sonnet");
 }
 
 #[tokio::test(start_paused = true)]
@@ -8853,6 +9907,37 @@ fn roster(env: &TestEnv, project_id: ProjectId) -> Vec<switchboard_core::AgentRe
 
 fn fork_of(receipt: &ForkReceipt) -> switchboard_core::AgentRecord {
     receipt.fork.clone().expect("the fork exists")
+}
+
+#[tokio::test]
+async fn a_fork_receipt_shows_the_limit_in_effect_and_the_fork_keeps_the_saved_one() {
+    let (env, project_id, source) = forkable_source();
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    crate::commands::change_agent_selection_impl(
+        &env.state,
+        source,
+        &SelectionChanges {
+            compaction_limit: SelectionChange::set("500k"),
+            ..to_model("claude-sonnet-4-6")
+        },
+    )
+    .unwrap();
+
+    let receipt = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
+        .await
+        .unwrap();
+    let again = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
+        .await
+        .unwrap();
+
+    for receipt in [&receipt, &again] {
+        let fork = fork_of(receipt);
+        assert_eq!(fork.compaction_limit.as_deref(), Some("auto"));
+        assert_eq!(
+            saved_limit(&env, project_id, fork.id).as_deref(),
+            Some("500k")
+        );
+    }
 }
 
 #[tokio::test]

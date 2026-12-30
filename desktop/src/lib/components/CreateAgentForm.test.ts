@@ -38,6 +38,7 @@ function rosterAgent(name: string): AgentRecord {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "1m",
     created_at: "2026-05-29T00:00:00Z",
   };
 }
@@ -120,6 +121,7 @@ describe("CreateAgentForm", () => {
         claude_code: {
           model_choices: ["sonnet", "haiku"],
           effort_choices: ["medium", "low"],
+          default_compaction_limit: "1m",
           default_model: "sonnet",
           default_effort: "medium",
         },
@@ -143,6 +145,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -160,6 +163,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.claude_code = {
       model_choices: ["sonnet", "haiku"],
       effort_choices: ["medium", "low"],
+      default_compaction_limit: "1m",
       default_model: "sonnet",
       default_effort: "medium",
     };
@@ -186,8 +190,53 @@ describe("CreateAgentForm", () => {
         effort: "medium",
         model_choices: ["sonnet", "haiku"],
         effort_choices: ["medium", "low"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
+  });
+
+  it("puts the compaction limit between the reasoning effort and the agent name", () => {
+    renderForm();
+    const limit = screen.getByTestId("create-selection-compaction-limit");
+    const after = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(
+      screen.getByTestId("create-selection-effort").compareDocumentPosition(limit) & after,
+    ).toBeTruthy();
+    expect(limit.compareDocumentPosition(screen.getByTestId("agent-name")) & after).toBeTruthy();
+  });
+
+  it("starts from the default compaction limit and creates the agent with the one picked", async () => {
+    preferences.agent_defaults.claude_code = {
+      ...structuredClone(DEFAULT_AGENT_SELECTIONS.claude_code),
+      default_compaction_limit: "500k",
+    };
+    const { onSubmit } = renderForm();
+    const limit = screen.getByTestId("create-selection-compaction-limit");
+    expect(limit).toHaveValue("500k");
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit.mock.lastCall?.[0]).toMatchObject({ selection: { compaction_limit: "500k" } });
+
+    await fireEvent.change(limit, { target: { value: "300k" } });
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit.mock.lastCall?.[0]).toMatchObject({ selection: { compaction_limit: "300k" } });
+  });
+
+  it("starts from the other harness's default limit when the tool changes", async () => {
+    const { onSubmit } = renderForm();
+    expect(screen.getByTestId("create-selection-compaction-limit")).toHaveValue("1m");
+    await fireEvent.click(screen.getByTestId("harness-codex"));
+    expect(screen.getByTestId("create-selection-compaction-limit")).toHaveValue("auto");
+    await fireEvent.click(screen.getByTestId("confirm-create-agent"));
+    expect(onSubmit.mock.lastCall?.[0]).toMatchObject({
+      harness: "codex",
+      selection: { compaction_limit: "auto" },
+    });
+  });
+
+  it("offers no compaction limit for Antigravity", async () => {
+    renderForm();
+    await fireEvent.click(screen.getByTestId("harness-antigravity"));
+    expect(screen.queryByTestId("create-selection-compaction-limit")).toBeNull();
   });
 
   it("shows the harness default and lets a sole effort be selected after changing models", async () => {
@@ -207,6 +256,7 @@ describe("CreateAgentForm", () => {
           effort: null,
           model_choices: codexLunaEffortDefault.model_choices,
           effort_choices: ["ultra"],
+          compaction_limit: "auto",
         },
       }),
     );
@@ -225,6 +275,7 @@ describe("CreateAgentForm", () => {
           effort: "ultra",
           model_choices: codexLunaEffortDefault.model_choices,
           effort_choices: ["ultra"],
+          compaction_limit: "auto",
         },
       }),
     );
@@ -245,6 +296,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -271,6 +323,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "auto",
       },
     } satisfies AgentFormSubmit);
   });
@@ -437,6 +490,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -590,6 +644,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["fable", "opus"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -644,6 +699,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gemini-4-carbon", "gemini-4-neon"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: null,
       },
     } satisfies AgentFormSubmit);
   });
@@ -652,6 +708,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["gemini-4-neon", "left-out-model"],
       effort_choices: ["medium", "xhigh"],
+      default_compaction_limit: null,
       default_model: "left-out-model",
       default_effort: "medium",
     };
@@ -704,6 +761,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["no-effort-model", "three-level-model"],
       effort_choices: ["high", "medium"],
+      default_compaction_limit: null,
       default_model: "no-effort-model",
       default_effort: "high",
     };
@@ -721,6 +779,7 @@ describe("CreateAgentForm", () => {
         effort: null,
         model_choices: ["no-effort-model", "three-level-model"],
         effort_choices: ["high", "medium"],
+        compaction_limit: null,
       },
     } satisfies AgentFormSubmit);
   });
@@ -729,6 +788,7 @@ describe("CreateAgentForm", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["medium-only-model"],
       effort_choices: ["high"],
+      default_compaction_limit: null,
       default_model: "medium-only-model",
       default_effort: "high",
     };
@@ -764,6 +824,7 @@ describe("CreateAgentForm", () => {
         effort: "medium",
         model_choices: [...DEFAULT_AGENT_SELECTIONS.antigravity.model_choices, "three-level-model"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: null,
       },
     } satisfies AgentFormSubmit);
   });
@@ -782,6 +843,7 @@ describe("CreateAgentForm", () => {
         effort: "max",
         model_choices: ["fable", "opus", "sonnet"],
         effort_choices: ["xhigh", "medium", "max"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -803,6 +865,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "auto",
       },
     } satisfies AgentFormSubmit);
   });
@@ -856,6 +919,7 @@ describe("CreateAgentForm", () => {
         effort: "low",
         model_choices: ["fable", "opus", "haiku"],
         effort_choices: ["xhigh", "medium", "low"],
+        compaction_limit: "1m",
       },
     } satisfies AgentFormSubmit);
   });
@@ -912,6 +976,7 @@ describe("CreateAgentForm", () => {
         effort: "xhigh",
         model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
         effort_choices: ["xhigh", "medium"],
+        compaction_limit: "auto",
       },
     } satisfies AgentFormSubmit);
   });

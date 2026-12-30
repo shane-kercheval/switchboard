@@ -48,6 +48,7 @@ function agent(n: number, name: string, configured: boolean): AgentRecord {
     effort: configured ? "high" : null,
     model_choices: configured ? ["opus", "sonnet"] : [],
     effort_choices: configured ? ["high", "medium"] : [],
+    compaction_limit: "1m",
     created_at: `2026-05-16T00:00:0${n}Z`,
   };
 }

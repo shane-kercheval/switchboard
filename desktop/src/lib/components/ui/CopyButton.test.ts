@@ -26,6 +26,19 @@ describe("CopyButton", () => {
     expect(button).toHaveClass("text-accent");
   });
 
+  it("copies nothing while disabled", async () => {
+    const { getByTestId } = render(CopyButton, { text: "x", testid: "t", disabled: true });
+    const button = getByTestId("t");
+
+    // Not `fireEvent`, which dispatches past the check a real click meets.
+    button.click();
+    await Promise.resolve();
+
+    expect(button).toBeDisabled();
+    expect(copyTextMock).not.toHaveBeenCalled();
+    expect(button).not.toHaveAttribute("data-copied");
+  });
+
   it("does not confirm when the clipboard write fails", async () => {
     copyTextMock.mockRejectedValueOnce(new Error("nope"));
     const { getByTestId } = render(CopyButton, { text: "x", testid: "t" });

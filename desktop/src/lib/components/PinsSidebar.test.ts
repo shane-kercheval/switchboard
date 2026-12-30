@@ -16,6 +16,7 @@ const AGENT: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-08-07T12:00:00Z",
 };
 const PIN_KEY = `agent:hydration:${AGENT.id}:message-1`;

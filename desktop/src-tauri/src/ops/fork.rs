@@ -99,6 +99,15 @@ pub struct ForkReceipt {
     pub send: SendReceipt,
 }
 
+impl ForkReceipt {
+    fn new(fork: Option<AgentRecord>, send: SendReceipt) -> Self {
+        Self {
+            fork: fork.map(super::read::as_reported),
+            send,
+        }
+    }
+}
+
 /// The request as the retry key sees it.
 #[derive(Serialize)]
 struct Fingerprint<'a> {
@@ -137,13 +146,13 @@ pub async fn fork(
     let (send_id, existing) =
         match ledger.claim_fork(project_id, key.as_deref(), &hash, cancel.clone()) {
             ForkClaim::Fresh { send_id } => (send_id, None),
-            ForkClaim::Resume { send_id, fork } => (send_id, Some(fork)),
+            ForkClaim::Resume { send_id, fork } => (send_id, Some(*fork)),
             ForkClaim::Joined { send_id, result } => {
                 let send = await_joined(&budget, result, send_id).await?;
                 let fork = key
                     .as_deref()
                     .and_then(|key| ledger.fork_for_key(project_id, key));
-                return Ok(ForkReceipt { fork, send });
+                return Ok(ForkReceipt::new(fork, send));
             }
             ForkClaim::Mismatch => {
                 return Err(AppError::InvalidArgument(
@@ -212,12 +221,12 @@ async fn run(
     match result {
         Ok(send) => {
             tracing::info!(%project_id, %send_id, fork = ?fork.as_ref().map(|f| f.id), "fork dispatched");
-            Ok(ForkReceipt { fork, send })
+            Ok(ForkReceipt::new(fork, send))
         }
         // Cancelled while preparing: final under its key, as a send is,
         // whether or not the fork was created first.
         Err(_) if state.ledger.cancel_requested(send_id) => {
-            settle_cancelled(state, send_id).map(|send| ForkReceipt { fork, send })
+            settle_cancelled(state, send_id).map(|send| ForkReceipt::new(fork, send))
         }
         Err(error @ AppError::ProjectArchived { .. }) if fork.is_some() => {
             let error = Arc::new(error);
@@ -238,7 +247,7 @@ async fn run(
             let send = state.ledger.settle(send_id).ok_or_else(|| {
                 AppError::Internal("the fork's ledger entry vanished after its refusal".to_owned())
             })?;
-            Ok(ForkReceipt { fork, send })
+            Ok(ForkReceipt::new(fork, send))
         }
         Err(error) => {
             tracing::info!(%project_id, %send_id, code = error_code(&error), "fork refused");

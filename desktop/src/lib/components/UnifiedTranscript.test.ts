@@ -106,6 +106,7 @@ const CLAUDE_AGENT: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-05-16T00:00:00Z",
 };
 const CODEX_AGENT: AgentRecord = {
@@ -118,6 +119,7 @@ const CODEX_AGENT: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:01Z",
 };
 
@@ -6357,6 +6359,7 @@ describe("pending-branch notice", () => {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "1m",
     created_at: "2026-05-16T00:00:00Z",
     forked_from_session: PARENT_SESSION,
   };

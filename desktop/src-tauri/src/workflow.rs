@@ -1129,6 +1129,7 @@ mod tests {
                 effort: None,
                 model_choices: Vec::new(),
                 effort_choices: Vec::new(),
+                compaction_limit: None,
                 forked_from_session: None,
                 created_at: Utc::now(),
             };

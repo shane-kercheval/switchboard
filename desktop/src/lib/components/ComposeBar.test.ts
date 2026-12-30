@@ -150,6 +150,7 @@ const AGENT_A: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-05-16T00:00:00Z",
 };
 const AGENT_B: AgentRecord = {
@@ -162,6 +163,7 @@ const AGENT_B: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:01Z",
 };
 
@@ -1440,6 +1442,7 @@ describe("ComposeBar", () => {
       effort: null,
       model_choices: [],
       effort_choices: [],
+      compaction_limit: "1m",
       created_at: "2026-05-16T00:00:02Z",
     };
 
@@ -2586,6 +2589,7 @@ describe("prompt-mode fork", () => {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "1m",
     created_at: "2026-05-16T00:00:02Z",
   };
 
@@ -4843,6 +4847,7 @@ describe("ComposeBar prompt mode", () => {
       effort: null,
       model_choices: [],
       effort_choices: [],
+      compaction_limit: "1m",
       created_at: "2026-05-16T00:00:00Z",
     };
 
@@ -5886,6 +5891,7 @@ describe("ComposeBar — cross-agent forward", () => {
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: "1m",
     created_at: "2026-05-16T00:00:02Z",
   };
 
@@ -7021,6 +7027,7 @@ describe("ComposeBar — cross-agent forward", () => {
       effort: null,
       model_choices: [],
       effort_choices: [],
+      compaction_limit: "1m",
       created_at: "2026-05-16T00:00:00Z",
     };
 

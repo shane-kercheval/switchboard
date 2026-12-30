@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/svelte";
+import { tick } from "svelte";
 import type {
   AgentRecord,
   AgentSelectionChanges,
@@ -141,6 +142,7 @@ const CLAUDE_AGENT: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-05-16T00:00:00Z",
 };
 const CODEX_AGENT: AgentRecord = {
@@ -153,6 +155,7 @@ const CODEX_AGENT: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:01Z",
 };
 
@@ -166,6 +169,7 @@ const ANTIGRAVITY_AGENT: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: null,
   created_at: "2026-05-16T00:00:03Z",
 };
 
@@ -471,7 +475,7 @@ describe("Sidebar", () => {
     await openAgentActions();
     await fireEvent.click(screen.getByTestId("agent-action-resume"));
     await waitFor(() => expect(screen.getByTestId("resume-panel")).toBeInTheDocument());
-    expect(screen.getByTestId("resume-command")).toHaveTextContent("claude --resume abc");
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("claude --resume abc");
 
     await fireEvent.click(screen.getByTestId("resume-copy"));
     expect(copyTextMock).toHaveBeenCalledWith(
@@ -495,12 +499,138 @@ describe("Sidebar", () => {
     render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] } });
     await openAgentActions();
     await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    await screen.findByTestId("resume-command");
     await fireEvent.click(screen.getByTestId("resume-run-terminal"));
 
     expect(await screen.findByTestId("resume-launch-error")).toHaveTextContent(
       "Terminal automation was denied",
     );
     expect(screen.getByTestId("resume-panel")).toBeInTheDocument();
+  });
+
+  it("shows the resume command for the limit the agent has now, and none until it is known", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    const command = (extra: string) => ({
+      session_file: "/sessions/alice.jsonl",
+      resume_command: `cd '/proj' && claude --resume abc --dangerously-skip-permissions${extra}`,
+    });
+    agentSessionInfoMock.mockResolvedValue(command(" --autocompact 1000000"));
+    const { rerender } = render(Sidebar, {
+      props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] },
+    });
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("--autocompact 1000000");
+    await fireEvent.click(screen.getByTestId("dialog-close"));
+
+    await rerender({ agents: [{ ...CLAUDE_AGENT, compaction_limit: "auto" }] });
+    let answer!: (info: ReturnType<typeof command>) => void;
+    agentSessionInfoMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+
+    expect(await screen.findByTestId("resume-command-unavailable")).toHaveTextContent("Loading");
+    expect(screen.queryByTestId("resume-command")).toBeNull();
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+    expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
+
+    answer(command(""));
+    expect(await screen.findByTestId("resume-command")).not.toHaveTextContent("--autocompact");
+    await fireEvent.click(screen.getByTestId("resume-copy"));
+    expect(copyTextMock).toHaveBeenLastCalledWith(command("").resume_command);
+    expect(screen.getByTestId("resume-run-terminal")).toBeEnabled();
+  });
+
+  it("ignores a resume command that arrives after its dialog closed, and shows a failed fetch", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    agentSessionInfoMock.mockResolvedValue({
+      session_file: "/sessions/alice.jsonl",
+      resume_command: "stale",
+    });
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] } });
+    let answer!: (info: { session_file: string; resume_command: string }) => void;
+    await openAgentActions();
+    const resume = await screen.findByTestId("agent-action-resume");
+    agentSessionInfoMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await fireEvent.click(resume);
+    await fireEvent.click(await screen.findByTestId("dialog-close"));
+
+    agentSessionInfoMock.mockRejectedValue(new Error("the project folder is gone"));
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    await waitFor(() =>
+      expect(screen.getByTestId("resume-command-unavailable")).toHaveTextContent(
+        "Couldn't get the command: the project folder is gone",
+      ),
+    );
+    answer({ session_file: "/sessions/alice.jsonl", resume_command: "stale" });
+    await tick();
+    expect(screen.queryByTestId("resume-command")).toBeNull();
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+    expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
+  });
+
+  it("says so when the agent no longer has a session to resume", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    agentSessionInfoMock.mockResolvedValue({
+      session_file: "/sessions/alice.jsonl",
+      resume_command: "resume alice",
+    });
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT] } });
+    await openAgentActions();
+    const resume = await screen.findByTestId("agent-action-resume");
+    agentSessionInfoMock.mockResolvedValue({ session_file: null, resume_command: null });
+    await fireEvent.click(resume);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("resume-command-unavailable")).toHaveTextContent(
+        "Couldn't get the command: This agent has no session to resume.",
+      ),
+    );
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+    expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
+  });
+
+  it("does not show one agent's late resume command in another agent's dialog", async () => {
+    const state = await loadState();
+    await state.registerAgent(CLAUDE_AGENT);
+    await state.registerAgent(CODEX_AGENT);
+    const info = (name: string) => ({
+      session_file: `/sessions/${name}.jsonl`,
+      resume_command: `resume ${name}`,
+    });
+    agentSessionInfoMock.mockImplementation(async (id: string) =>
+      info(id === CLAUDE_AGENT.id ? "alice" : "bob"),
+    );
+    render(Sidebar, {
+      props: { projectId: PROJECT_ID, agents: [CLAUDE_AGENT, CODEX_AGENT] },
+    });
+    await openAgentActions(0);
+    const resumeAlice = await screen.findByTestId("agent-action-resume");
+    let answerAlice!: (value: ReturnType<typeof info>) => void;
+    let answerBob!: (value: ReturnType<typeof info>) => void;
+    agentSessionInfoMock.mockImplementation(
+      (id: string) =>
+        new Promise((resolve) => {
+          if (id === CLAUDE_AGENT.id) answerAlice = resolve;
+          else answerBob = resolve;
+        }),
+    );
+    await fireEvent.click(resumeAlice);
+    await fireEvent.click(await screen.findByTestId("dialog-close"));
+    await openAgentActions(1);
+    await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+
+    answerAlice(info("alice"));
+    await tick();
+    expect(screen.queryByTestId("resume-command")).toBeNull();
+    expect(screen.getByTestId("resume-copy")).toBeDisabled();
+
+    answerBob(info("bob"));
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("resume bob");
   });
 
   it("says a session file Codex has compressed opens as a copy", async () => {
@@ -569,13 +699,14 @@ describe("Sidebar", () => {
 
     await openAgentActions(0);
     await fireEvent.click(await screen.findByTestId("agent-action-resume"));
+    await screen.findByTestId("resume-command");
     await fireEvent.click(screen.getByTestId("resume-run-terminal"));
     expect(resumeAgentInTerminalMock).toHaveBeenCalledTimes(1);
 
     await fireEvent.click(screen.getByTestId("dialog-close"));
     await openAgentActions(1);
     await fireEvent.click(await screen.findByTestId("agent-action-resume"));
-    expect(screen.getByTestId("resume-command")).toHaveTextContent("resume bob");
+    expect(await screen.findByTestId("resume-command")).toHaveTextContent("resume bob");
     expect(screen.getByTestId("resume-run-terminal")).toBeDisabled();
 
     rejectLaunch(new Error("alice launch failed late"));
@@ -2711,6 +2842,622 @@ describe("compact context action", () => {
 
     await screen.findAllByTestId("agent-actions-trigger");
     expect(screen.queryByTestId("agent-context-bar")).toBeNull();
+  });
+});
+
+describe("the context gauge and the compaction limit", () => {
+  /// Show `agent` after a turn that left `used` tokens in a `window` its harness
+  /// reported.
+  async function renderAfterTurn(agent: AgentRecord, used: number, window: number) {
+    const state = await loadState();
+    await state.registerAgent(agent);
+    state.transcripts[agent.id] = [
+      {
+        role: "agent",
+        turn_id: "turn-1",
+        agent_id: agent.id,
+        started_at: "2026-05-16T00:00:00Z",
+        ended_at: "2026-05-16T00:00:01Z",
+        status: "complete",
+        items: [],
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          context_tokens_after_turn: used,
+          context_window: window,
+        },
+      },
+    ];
+    return render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+  }
+
+  const SONNET: AgentRecord = { ...CLAUDE_AGENT, model: "claude-sonnet-5-6" };
+  const UNLISTED: AgentRecord = { ...CLAUDE_AGENT, model: "claude-unlisted" };
+  const SOL: AgentRecord = { ...CODEX_AGENT, model: "gpt-6.2-sol" };
+
+  async function gaugeTooltip(): Promise<string | undefined> {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await fireEvent.pointerEnter(screen.getByTestId("agent-context-meter"));
+      await vi.advanceTimersByTimeAsync(1100);
+      return screen.getByTestId("tooltip-content").textContent?.trim();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it.each<[string, AgentRecord, number, string, string]>([
+    [
+      "Claude on Auto",
+      { ...SONNET, compaction_limit: "auto" },
+      1_000_000,
+      "350k / 400k 88%",
+      "350k tokens in the conversation, of a 400K compaction limit",
+    ],
+    [
+      "Claude on 1M",
+      { ...SONNET, compaction_limit: "1m" },
+      1_000_000,
+      "350k / 1M 35%",
+      "350k tokens in the conversation, of a 1M compaction limit",
+    ],
+    [
+      "Claude on Auto, on a model with no known limit",
+      { ...UNLISTED, compaction_limit: "auto" },
+      1_000_000,
+      "350k / 1M 35%",
+      "350k tokens in the conversation, of a 1M context window",
+    ],
+    [
+      "Claude on Auto with no model set",
+      { ...CLAUDE_AGENT, compaction_limit: "auto" },
+      1_000_000,
+      "350k / 1M 35%",
+      "350k tokens in the conversation, of a 1M context window",
+    ],
+    [
+      "Claude on a size larger than the window of a model with no known limit",
+      { ...UNLISTED, compaction_limit: "1m" },
+      500_000,
+      "350k / 500k 70%",
+      "350k tokens in the conversation, of a 500K context window",
+    ],
+    [
+      "Codex, by the window of its last turn and not its new setting",
+      { ...SOL, compaction_limit: "828k" },
+      475_000,
+      "350k / 475k 74%",
+      "350k tokens in the conversation, of a 475K compaction limit",
+    ],
+    [
+      "Codex on 828K",
+      { ...SOL, compaction_limit: "828k" },
+      828_400,
+      "350k / 828k 42%",
+      "350k tokens in the conversation, of an 828K compaction limit",
+    ],
+  ])("reads for %s", async (_name, agent, window, reading, tooltip) => {
+    await renderAfterTurn(agent, 350_000, window);
+    expect(screen.getByTestId("agent-context-bar")).toHaveTextContent(`Context ${reading}`);
+    expect(await gaugeTooltip()).toBe(tooltip);
+  });
+
+  it.each([
+    [8_000, "of an 8K compaction limit"],
+    [11_000, "of an 11K compaction limit"],
+    [18_000, "of an 18K compaction limit"],
+    [110_000, "of a 110K compaction limit"],
+  ])("names a window of %i tokens with the right article", async (window, ending) => {
+    await renderAfterTurn(SOL, 5_000, window);
+    expect(await gaugeTooltip()).toBe(`5k tokens in the conversation, ${ending}`);
+  });
+
+  it("follows a change of limit and of model with no new turn", async () => {
+    const agent: AgentRecord = { ...SONNET, compaction_limit: "1m" };
+    const { rerender } = await renderAfterTurn(agent, 150_000, 1_000_000);
+    const bar = screen.getByTestId("agent-context-bar");
+    expect(bar).toHaveTextContent("150k / 1M 15%");
+
+    await rerender({
+      projectId: PROJECT_ID,
+      agents: [{ ...agent, compaction_limit: "auto" }],
+    });
+    expect(bar).toHaveTextContent("150k / 400k 38%");
+
+    await rerender({
+      projectId: PROJECT_ID,
+      agents: [{ ...agent, model: "claude-sonnet-4-6" }],
+    });
+    expect(bar).toHaveTextContent("150k / 200k 75%");
+  });
+
+  it("is hidden while the conversation is larger than the limit, and the menu keeps its actions", async () => {
+    await renderAfterTurn({ ...SONNET, compaction_limit: "auto" }, 450_000, 1_000_000);
+    expect(screen.getByTestId("sidebar-agent")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-context-bar")).toBeNull();
+
+    await openAgentActions();
+    expect(await screen.findByTestId("agent-action-compact")).toHaveTextContent("Compact context");
+    expect(screen.getByTestId("agent-action-context-breakdown")).toHaveTextContent(
+      "Context breakdown",
+    );
+  });
+
+  it("takes no keyboard focus", async () => {
+    await renderAfterTurn(SONNET, 350_000, 1_000_000);
+    expect(screen.getByTestId("agent-context-meter")).not.toHaveAttribute("tabindex");
+  });
+
+  it("collapses the card when it is clicked", async () => {
+    await expandCard(SONNET.id);
+    await renderAfterTurn(SONNET, 350_000, 1_000_000);
+    expect(screen.getByTestId("sidebar-agent")).toHaveAttribute("data-collapsed", "false");
+
+    await fireEvent.click(within(screen.getByTestId("agent-context-meter")).getByText("Context"));
+
+    expect(screen.getByTestId("sidebar-agent")).toHaveAttribute("data-collapsed", "true");
+  });
+});
+
+describe("the compaction limit in Model settings and on the model control", () => {
+  function turnOf(agent: AgentRecord, used: number, at = "2026-05-16T00:00:01Z"): Turn {
+    return {
+      role: "agent",
+      turn_id: `turn-${at}`,
+      agent_id: agent.id,
+      started_at: at,
+      ended_at: at,
+      status: "complete",
+      items: [],
+      // No window: the rule needs only the conversation's size.
+      usage: { input_tokens: 10, output_tokens: 5, context_tokens_after_turn: used },
+    };
+  }
+
+  async function renderAt(agent: AgentRecord, used: number | null) {
+    const state = await loadState();
+    await state.registerAgent(agent);
+    if (used !== null) state.transcripts[agent.id] = [turnOf(agent, used)];
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+    return state;
+  }
+
+  async function openSettings(): Promise<HTMLSelectElement> {
+    await openAgentActions();
+    await fireEvent.click(await screen.findByTestId("agent-selection-settings"));
+    return screen.findByTestId<HTMLSelectElement>("change-selection-compaction-limit");
+  }
+
+  const SONNET: AgentRecord = {
+    ...CLAUDE_AGENT,
+    model: "sonnet",
+    effort: "high",
+    model_choices: ["sonnet"],
+    effort_choices: ["high"],
+  };
+  const SOL: AgentRecord = {
+    ...CODEX_AGENT,
+    model: "gpt-6.2-sol",
+    effort: "high",
+    model_choices: ["gpt-6.2-sol", "gpt-6.3-astra"],
+    effort_choices: ["high"],
+    compaction_limit: "auto",
+  };
+  function noteFor(model: string): string {
+    return `Codex may replace older messages with a summary on the next message: the conversation is 400k tokens, and the limit on ${model} is 258K.`;
+  }
+  const NOTE = noteFor("GPT-6.3 Astra");
+
+  it("saves only the limit when the limit is all that was picked", async () => {
+    await renderAt(SONNET, 320_000);
+    const limit = await openSettings();
+    expect(limit).toHaveValue("1m");
+    expect(within(limit).getByRole("option", { name: /^300K/ })).toBeDisabled();
+
+    await fireEvent.change(limit, { target: { value: "auto" } });
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SONNET.id, {
+      compaction_limit: "auto",
+    });
+  });
+
+  it("shows Auto for a saved size the model cannot take, and does not send it back", async () => {
+    await renderAt(
+      {
+        ...SONNET,
+        model: "claude-sonnet-4-6",
+        model_choices: ["claude-sonnet-4-6"],
+        compaction_limit: "500k",
+      },
+      null,
+    );
+    expect(await openSettings()).toHaveValue("auto");
+
+    await fireEvent.click(screen.getByTestId("change-selection-effort-choice-medium"));
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SONNET.id, {
+      effort_choices: ["high", "medium"],
+    });
+  });
+
+  it("blocks Save when a reply takes the conversation past the drafted limit", async () => {
+    const state = await renderAt(SONNET, 320_000);
+    const limit = await openSettings();
+    await fireEvent.change(limit, { target: { value: "400k" } });
+    expect(screen.getByTestId("change-save")).toBeEnabled();
+
+    state.transcripts[SONNET.id] = [
+      turnOf(SONNET, 320_000),
+      turnOf(SONNET, 410_000, "2026-05-16T00:00:05Z"),
+    ];
+
+    await waitFor(() => expect(screen.getByTestId("change-save")).toBeDisabled());
+    expect(screen.getByTestId("change-selection-compaction-limit-room")).toHaveTextContent(
+      "The conversation is 410k tokens. The lowest limit you can pick now is 500K.",
+    );
+    await fireEvent.change(limit, { target: { value: "500k" } });
+    expect(screen.getByTestId("change-save")).toBeEnabled();
+  });
+
+  it("warns about a model change that leaves no room, and saves it without a limit", async () => {
+    await renderAt(SOL, 400_000);
+    await openSettings();
+    expect(screen.queryByTestId("change-switch-note")).toBeNull();
+
+    await fireEvent.click(screen.getByTestId("change-selection-model-choice-gpt-6.2-sol"));
+    expect(screen.getByTestId("change-switch-note").textContent?.trim()).toBe(NOTE);
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {
+      model: "gpt-6.3-astra",
+      model_choices: ["gpt-6.3-astra"],
+    });
+  });
+
+  it("blocks Save when a picked limit has room on the opening model and not on the drafted one", async () => {
+    await renderAt({ ...SOL, compaction_limit: "828k" }, 300_000);
+    const limit = await openSettings();
+    await fireEvent.change(limit, { target: { value: "auto" } });
+    expect(screen.getByTestId("change-save")).toBeEnabled();
+
+    await fireEvent.click(screen.getByTestId("change-selection-model-choice-gpt-6.2-sol"));
+    expect(limit).toHaveValue("auto");
+    expect(screen.getByTestId("change-save")).toBeDisabled();
+
+    await fireEvent.change(limit, { target: { value: "475k" } });
+    await fireEvent.click(screen.getByTestId("change-save"));
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {
+      model: "gpt-6.3-astra",
+      model_choices: ["gpt-6.3-astra"],
+      compaction_limit: "475k",
+    });
+  });
+
+  it.each<[string, string[], string | null]>([
+    ["replaces the effort with one the model takes", ["ultra", "max"], "max"],
+    ["clears the effort when no quick choice fits the model", ["ultra"], null],
+  ])(
+    "shows the note when the model change also %s, and saves both",
+    async (_name, effort_choices, effort) => {
+      await renderAt(
+        { ...SOL, effort: "ultra", model_choices: ["gpt-6.2-sol", "gpt-6-luna"], effort_choices },
+        400_000,
+      );
+      await openSettings();
+      await fireEvent.click(screen.getByTestId("change-selection-model-choice-gpt-6.2-sol"));
+
+      expect(screen.getByTestId("change-switch-note").textContent?.trim()).toBe(
+        noteFor("GPT-6 Luna"),
+      );
+      expect(screen.queryByTestId("change-selection-invalid")).toBeNull();
+      await fireEvent.click(screen.getByTestId("change-save"));
+
+      expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {
+        model: "gpt-6-luna",
+        model_choices: ["gpt-6-luna"],
+        effort,
+      });
+    },
+  );
+
+  it("restores a saved setting that only counts as Auto when Auto is picked again", async () => {
+    // A name this version does not list, on a conversation past Auto's limit.
+    await renderAt({ ...SOL, model: "gpt-6.3-astra", compaction_limit: "700k" }, 300_000);
+    const limit = await openSettings();
+    expect(limit).toHaveValue("auto");
+
+    await fireEvent.change(limit, { target: { value: "475k" } });
+    await fireEvent.change(limit, { target: { value: "auto" } });
+    expect(limit).toHaveValue("auto");
+    await fireEvent.click(screen.getByTestId("change-save"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SOL.id, {});
+  });
+
+  async function chipTooltip(): Promise<string | undefined> {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await fireEvent.pointerEnter(screen.getByTestId("agent-model-chip"));
+      await vi.advanceTimersByTimeAsync(1100);
+      return screen.getByTestId("tooltip-content").textContent?.trim();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it.each<[string, AgentRecord, number | null, string]>([
+    ["no room", SOL, 400_000, `Switch to GPT-6.3 Astra — ${NOTE}`],
+    [
+      "a size equal to the limit",
+      SOL,
+      258_400,
+      "Switch to GPT-6.3 Astra — Codex may replace older messages with a summary on the next message: the conversation is 258k tokens, and the limit on GPT-6.3 Astra is 258K.",
+    ],
+    [
+      "a Claude agent whose size the other model cannot take",
+      { ...SONNET, model_choices: ["sonnet", "claude-sonnet-4-6"], compaction_limit: "500k" },
+      250_000,
+      "Switch to claude-sonnet-4-6 — Claude Code may replace older messages with a summary on the next message: the conversation is 250k tokens, and the limit on claude-sonnet-4-6 is 200K.",
+    ],
+    ["room", SOL, 258_399, "Switch to GPT-6.3 Astra"],
+    [
+      "a size that leaves room",
+      { ...SOL, compaction_limit: "828k" },
+      400_000,
+      "Switch to GPT-6.3 Astra",
+    ],
+    ["no known size", SOL, null, "Switch to GPT-6.3 Astra"],
+  ])("the two-choice control's tooltip, with %s", async (_name, agent, used, expected) => {
+    await renderAt(agent, used);
+    expect(await chipTooltip()).toBe(expected);
+    expect(screen.getByTestId("agent-model-chip")).toHaveAccessibleName(
+      expect.stringContaining(expected),
+    );
+  });
+
+  it("puts the effort note before the compaction note", async () => {
+    await renderAt(
+      {
+        ...SOL,
+        effort: "ultra",
+        model_choices: ["gpt-6.2-sol", "gpt-6-luna"],
+        effort_choices: ["ultra", "max"],
+      },
+      400_000,
+    );
+    expect(await chipTooltip()).toBe(
+      `Switch to GPT-6 Luna — effort becomes Max — ${noteFor("GPT-6 Luna")}`,
+    );
+  });
+
+  it("puts the note on the menu items it applies to", async () => {
+    await renderAt(
+      { ...SOL, model_choices: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra"] },
+      400_000,
+    );
+    await fireEvent.click(screen.getByTestId("agent-model-chip"));
+
+    expect(
+      (await screen.findByTestId("agent-model-option-gpt-6.3-astra")).textContent?.trim(),
+    ).toBe(`GPT-6.3 Astra — ${NOTE}`);
+    expect(screen.getByTestId("agent-model-option-gpt-6.1-terra").textContent?.trim()).toBe(
+      "GPT-6.1 Terra",
+    );
+  });
+});
+
+describe("the compaction limit control on the card", () => {
+  const SONNET: AgentRecord = {
+    ...CLAUDE_AGENT,
+    model: "sonnet",
+    effort: "high",
+    model_choices: ["sonnet"],
+    effort_choices: ["high"],
+  };
+  const SOL: AgentRecord = {
+    ...CODEX_AGENT,
+    model: "gpt-6.2-sol",
+    effort: "high",
+    model_choices: ["gpt-6.2-sol"],
+    effort_choices: ["high"],
+  };
+
+  function turnOf(agent: AgentRecord, used: number, at = "2026-05-16T00:00:01Z"): Turn {
+    return {
+      role: "agent",
+      turn_id: `turn-${at}`,
+      agent_id: agent.id,
+      started_at: at,
+      ended_at: at,
+      status: "complete",
+      items: [],
+      usage: { input_tokens: 10, output_tokens: 5, context_tokens_after_turn: used },
+    };
+  }
+
+  async function renderAt(agent: AgentRecord, used: number | null = null) {
+    const state = await loadState();
+    await state.registerAgent(agent);
+    if (used !== null) state.transcripts[agent.id] = [turnOf(agent, used)];
+    render(Sidebar, { props: { projectId: PROJECT_ID, agents: [agent] } });
+    return state;
+  }
+
+  async function openMenu(): Promise<HTMLElement> {
+    await fireEvent.click(screen.getByTestId("agent-limit-chip"));
+    return screen.findByTestId("agent-limit-menu");
+  }
+
+  function optionsIn(menu: HTMLElement): { text: string; available: boolean }[] {
+    return within(menu)
+      .getAllByRole("menuitem")
+      .map((item) => ({
+        text: item.textContent?.trim() ?? "",
+        available: !item.hasAttribute("data-disabled"),
+      }));
+  }
+
+  it.each<[string, AgentRecord, string, string]>([
+    ["a size", { ...SONNET, compaction_limit: "500k" }, "500K", "Compaction limit: 500K"],
+    [
+      "Auto, with its number in the name only",
+      { ...SONNET, compaction_limit: "auto" },
+      "Auto",
+      "Compaction limit: Auto (400K)",
+    ],
+    ["a Codex size", { ...SOL, compaction_limit: "828k" }, "828K", "Compaction limit: 828K"],
+    [
+      "Auto for a saved name the table does not hold",
+      { ...SOL, compaction_limit: "700k" },
+      "Auto",
+      "Compaction limit: Auto (475K)",
+    ],
+    [
+      "Auto without a number on an unlisted model",
+      { ...SONNET, model: "claude-unlisted", compaction_limit: "auto" },
+      "Auto",
+      "Compaction limit: Auto",
+    ],
+  ])("shows %s", async (_name, agent, text, name) => {
+    await renderAt(agent);
+    const chip = screen.getByTestId("agent-limit-chip");
+    expect(chip.textContent?.trim()).toBe(text);
+    expect(chip).toHaveAccessibleName(name);
+  });
+
+  it("lists every option for Claude Code and marks the one in effect", async () => {
+    await renderAt(SONNET);
+    expect(optionsIn(await openMenu())).toEqual([
+      { text: "Auto (400K)", available: true },
+      { text: "300K", available: true },
+      { text: "400K", available: true },
+      { text: "500K", available: true },
+      { text: "1M, current", available: true },
+    ]);
+  });
+
+  it("lists every option for Codex and marks the one in effect", async () => {
+    await renderAt(SOL);
+    expect(optionsIn(await openMenu())).toEqual([
+      { text: "Auto (475K), current", available: true },
+      { text: "475K", available: true },
+      { text: "828K", available: true },
+    ]);
+  });
+
+  it("saves only the limit as soon as one is picked", async () => {
+    await renderAt(SONNET);
+    await openMenu();
+    await fireEvent.click(screen.getByTestId("agent-limit-option-500k"));
+
+    expect(setAgentSelectionMock).toHaveBeenCalledExactlyOnceWith(SONNET.id, {
+      compaction_limit: "500k",
+    });
+  });
+
+  it("saves nothing when the option in effect is picked", async () => {
+    // A saved size the model cannot take counts as Auto. Picking Auto keeps it.
+    await renderAt({ ...SOL, compaction_limit: "700k" });
+    await openMenu();
+    await fireEvent.click(screen.getByTestId("agent-limit-option-auto"));
+
+    expect(setAgentSelectionMock).not.toHaveBeenCalled();
+  });
+
+  it("makes each limit the conversation has reached unavailable, except the one in effect", async () => {
+    await renderAt({ ...SONNET, compaction_limit: "300k" }, 400_000);
+    expect(optionsIn(await openMenu())).toEqual([
+      { text: "Auto (400K) · Would compact now", available: false },
+      { text: "300K, current", available: true },
+      { text: "400K · Would compact now", available: false },
+      { text: "500K", available: true },
+      { text: "1M", available: true },
+    ]);
+
+    await fireEvent.click(screen.getByTestId("agent-limit-option-400k"));
+    expect(setAgentSelectionMock).not.toHaveBeenCalled();
+  });
+
+  it("checks a pick against a reply that arrives while the menu is open", async () => {
+    const state = await renderAt(SONNET, 320_000);
+    await openMenu();
+    const option = screen.getByTestId("agent-limit-option-400k");
+    expect(option).not.toHaveAttribute("data-disabled");
+
+    state.transcripts[SONNET.id] = [
+      turnOf(SONNET, 320_000),
+      turnOf(SONNET, 410_000, "2026-05-16T00:00:05Z"),
+    ];
+    await fireEvent.click(option);
+
+    expect(setAgentSelectionMock).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-limit-option-400k")).toHaveTextContent(
+        "400K · Would compact now",
+      ),
+    );
+  });
+
+  it("is a label, not a menu, when the model takes only Auto", async () => {
+    await renderAt({
+      ...SONNET,
+      model: "claude-sonnet-4-6",
+      model_choices: ["claude-sonnet-4-6"],
+      compaction_limit: "500k",
+    });
+    const chip = screen.getByTestId("agent-limit-chip");
+    expect(chip.tagName).toBe("SPAN");
+    expect(chip.textContent?.trim()).toBe("Auto");
+    expect(chip).toHaveAccessibleName("Compaction limit: Auto (200K)");
+  });
+
+  it("shows the saved size again when the agent is back on a model it fits", async () => {
+    const onSonnet46: AgentRecord = {
+      ...SONNET,
+      model: "claude-sonnet-4-6",
+      model_choices: ["sonnet", "claude-sonnet-4-6"],
+      compaction_limit: "500k",
+    };
+    const state = await loadState();
+    await state.registerAgent(onSonnet46);
+    const { rerender } = render(Sidebar, {
+      props: { projectId: PROJECT_ID, agents: [onSonnet46] },
+    });
+    expect(screen.getByTestId("agent-limit-chip")).toHaveTextContent("Auto");
+
+    await rerender({ projectId: PROJECT_ID, agents: [{ ...onSonnet46, model: "sonnet" }] });
+
+    expect(screen.getByTestId("agent-limit-chip")).toHaveTextContent("500K");
+    expect(optionsIn(await openMenu())).toContainEqual({ text: "500K, current", available: true });
+  });
+
+  it("is shown for an agent with no model, effort or quick choices", async () => {
+    await renderAt(CLAUDE_AGENT);
+    expect(screen.getByTestId("agent-selection-default")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-limit-chip")).toHaveTextContent("1M");
+  });
+
+  it("is absent for Antigravity", async () => {
+    await renderAt({
+      ...ANTIGRAVITY_AGENT,
+      model: "gemini-4-carbon",
+      model_choices: ["gemini-4-carbon"],
+    });
+    expect(screen.getByTestId("agent-model-chip")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-limit-chip")).toBeNull();
+  });
+
+  it("is disabled while another control of the card is saving", async () => {
+    const pending = deferred();
+    setAgentSelectionMock.mockReturnValueOnce(pending.promise);
+    await renderAt({ ...SONNET, model_choices: ["sonnet", "opus"] });
+
+    await fireEvent.click(screen.getByTestId("agent-model-chip"));
+    expect(screen.getByTestId("agent-limit-chip")).toBeDisabled();
+    pending.resolve(undefined);
+    await waitFor(() => expect(screen.getByTestId("agent-limit-chip")).toBeEnabled());
   });
 });
 

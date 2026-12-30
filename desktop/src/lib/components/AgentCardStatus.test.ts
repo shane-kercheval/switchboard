@@ -8,6 +8,7 @@ import type {
   WorkflowProgressPayload,
   WorkflowRunInfo,
 } from "$lib/types";
+import { DEFAULT_COMPACTION_LIMIT } from "$lib/compactionLimit";
 // Static import so the component-tree transform happens at module collection,
 // not inside the first test's timeout. `vi.mock` is hoisted above imports.
 import Sidebar from "./Sidebar.svelte";
@@ -47,6 +48,7 @@ function agent(n: number, name: string, harness: AgentRecord["harness"]): AgentR
     effort: "high",
     model_choices: ["opus", "sonnet"],
     effort_choices: ["high", "medium"],
+    compaction_limit: DEFAULT_COMPACTION_LIMIT[harness],
     created_at: "2026-05-16T00:00:00Z",
   };
 }

@@ -26,6 +26,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::error::AppError;
 use switchboard_core::{HarnessKind, normalize_selection};
+use switchboard_harness::model_list;
 
 /// Independent quick choices and starting defaults for one harness.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
@@ -34,6 +35,10 @@ pub struct AgentDefaults {
     pub effort_choices: Vec<String>,
     pub default_model: Option<String>,
     pub default_effort: Option<String>,
+    /// The limit a new agent starts with, by name (see
+    /// [`switchboard_core::AgentRecord::compaction_limit`]). `None` for a
+    /// harness without one.
+    pub default_compaction_limit: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -43,6 +48,7 @@ struct AgentDefaultsWire {
     effort_choices: Vec<String>,
     default_model: Option<String>,
     default_effort: Option<String>,
+    default_compaction_limit: Option<String>,
     primary: Option<LegacyPreferenceProfile>,
     secondary: Option<LegacyPreferenceProfile>,
 }
@@ -79,6 +85,7 @@ impl<'de> Deserialize<'de> for AgentDefaults {
                 default_effort: primary.effort.or_else(|| effort_choices.first().cloned()),
                 model_choices,
                 effort_choices,
+                default_compaction_limit: wire.default_compaction_limit,
             });
         }
         Ok(Self {
@@ -86,12 +93,17 @@ impl<'de> Deserialize<'de> for AgentDefaults {
             effort_choices: wire.effort_choices,
             default_model: wire.default_model,
             default_effort: wire.default_effort,
+            default_compaction_limit: wire.default_compaction_limit,
         })
     }
 }
 
 fn legacy_default_choices(primary: Option<&String>, secondary: Option<&String>) -> Vec<String> {
     primary.into_iter().chain(secondary).cloned().collect()
+}
+
+fn built_in_compaction_limit(harness: HarnessKind) -> Option<String> {
+    harness.default_compaction_limit().map(str::to_owned)
 }
 
 fn default_agent_defaults() -> BTreeMap<HarnessKind, AgentDefaults> {
@@ -103,6 +115,7 @@ fn default_agent_defaults() -> BTreeMap<HarnessKind, AgentDefaults> {
                 effort_choices: vec!["xhigh".to_owned(), "medium".to_owned()],
                 default_model: Some("opus".to_owned()),
                 default_effort: Some("xhigh".to_owned()),
+                default_compaction_limit: built_in_compaction_limit(HarnessKind::ClaudeCode),
             },
         ),
         (
@@ -112,6 +125,7 @@ fn default_agent_defaults() -> BTreeMap<HarnessKind, AgentDefaults> {
                 effort_choices: vec!["xhigh".to_owned(), "medium".to_owned()],
                 default_model: Some("gpt-6.2-sol".to_owned()),
                 default_effort: Some("xhigh".to_owned()),
+                default_compaction_limit: built_in_compaction_limit(HarnessKind::Codex),
             },
         ),
         (
@@ -121,6 +135,7 @@ fn default_agent_defaults() -> BTreeMap<HarnessKind, AgentDefaults> {
                 effort_choices: vec!["xhigh".to_owned(), "medium".to_owned()],
                 default_model: Some("gemini-4-neon".to_owned()),
                 default_effort: Some("xhigh".to_owned()),
+                default_compaction_limit: built_in_compaction_limit(HarnessKind::Antigravity),
             },
         ),
     ])
@@ -432,6 +447,14 @@ impl Preferences {
                     effort_choices,
                     default_model,
                     default_effort,
+                    default_compaction_limit: normalize_selection(
+                        defaults.default_compaction_limit,
+                    )
+                    .filter(|name| {
+                        model_list::for_harness(harness)
+                            .is_some_and(|list| list.has_compaction_limit(name))
+                    })
+                    .or_else(|| built_in_compaction_limit(harness)),
                 },
             );
         }
@@ -529,7 +552,6 @@ pub fn save(path: &Path, prefs: &Preferences) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use switchboard_harness::model_list;
     use tempfile::tempdir;
 
     use super::*;
@@ -744,8 +766,78 @@ mod tests {
                 effort_choices: vec!["xhigh".to_owned(), "medium".to_owned()],
                 default_model: Some("gemini-4-neon".to_owned()),
                 default_effort: Some("xhigh".to_owned()),
+                default_compaction_limit: None,
             }
         );
+    }
+
+    #[test]
+    fn a_missing_or_unknown_default_compaction_limit_loads_as_the_built_in_one() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let current = "model_choices: [m]\n    default_model: m";
+        for (defaults, claude, codex) in [
+            (current.to_owned(), "1m", "auto"),
+            (
+                "primary:\n      model: m\n      effort: high".to_owned(),
+                "1m",
+                "auto",
+            ),
+            (
+                format!("{current}\n    default_compaction_limit: 700k"),
+                "1m",
+                "auto",
+            ),
+            (
+                format!("{current}\n    default_compaction_limit: auto"),
+                "auto",
+                "auto",
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "agent_defaults:\n  claude_code:\n    {defaults}\n  codex:\n    {defaults}\n  antigravity:\n    {defaults}\n"
+                ),
+            )
+            .unwrap();
+            let loaded = load(&path).agent_defaults;
+            let limit = |harness| loaded[&harness].default_compaction_limit.as_deref();
+            assert_eq!(limit(HarnessKind::ClaudeCode), Some(claude), "{defaults}");
+            assert_eq!(limit(HarnessKind::Codex), Some(codex), "{defaults}");
+            assert_eq!(limit(HarnessKind::Antigravity), None, "{defaults}");
+            assert_eq!(
+                loaded[&HarnessKind::ClaudeCode].default_model.as_deref(),
+                Some("m"),
+                "the file was read, not replaced by the defaults: {defaults}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_default_compaction_limit_survives_a_save_over_an_older_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "agent_defaults:\n  claude_code:\n    model_choices: [opus]\n    default_model: opus\n",
+        )
+        .unwrap();
+        let mut prefs = load(&path);
+        for (harness, limit) in [
+            (HarnessKind::ClaudeCode, "500k"),
+            (HarnessKind::Codex, "828k"),
+        ] {
+            prefs
+                .agent_defaults
+                .get_mut(&harness)
+                .unwrap()
+                .default_compaction_limit = Some(limit.to_owned());
+        }
+
+        save(&path, &prefs).unwrap();
+
+        assert_eq!(load(&path).agent_defaults, prefs.agent_defaults);
     }
 
     #[test]
@@ -758,6 +850,7 @@ mod tests {
                     effort_choices: vec![" medium ".to_owned(), " low ".to_owned()],
                     default_model: Some("  sonnet  ".to_owned()),
                     default_effort: Some(" medium ".to_owned()),
+                    default_compaction_limit: Some(" 500k ".to_owned()),
                 },
             )]),
             ..Preferences::default()
@@ -771,6 +864,7 @@ mod tests {
                 effort_choices: vec!["medium".to_owned(), "low".to_owned()],
                 default_model: Some("sonnet".to_owned()),
                 default_effort: Some("medium".to_owned()),
+                default_compaction_limit: Some("500k".to_owned()),
             }
         );
         assert_eq!(
@@ -789,6 +883,7 @@ mod tests {
                     effort_choices: vec!["future-effort".to_owned(), "medium".to_owned()],
                     default_model: Some("typo".to_owned()),
                     default_effort: Some("future-effort".to_owned()),
+                    default_compaction_limit: Some("700k".to_owned()),
                 },
             )]),
             ..Preferences::default()
@@ -802,6 +897,7 @@ mod tests {
                 effort_choices: vec!["future-effort".to_owned(), "medium".to_owned()],
                 default_model: Some("opus".to_owned()),
                 default_effort: Some("future-effort".to_owned()),
+                default_compaction_limit: Some("1m".to_owned()),
             }
         );
     }

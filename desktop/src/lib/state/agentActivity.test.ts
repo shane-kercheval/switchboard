@@ -12,6 +12,7 @@ import {
 import type { AgentRuntime } from "./types";
 import type { HeldForward } from "./heldForwards.svelte";
 import type { AgentRecord, WorkflowRunInfo, WorkflowStepInfo } from "$lib/types";
+import { DEFAULT_COMPACTION_LIMIT } from "$lib/compactionLimit";
 
 const PROJECT = "00000000-0000-7000-8000-0000000000ff";
 const OTHER_PROJECT = "00000000-0000-7000-8000-0000000000ee";
@@ -27,6 +28,7 @@ function agent(n: number, name: string, harness: AgentRecord["harness"] = "claud
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: DEFAULT_COMPACTION_LIMIT[harness],
     created_at: "2026-05-16T00:00:00Z",
   } satisfies AgentRecord;
 }

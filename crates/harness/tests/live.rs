@@ -180,6 +180,126 @@ async fn live_claude_model_table_matches_the_cli_model_list() {
     );
 }
 
+/// The auto-compact window Claude Code reports for `model` with `limit_args`,
+/// from its own `/context` command. The session is not saved. Panics when the
+/// read reached the API, since `/context` is meant to be answered locally and
+/// the caller would go on to make the same call for every model.
+///
+/// No `--strict-mcp-config`: with it Claude Code 2.1.358 reports 1,000,000 on
+/// `auto` for a model whose turns use 400,000.
+async fn claude_reported_window(model: &str, limit_args: [&str; 2]) -> Result<u64, String> {
+    let scratch = tempfile::tempdir().unwrap();
+    let session_id = Uuid::now_v7().to_string();
+    let env_folder = home_dir().join(".claude/session-env").join(&session_id);
+    let before = env_folder.symlink_metadata().map_err(|e| e.kind());
+    assert!(
+        matches!(before, Err(std::io::ErrorKind::NotFound)),
+        "{} is not known to be absent before the read that would create it: {before:?}",
+        env_folder.display()
+    );
+    let run = tokio::process::Command::new("claude")
+        .args(["-p", "/context", "--no-session-persistence"])
+        .args(["--session-id", &session_id])
+        .args(["--output-format", "stream-json", "--verbose"])
+        .args(["--model", model])
+        .args(limit_args)
+        // Connecting the account's connectors slows each read and changes no window.
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .current_dir(scratch.path())
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let finished = tokio::time::timeout(Duration::from_mins(1), run).await;
+    remove_session_env(&env_folder);
+    let output = finished
+        .map_err(|_| "no answer in 60 seconds".to_owned())?
+        .expect("claude must be on PATH");
+    let records: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let api_ms = records
+        .iter()
+        .find(|record| record["type"] == "result")
+        .and_then(|record| record["duration_api_ms"].as_u64());
+    assert!(
+        api_ms.is_none_or(|ms| ms == 0),
+        "`/context` on {model} spent {api_ms:?} ms in the API instead of answering locally"
+    );
+    if !output.status.success() || api_ms.is_none() {
+        return Err(format!(
+            "{}, API time {api_ms:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    records
+        .iter()
+        .find_map(|record| record["context_usage"]["raw_max_tokens"].as_u64())
+        .ok_or_else(|| "no window reported".to_owned())
+}
+
+/// Remove the folder a read left in the developer's Claude home. The caller
+/// checked that it did not exist before the read. Leaves it when it is not a
+/// real folder, or holds anything but the empty `starter` file Claude puts there.
+fn remove_session_env(folder: &Path) {
+    // Neither metadata call follows a link.
+    if !folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(folder).and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    else {
+        return;
+    };
+    let only_empty_starter = entries.iter().all(|entry| {
+        entry.file_name() == "starter"
+            && entry.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+    });
+    if only_empty_starter {
+        for entry in entries {
+            std::fs::remove_file(entry.path()).ok();
+        }
+        std::fs::remove_dir(folder).ok();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires signed-in first-party Claude Code — run with: make test-live-claude"]
+async fn live_claude_model_table_matches_the_cli_context_windows() {
+    let table = model_list::claude_code().expect("claudeCodeModels.json parses");
+    let mut differences = Vec::new();
+    // One read at a time: Claude Code starts no faster when several start at once.
+    for model in table.callable_models() {
+        let id = model.value.as_str();
+        let auto = json!({"modelSettings": {id: {"autoCompactWindow": "auto"}}}).to_string();
+        for (field, expected, limit_args) in [
+            (
+                "auto_compaction_limit",
+                table.auto_compaction_limit(Some(id)),
+                ["--settings", auto.as_str()],
+            ),
+            // Above every model's window, so Claude Code reports the window.
+            (
+                "context_window",
+                table.context_window(id),
+                ["--autocompact", "2000000"],
+            ),
+        ] {
+            let reported = claude_reported_window(id, limit_args).await;
+            if reported != Ok(u64::from(expected.expect("a listed model has both"))) {
+                differences.push(format!(
+                    "{id} {field}: table {expected:?}, Claude Code {reported:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "claudeCodeModels.json differs from the windows Claude Code reports. Anthropic is still rolling Auto out by account and version, so check both before updating the table:\n{}",
+        differences.join("\n")
+    );
+}
+
 fn recorded_claude_catalog_json() -> serde_json::Value {
     serde_json::from_str(
         r#"{"models":[
@@ -312,6 +432,17 @@ struct CodexCatalogModel {
     slug: String,
     visibility: String,
     supported_reasoning_levels: Vec<CodexCatalogEffort>,
+    // Optional, so a model outside the public list that lacks one still parses.
+    context_window: Option<u64>,
+    max_context_window: Option<u64>,
+    effective_context_window_percent: Option<u64>,
+}
+
+impl CodexCatalogModel {
+    /// The part of a raw window Codex uses, which is what it records on a turn.
+    fn usable(&self, raw_window: Option<u64>) -> Option<u64> {
+        Some(raw_window? * self.effective_context_window_percent? / 100)
+    }
 }
 
 #[derive(Deserialize)]
@@ -380,6 +511,40 @@ fn live_codex_model_table_matches_the_cli_model_list() {
         "codexModels.json differs from the public catalog (None means the model is missing). Check the CLI version and signed-in account before updating §3.4 of harness-behavior.md:\n{}",
         differences.join("\n")
     );
+
+    let table = model_list::codex().unwrap();
+    let mut windows = Vec::new();
+    for model in catalog.models.iter().filter(|m| m.visibility == "list") {
+        let id = model.slug.as_str();
+        let mut compare = |what: String, table: Option<u32>, codex: Option<u64>| {
+            if table.map(u64::from) != codex {
+                windows.push(format!("{id} {what}: table {table:?}, Codex {codex:?}"));
+            }
+        };
+        compare(
+            "auto_compaction_limit".to_owned(),
+            table.auto_compaction_limit(Some(id)),
+            model.usable(model.context_window),
+        );
+        compare(
+            "context_window".to_owned(),
+            table.context_window(id),
+            model.usable(model.max_context_window),
+        );
+        for limit in &table.compaction_limits {
+            let raw = limit.model_context_window.expect("a Codex size has one");
+            compare(
+                format!("{} tokens", limit.value),
+                Some(limit.tokens),
+                model.usable(Some(raw.into())),
+            );
+        }
+    }
+    assert!(
+        windows.is_empty(),
+        "codexModels.json's windows differ from the public catalog. Check the CLI version and signed-in account before updating §3.3 of harness-behavior.md:\n{}",
+        windows.join("\n")
+    );
 }
 
 /// The per-turn `(model, effort)` from the (single) `TurnEnd` in an event stream.
@@ -432,6 +597,7 @@ fn live_agent() -> AgentRecord {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -1758,6 +1924,7 @@ async fn live_claude_resume_reuses_session() {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -1797,6 +1964,7 @@ async fn live_claude_resume_reuses_session() {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -1871,6 +2039,7 @@ async fn live_claude_resume_reuses_session_in_underscored_cwd() {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -2439,6 +2608,7 @@ async fn live_claude_refresh_picks_up_appended_turn() {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: agent_id,
         project_id: Uuid::now_v7(),
@@ -2681,6 +2851,7 @@ fn live_codex_agent() -> AgentRecord {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -3731,6 +3902,7 @@ fn live_antigravity_agent() -> AgentRecord {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -5527,6 +5699,7 @@ async fn live_claude_model_and_effort_change_across_turns() {
         effort: Some("low".to_owned()),
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: agent_id,
         project_id: Uuid::now_v7(),
@@ -5802,6 +5975,15 @@ fn codex_rollout_records(thread_id: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The window Codex recorded for each turn of the thread, in order.
+fn codex_recorded_windows(thread_id: &str) -> Vec<Option<u64>> {
+    codex_rollout_records(thread_id)
+        .iter()
+        .filter(|record| record["payload"]["type"] == "task_started")
+        .map(|record| record["payload"]["model_context_window"].as_u64())
+        .collect()
+}
+
 fn codex_rollout_count(records: &[serde_json::Value], record_type: &str) -> usize {
     records
         .iter()
@@ -5880,6 +6062,50 @@ fn agent_reply(events: &[AdapterEvent]) -> String {
 
 #[tokio::test]
 #[ignore = "requires codex installed — run with: make test-live"]
+async fn live_codex_compaction_limit_sets_the_window_codex_records() {
+    // Codex keeps no window with a thread, so the third turn, on `auto`, goes
+    // back to the model's own default although the thread last ran at 828,400.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let adapter = CodexAdapter::new();
+    let mut agent = live_codex_agent();
+    agent.model = Some("gpt-6-luna".to_owned());
+    agent.effort = Some("low".to_owned());
+
+    let mut thread_id = None;
+    for limit in ["475k", "828k", "auto"] {
+        agent.compaction_limit = Some(limit.to_owned());
+        let events = live_codex_turn(
+            &adapter,
+            &agent,
+            tmp.path(),
+            "Reply with the single word 'ack'",
+        )
+        .await;
+        if let Some((id, partition_date)) = codex_capture(&events) {
+            agent.session_locator = Some(SessionLocator::Codex {
+                thread_id: id.clone(),
+                partition_date,
+            });
+            thread_id = Some(id);
+        }
+    }
+
+    let windows =
+        codex_recorded_windows(&thread_id.expect("the first dispatch captures a locator"));
+    let auto = model_list::codex()
+        .unwrap()
+        .auto_compaction_limit(Some("gpt-6-luna"))
+        .map(u64::from);
+    assert_eq!(
+        windows,
+        [Some(475_000), Some(828_400), auto],
+        "if only the last window differs, look for a `model_context_window` in your \
+         ~/.codex/config.toml: Codex uses it on `auto`, and this test then fails"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires codex installed — run with: make test-live"]
 #[allow(clippy::too_many_lines)]
 async fn live_codex_compact_succeeds_and_the_conversation_continues() {
     // The end-to-end proof that a compaction through a short-lived app-server
@@ -5893,6 +6119,7 @@ async fn live_codex_compact_succeeds_and_the_conversation_continues() {
     let mut agent = live_codex_agent();
     agent.model = Some("gpt-6-luna".to_owned());
     agent.effort = Some("low".to_owned());
+    agent.compaction_limit = Some("475k".to_owned());
 
     let first = live_codex_turn(
         &adapter,
@@ -5908,16 +6135,20 @@ async fn live_codex_compact_succeeds_and_the_conversation_continues() {
         partition_date,
     });
 
-    // A different effort from the thread's last turn, so the compaction turn's
-    // record proves the compaction ran with the agent's selection rather than
-    // inheriting the thread's.
+    assert_eq!(codex_recorded_windows(&thread_id), [Some(475_000)]);
+
+    // A different effort and window from the thread's last turn, so the
+    // compaction turn's record proves the compaction ran with the agent's
+    // selection rather than inheriting the thread's.
     agent.effort = Some("medium".to_owned());
+    agent.compaction_limit = Some("828k".to_owned());
     let started = std::time::Instant::now();
     let events = live_codex_compact(&adapter, &agent, tmp.path()).await;
     println!("compaction took {:?}", started.elapsed());
     let (outcome, usage) = single_terminal(&events);
     assert!(matches!(outcome, TurnOutcome::Completed), "got {outcome:?}");
     let usage = usage.expect("a completed compaction reports the compacted size");
+    assert_eq!(usage.context_window, Some(828_400), "{usage:?}");
     assert!(
         events
             .iter()
@@ -6187,6 +6418,7 @@ async fn live_antigravity_model_change_is_reported_on_resume() {
         effort: Some("low".to_owned()),
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: agent_id,
         project_id: Uuid::now_v7(),
@@ -7469,6 +7701,66 @@ async fn live_claude_compact_refusal_surfaces_as_a_failed_turn() {
     );
     assert_eq!(*stable_message_id, None);
     assert_eq!(*first_message_id, None);
+}
+
+#[tokio::test]
+#[ignore = "requires claude installed — run with: make test-live"]
+async fn live_claude_compaction_limit_sets_the_window_claude_reports() {
+    // The folder saves a size for the model, as a person's own `/autocompact`
+    // does for every folder. A size has to win over it, and so does `auto`,
+    // which Claude Code ignores in some of the places it accepts it.
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(tmp.path().join(".claude")).unwrap();
+    std::fs::write(
+        tmp.path().join(".claude/settings.local.json"),
+        json!({"modelSettings": {"claude-haiku-5-5": {"autoCompactWindow": 1_000_000}}})
+            .to_string(),
+    )
+    .unwrap();
+    let adapter = ClaudeCodeAdapter::new();
+    let mut agent = live_agent();
+    // The full id, so the turn runs on the model the folder saves a size for
+    // whatever the `haiku` alias points to.
+    agent.model = Some("claude-haiku-5-5".to_owned());
+    agent.compaction_limit = Some("500k".to_owned());
+
+    let turn = adapter
+        .dispatch(
+            &agent,
+            tmp.path(),
+            "Reply with the single word ack",
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+        .expect("dispatch should succeed with real claude");
+    let events: Vec<AdapterEvent> = turn.collect().await;
+    let (outcome, _) = single_terminal(&events);
+    assert!(matches!(outcome, TurnOutcome::Completed), "got {outcome:?}");
+
+    let auto = model_list::claude_code()
+        .unwrap()
+        .auto_compaction_limit(Some("claude-haiku-5-5"))
+        .map(u64::from);
+    for (limit, window) in [("500k", Some(500_000)), ("auto", auto)] {
+        agent.compaction_limit = Some(limit.to_owned());
+        let events: Vec<AdapterEvent> = adapter
+            .context_report(
+                &agent,
+                tmp.path(),
+                Uuid::now_v7(),
+                DispatchOptions::default(),
+            )
+            .await
+            .expect("a report should launch against the session the turn created")
+            .collect()
+            .await;
+        let reported = events.iter().find_map(|event| match event {
+            AdapterEvent::ContextReport { report, .. } => Some(report.max_tokens),
+            _ => None,
+        });
+        assert_eq!(reported, Some(window), "{limit}: {events:?}");
+    }
 }
 
 #[tokio::test]

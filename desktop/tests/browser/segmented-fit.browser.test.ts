@@ -27,6 +27,7 @@ test("multi-select quick choices divide the full track into equal segments", asy
         effort: "high",
         model_choices: ["opus", "sonnet"],
         effort_choices: ["high", "medium"],
+        compaction_limit: "1m",
       },
       context: "default",
       onChange: () => {},

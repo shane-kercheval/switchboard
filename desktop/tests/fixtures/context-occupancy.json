@@ -1,8 +1,13 @@
 {
-  "$comment": "Cases of the context-fullness rule, run by both copies: the sidebar's (desktop/src/lib/contextOccupancy.ts) and agent access's (desktop/src-tauri/src/ops/context.rs). turns are one agent's turns in file order; compaction is the agent's newest sized compaction marker, if any.",
+  "$comment": "Cases of the context-fullness rule, run by both copies: the sidebar's (desktop/src/lib/contextOccupancy.ts) and agent access's (desktop/src-tauri/src/ops/context.rs). turns are one agent's turns in file order; compaction is the agent's newest sized compaction marker, if any; agent is the agent's record when the figures are read. size is the conversation's current size, which can be known when there are no figures.",
   "cases": [
     {
       "name": "the newest finished turn with figures",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -30,14 +35,22 @@
         }
       ],
       "compaction": null,
+      "size": 150,
       "expected": {
         "used_tokens": 150,
         "window_tokens": 200000,
-        "fraction": 0.00075
+        "window_fraction": 0.00075,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.00075
       }
     },
     {
       "name": "a streaming turn is skipped and the previous finished turn counts",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -65,14 +78,22 @@
         }
       ],
       "compaction": null,
+      "size": 100,
       "expected": {
         "used_tokens": 100,
         "window_tokens": 200000,
-        "fraction": 0.0005
+        "window_fraction": 0.0005,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.0005
       }
     },
     {
       "name": "a turn without a usage record is skipped",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -95,14 +116,22 @@
         }
       ],
       "compaction": null,
+      "size": 100,
       "expected": {
         "used_tokens": 100,
         "window_tokens": 200000,
-        "fraction": 0.0005
+        "window_fraction": 0.0005,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.0005
       }
     },
     {
       "name": "the newest usage-bearing turn without a window hides the figures, with no fall back",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -130,10 +159,16 @@
         }
       ],
       "compaction": null,
+      "size": 150,
       "expected": null
     },
     {
       "name": "used above the window is impossible and hidden",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -149,10 +184,16 @@
         }
       ],
       "compaction": null,
+      "size": 250000,
       "expected": null
     },
     {
       "name": "a zero window hides the figures",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -168,10 +209,16 @@
         }
       ],
       "compaction": null,
+      "size": 100,
       "expected": null
     },
     {
       "name": "a failed turn with usage counts",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -199,14 +246,22 @@
         }
       ],
       "compaction": null,
+      "size": 170,
       "expected": {
         "used_tokens": 170,
         "window_tokens": 200000,
-        "fraction": 0.00085
+        "window_fraction": 0.00085,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.00085
       }
     },
     {
       "name": "a newer compaction with its own window supersedes the turn",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -226,14 +281,22 @@
         "tokens": 40,
         "window": 100000
       },
+      "size": 40,
       "expected": {
         "used_tokens": 40,
         "window_tokens": 100000,
-        "fraction": 0.0004
+        "window_fraction": 0.0004,
+        "compaction_limit_tokens": 100000,
+        "compaction_limit_fraction": 0.0004
       }
     },
     {
       "name": "a newer compaction without a window borrows the turn's",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -253,14 +316,22 @@
         "tokens": 40,
         "window": null
       },
+      "size": 40,
       "expected": {
         "used_tokens": 40,
         "window_tokens": 200000,
-        "fraction": 0.0002
+        "window_fraction": 0.0002,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.0002
       }
     },
     {
       "name": "a compaction older than the newest turn does not count",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -280,14 +351,22 @@
         "tokens": 40,
         "window": 100000
       },
+      "size": 150,
       "expected": {
         "used_tokens": 150,
         "window_tokens": 200000,
-        "fraction": 0.00075
+        "window_fraction": 0.00075,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.00075
       }
     },
     {
       "name": "a compaction at the same instant as the turn's end does not supersede it",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -307,44 +386,72 @@
         "tokens": 40,
         "window": 100000
       },
+      "size": 150,
       "expected": {
         "used_tokens": 150,
         "window_tokens": 200000,
-        "fraction": 0.00075
+        "window_fraction": 0.00075,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.00075
       }
     },
     {
       "name": "a compaction alone with a window",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [],
       "compaction": {
         "at": "2026-10-13T10:10:00Z",
         "tokens": 40,
         "window": 100000
       },
+      "size": 40,
       "expected": {
         "used_tokens": 40,
         "window_tokens": 100000,
-        "fraction": 0.0004
+        "window_fraction": 0.0004,
+        "compaction_limit_tokens": 100000,
+        "compaction_limit_fraction": 0.0004
       }
     },
     {
       "name": "a compaction alone without a window hides the figures",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [],
       "compaction": {
         "at": "2026-10-13T10:10:00Z",
         "tokens": 40,
         "window": null
       },
+      "size": 40,
       "expected": null
     },
     {
       "name": "nothing reported",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [],
       "compaction": null,
+      "size": null,
       "expected": null
     },
     {
       "name": "a user turn is not a usage-bearing turn",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -364,14 +471,22 @@
         }
       ],
       "compaction": null,
+      "size": 100,
       "expected": {
         "used_tokens": 100,
         "window_tokens": 200000,
-        "fraction": 0.0005
+        "window_fraction": 0.0005,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.0005
       }
     },
     {
       "name": "a turn is ordered by its end, so one that ended after the compaction wins",
+      "agent": {
+        "harness": "codex",
+        "model": null,
+        "compaction_limit": "auto"
+      },
       "turns": [
         {
           "role": "agent",
@@ -391,11 +506,318 @@
         "tokens": 40,
         "window": 100000
       },
+      "size": 150,
       "expected": {
         "used_tokens": 150,
         "window_tokens": 200000,
-        "fraction": 0.00075
+        "window_fraction": 0.00075,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.00075
       }
+    },
+    {
+      "name": "a Claude size on a listed model",
+      "agent": {
+        "harness": "claude_code",
+        "model": "sonnet",
+        "compaction_limit": "500k"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 350000,
+            "context_window": 1000000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 350000,
+      "expected": {
+        "used_tokens": 350000,
+        "window_tokens": 1000000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 500000,
+        "compaction_limit_fraction": 0.7
+      }
+    },
+    {
+      "name": "Claude auto on a listed model takes the table's number",
+      "agent": {
+        "harness": "claude_code",
+        "model": "claude-sonnet-5-6",
+        "compaction_limit": "auto"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 350000,
+            "context_window": 1000000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 350000,
+      "expected": {
+        "used_tokens": 350000,
+        "window_tokens": 1000000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 400000,
+        "compaction_limit_fraction": 0.875
+      }
+    },
+    {
+      "name": "a size too large for a listed 200K model counts as auto",
+      "agent": {
+        "harness": "claude_code",
+        "model": "claude-sonnet-4-6",
+        "compaction_limit": "1m"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 150000,
+            "context_window": 200000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 150000,
+      "expected": {
+        "used_tokens": 150000,
+        "window_tokens": 200000,
+        "window_fraction": 0.75,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.75
+      }
+    },
+    {
+      "name": "a listed 1M model divides by its limit after a turn on a 200K model",
+      "agent": {
+        "harness": "claude_code",
+        "model": "sonnet",
+        "compaction_limit": "1m"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 150000,
+            "context_window": 200000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 150000,
+      "expected": {
+        "used_tokens": 150000,
+        "window_tokens": 200000,
+        "window_fraction": 0.75,
+        "compaction_limit_tokens": 1000000,
+        "compaction_limit_fraction": 0.15
+      }
+    },
+    {
+      "name": "Claude auto on a model that is not listed divides by the window",
+      "agent": {
+        "harness": "claude_code",
+        "model": "claude-unlisted",
+        "compaction_limit": "auto"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 350000,
+            "context_window": 1000000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 350000,
+      "expected": {
+        "used_tokens": 350000,
+        "window_tokens": 1000000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 1000000,
+        "compaction_limit_fraction": 0.35
+      }
+    },
+    {
+      "name": "a Claude size larger than the window of a model that is not listed divides by the window",
+      "agent": {
+        "harness": "claude_code",
+        "model": "claude-unlisted",
+        "compaction_limit": "1m"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 150000,
+            "context_window": 200000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 150000,
+      "expected": {
+        "used_tokens": 150000,
+        "window_tokens": 200000,
+        "window_fraction": 0.75,
+        "compaction_limit_tokens": 200000,
+        "compaction_limit_fraction": 0.75
+      }
+    },
+    {
+      "name": "a Claude size smaller than the window of a model that is not listed",
+      "agent": {
+        "harness": "claude_code",
+        "model": null,
+        "compaction_limit": "500k"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 350000,
+            "context_window": 1000000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 350000,
+      "expected": {
+        "used_tokens": 350000,
+        "window_tokens": 1000000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 500000,
+        "compaction_limit_fraction": 0.7
+      }
+    },
+    {
+      "name": "a Codex agent divides by the window of its last turn, whatever its limit",
+      "agent": {
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "compaction_limit": "828k"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 380000,
+            "context_window": 475000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 380000,
+      "expected": {
+        "used_tokens": 380000,
+        "window_tokens": 475000,
+        "window_fraction": 0.8,
+        "compaction_limit_tokens": 475000,
+        "compaction_limit_fraction": 0.8
+      }
+    },
+    {
+      "name": "a size above the limit and below the window gives a fraction above 1",
+      "agent": {
+        "harness": "claude_code",
+        "model": "sonnet",
+        "compaction_limit": "auto"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 450000,
+            "context_window": 1000000
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 450000,
+      "expected": {
+        "used_tokens": 450000,
+        "window_tokens": 1000000,
+        "window_fraction": 0.45,
+        "compaction_limit_tokens": 400000,
+        "compaction_limit_fraction": 1.125
+      }
+    },
+    {
+      "name": "a listed model with no window reported has a size and no figures",
+      "agent": {
+        "harness": "claude_code",
+        "model": "sonnet",
+        "compaction_limit": "1m"
+      },
+      "turns": [
+        {
+          "role": "agent",
+          "status": "complete",
+          "started_at": "2026-10-13T10:00:00Z",
+          "ended_at": "2026-10-13T10:01:00Z",
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens_after_turn": 350000,
+            "context_window": null
+          }
+        }
+      ],
+      "compaction": null,
+      "size": 350000,
+      "expected": null
     }
   ]
 }

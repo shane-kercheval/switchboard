@@ -647,7 +647,7 @@ fn build_args(input: &BuildArgsInput<'_>) -> Vec<String> {
     }
     // The agent's compaction limit: a size through its flag, `auto` through the
     // settings below. With no model set, `auto` names no model to set it for, so
-    // Claude Code applies whatever is saved for its default model.
+    // Claude Code applies the size saved for the model it runs, if one exists.
     let size = model_list::compaction_size_in_effect(agent);
     if let Some(size) = size {
         args.push("--autocompact".to_owned());

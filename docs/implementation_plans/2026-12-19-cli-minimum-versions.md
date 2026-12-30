@@ -22,13 +22,16 @@
 
 | CLI | Minimum | Why this minimum | Tested version |
 | --- | --- | --- | --- |
-| Claude Code | 2.1.321 | The picker's "Fable" runs Fable 5.2 from 2.1.321 on. An older Claude Code runs an older Fable, which Switchboard's model list does not describe. | 2.1.329 |
+| Claude Code | 2.1.358 | By default, every turn of a Claude agent passes the agent's compaction limit to Claude Code, and Switchboard does not check the version first. 2.1.358 is the only release on which that was run, and `docs/limitations.md` gives users that number. The picker's Opus and Sonnet name the 5.6 models from 2.1.354 on, so the models alone would give 2.1.354. | 2.1.358 |
 | Codex | 0.177.0 | Codex's model catalog gives 0.177.0 as the minimum for the picker's GPT-6.3 Astra. OpenAI's server refuses a model to a Codex that is too old for it, as `docs/harness-behavior.md` §3.3 records for GPT-6.1 Sol, and the version the server enforces can be higher than the catalog's. | 0.177.3 |
 | Antigravity | 1.5.13 | The 1.5.13 binary listed the picker's Gemini 4 Carbon in `agy models` on 2026-12-03, according to `docs/harness-behavior.md` §6. No harness review has run Carbon on 1.5.13. | 1.5.25 |
 
 - **The Antigravity minimum is an estimate.** For Claude Code, the version each model needs is on record: Switchboard's harness reviews recorded the Claude Code version at which each picker alias started running its current model. For Codex, the model catalog gives a minimum version for each model. Google publishes neither for Antigravity, and it changes Antigravity's model list on its servers without releasing a new CLI. The Antigravity minimum is therefore the oldest version on record as listing the current models, not one on which every model was run: a harness review ran Gemini 4 Neon and Hydrogen on 1.5.13, and none ran Gemini 4 Carbon on it.
 - **The Codex minimum is the catalog's number, which can be lower than the version OpenAI's server enforces.** For GPT-6.1 Sol the catalog gave 0.153.0, and the server refused the model on Codex 0.158.0 and served it on 0.159.0 (`docs/harness-behavior.md` §3.3). Whether the server enforces 0.177.0 for GPT-6.3 Astra has not been probed. On a Codex at or above the catalog's number and below the version the server enforces, the row would show "Update available" where it should show the warning, and a failed turn would show no warning.
-- **The models set all three minimums today.** Switchboard's own features work on older versions than the models need. Codex's `--trust` flag, which Switchboard would pass without a check, needs Codex 0.169.0. The breakdown in the context meter works on Claude Code 2.1.274, the oldest version known to give it. The Usage limits card is inferred to need Codex 0.154.0: the harness review of that release recorded the field the card depends on as new, and no document states the version. According to Antigravity's changelog, 1.4.11 added the field that tells a turn that hit Antigravity's 24-hour time limit from a finished one.
+- **The models set Codex's and Antigravity's minimums, and the compaction limit sets Claude Code's.** A compaction limit is the conversation size at which the CLI replaces older messages with a summary, and Switchboard passes a size to Claude Code with the `--autocompact` flag.
+- **The Claude Code minimum can be higher than needed.** The first Claude Code release with the compaction flag is not established: the 2.1.234 binary contains the flag, and 2.1.358 is the only release it was run on (`docs/harness-behavior.md` §3.3).
+- **While Claude Code's two versions are equal, its row would show the "too old" message or nothing,** and never "Update available".
+- **Switchboard's other features work on older versions than the minimums.** Codex's `--trust` flag, which Switchboard would pass without a check, needs Codex 0.169.0. The breakdown in the context meter works on Claude Code 2.1.274, the oldest version known to give it. The Usage limits card is inferred to need Codex 0.154.0: the harness review of that release recorded the field the card depends on as new, and no document states the version. According to Antigravity's changelog, 1.4.11 added the field that tells a turn that hit Antigravity's 24-hour time limit from a finished one.
 
 ## How the versions are kept current
 
@@ -195,9 +198,10 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 ### What this plan rests on
 
-**Run on the maintainer's Mac on 2026-12-20**
+**Run on the maintainer's Mac, on 2026-12-20 unless a bullet gives another date**
 
-- **`--version` times, six runs each:** `claude` 2.1.337 took 16 ms on the first run and a median of 12 ms after it. `codex` 0.177.3 took 172 ms and 37 ms. `agy` 1.6.1 took 429 ms and 77 ms. All three are at or above the tested versions, so no row shows a button with the real CLIs.
+- **The installed CLIs on 2026-12-30:** `claude` 2.1.358, `codex` 0.177.3, and `agy` 1.6.6. All three are at or above the tested versions, so no row shows a button with the real CLIs.
+- **`--version` times, six runs each:** `claude` 2.1.337 took 16 ms on the first run and a median of 12 ms after it. `codex` 0.177.3 took 172 ms and 37 ms. `agy` 1.6.1 took 429 ms and 77 ms.
 - **A scratch zsh startup folder sets the `PATH` that Switchboard captures.** `$SHELL +m -ilc`, the command `run_login_shell_path` runs, printed a `PATH` of the scratch folder and four system folders when `ZDOTDIR` named a folder whose `.zshrc` sets `PATH`. This was not run through Switchboard.
 - **The installed app's process runs in the folder `/`,** which is where it reads the list's versions. `lsof` showed that working folder for the running Switchboard. The folder under `make dev` was not checked.
 
@@ -211,6 +215,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
   - `install_status_with` in `commands.rs` takes a snapshot of the `PATH`, probes for the binary, asks for the version only when the probe found it, and marks the status provisional when the `PATH` changed meanwhile.
   - The Antigravity usage check reads the version before every read.
   - A `--version` read that hangs ends after 12 seconds: the 10-second `VERSION_PROBE_TIMEOUT` plus up to 2 seconds to end the process.
+- **Readers of the model list files.** `claudeCodeModels.json` and `codexModels.json` each have three readers: `model_list.rs` in the harness crate, and `agentSelection.ts` and `compactionLimit.ts` in the window. `antigravityModels.json` has two: `antigravity/model_catalog.rs` and `agentSelection.ts`. Each reads keys by name, and none rejects a key it does not know.
 - **`--trust` today.**
   - `CodexRunFlags::for_run` (`codex/run_flags.rs`) passes the flag when two functions agree. `accepts_trust` says the version is 0.169.0 or newer, unreadable, or 0.0.0. `should_pass_codex_trust` (`codex/trust.rs`) says the folder is not marked untrusted and Codex's config can be written.
   - Switchboard passes the flag to `codex exec`, `exec resume`, and `exec fork` only, and the 0.177.3 command snapshot lists it on all three.
@@ -301,7 +306,7 @@ The plan file is committed before milestone 1 starts, when the orchestrator auth
 
 **The states**
 
-A list screenshot shows three rows, so two sets of rows cover the alignment doc's five row states. "Behind" is Codex 0.160.0 below the minimum, Claude Code 2.1.325 below the tested version, and Antigravity 1.5.25 current. "Unknown and missing" is Codex 0.0.0, Antigravity not installed, and Claude Code current. A state gets both themes when it shows a color that the app does not show in that place today. Each image is a PNG whose name ends in its theme, such as `m4-gear-dot-sidebar-dark.png`.
+A list screenshot shows three rows, so two sets of rows cover the alignment doc's five row states. "Behind" is Codex 0.160.0 below the minimum, Antigravity 1.5.20 below the tested version, and Claude Code 2.1.358 current. "Unknown and missing" is Codex 0.0.0, Claude Code not installed, and Antigravity current. A state gets both themes when it shows a color that the app does not show in that place today. Each image is a PNG whose name ends in its theme, such as `m4-gear-dot-sidebar-dark.png`.
 
 | File name | Taken after | What it shows | Themes |
 | --- | --- | --- | --- |
@@ -336,8 +341,8 @@ Give Switchboard the two versions for each CLI, one rule for comparing a version
 
 #### Implementation
 
-- **The keys.** Add the top-level string keys `minimum_version` and `tested_version` to `claudeCodeModels.json`, `codexModels.json`, and `antigravityModels.json` in `desktop/src/lib/`. Each file already has a top-level `$comment` key that both of its readers ignore, so new top-level keys break neither. Extend each `$comment` with one sentence that says what the two keys are.
-- **The values.** Use the alignment doc's table. If a harness review reaches `main` before this pull request merges, take each tested version from the "Last reviewed" table of `docs/harness-update-review.md`.
+- **The keys.** Add the top-level string keys `minimum_version` and `tested_version` to `claudeCodeModels.json`, `codexModels.json`, and `antigravityModels.json` in `desktop/src/lib/`. Each file already has a top-level `$comment` key that every one of its readers ignores, so new top-level keys break none of them. The Claude Code and Codex files have three readers each and the Antigravity file two, as "What this plan rests on" lists. Extend each `$comment` with one sentence that says what the two keys are.
+- **The values.** Use the alignment doc's table, in which Claude Code's two versions are equal. If a harness review reaches `main` before this pull request merges, take each tested version from the "Last reviewed" table of `docs/harness-update-review.md`.
 - **Reading them in Rust.** `ModelList` (`crates/harness/src/model_list.rs`) and `ModelCatalog` (`crates/harness/src/antigravity/model_catalog.rs`) gain both as required fields. The window does not read the keys, because the install status carries the comparison's answer (decision 13).
 - **The one comparison.** Add a module to `crates/harness/src/` that owns two things: reading a version token into three numbers and a pre-release mark, and placing an installed version against a CLI's two versions. Move `parse_version` from `codex/run_flags.rs` into it. `accepts_trust` calls it there until milestone 2 removes `accepts_trust`. The placement has four answers:
 
@@ -604,11 +609,11 @@ esac
 EOF
 chmod +x "$scratch/bin/standin"
 for name in claude codex agy; do cp "$scratch/bin/standin" "$scratch/bin/$name"; done
-echo '2.1.325 (Claude Code)' > "$scratch/bin/claude.version"
-echo '2.1.329 (Claude Code)' > "$scratch/bin/claude.updated"
+echo '2.1.358 (Claude Code)' > "$scratch/bin/claude.version"
+echo '2.1.358 (Claude Code)' > "$scratch/bin/claude.updated"
 echo 'codex-cli 0.160.0' > "$scratch/bin/codex.version"
 echo 'codex-cli 0.177.3' > "$scratch/bin/codex.updated"
-echo '1.5.25' > "$scratch/bin/agy.version"
+echo '1.5.20' > "$scratch/bin/agy.version"
 echo '1.5.25' > "$scratch/bin/agy.updated"
 PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 ```
@@ -616,10 +621,10 @@ PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 | State | How to produce it |
 | --- | --- |
 | Below the minimum, with the warning | Codex starts there. |
-| Below the tested version | Claude Code starts there. |
-| Current | Antigravity starts there. |
+| Below the tested version | Antigravity starts there. |
+| Current | Claude Code starts there. |
 | Unknown | Write `codex-cli 0.0.0` to `codex.version` and return to the app. |
-| Not installed | Delete `$scratch/bin/agy` and return to the app. |
+| Not installed | Delete `$scratch/bin/claude` and return to the app. |
 | The dot | Create a project in `$scratch/project`, so the sidebar and its gear show. |
 | The warning under a failed turn | Send any message to the project's Codex agent while Codex's row shows 0.160.0. |
 | The warning going away | Click Update on Codex's row and return to the app. |
@@ -653,13 +658,13 @@ The implementer runs the recipe's lines up to the last one, checks each stand-in
 
 1. Run the command. Switchboard opens on its welcome screen.
 2. In the terminal that ran the command, find the line `resolved harness PATH`. Its path starts with the scratch folder. If the line is missing or its path starts elsewhere, quit Switchboard and click nothing.
-3. Read the list. Codex shows 0.160.0 with the warning and an Update button, Claude Code shows 2.1.325 with the update-available message and an Update button, and Antigravity shows 1.5.25 with neither. The real CLIs are 0.177.3, 2.1.337, and 1.6.1.
+3. Read the list. Codex shows 0.160.0 with the warning and an Update button, Antigravity shows 1.5.20 with the update-available message and an Update button, and Claude Code shows 2.1.358 with neither. The real Codex and Antigravity were 0.177.3 and 1.6.6 on 2026-12-30. The real Claude Code was 2.1.358, the same as its stand-in, so only the other two rows tell a stand-in from a real CLI, and they are the two rows with a button.
 4. Create a project in the scratch folder's `project` folder. The gear has a dot, and a click on it opens Settings at the Agents page.
 5. Go back to the project and send a message to its Codex agent. The turn fails with the stand-in's error, and the warning about the old CLI shows under it.
 6. Open Settings → Agents and click Update on Codex's row. If macOS asks, allow it. A terminal window opens, runs a command that starts with the scratch folder's path, and prints that the stand-in is now 0.177.3.
-7. Return to Switchboard. Codex's row shows 0.177.3 and no button. Go back to the project: the warning under the failed turn is gone, and the gear still has its dot, because Claude Code is still behind.
+7. Return to Switchboard. Codex's row shows 0.177.3 and no button. Go back to the project: the warning under the failed turn is gone, and the gear still has its dot, because Antigravity is still behind.
 8. Send the Codex agent another message. The turn fails with the stand-in's error and no warning.
-9. Open Settings → Agents, click Update on Claude Code's row, return to Switchboard, and go back to the project. The dot is gone.
+9. Open Settings → Agents, click Update on Antigravity's row, return to Switchboard, and go back to the project. The dot is gone.
 10. Optional, on a Mac without iTerm: choose iTerm in Settings → General → External Apps, write `codex-cli 0.160.0` back to `codex.version`, and click Update. The row shows the error and the command with a copy button.
 
 Afterwards the implementer deletes the scratch folder and the dev configuration folder for that port.

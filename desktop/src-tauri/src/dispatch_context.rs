@@ -248,6 +248,7 @@ impl DispatchContextFactory for ProjectDispatchContextFactory {
         Some(SelectionSnapshot {
             model: agent.model,
             effort: agent.effort,
+            compaction_limit: agent.compaction_limit,
         })
     }
 

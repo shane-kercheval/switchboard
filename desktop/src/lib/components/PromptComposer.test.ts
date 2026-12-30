@@ -203,6 +203,7 @@ const BOB: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:00Z",
 };
 const CAROL: AgentRecord = {
@@ -215,6 +216,7 @@ const CAROL: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-05-16T00:00:01Z",
 };
 
@@ -268,6 +270,7 @@ describe("PromptComposer per-argument forwarding", () => {
       effort: null,
       model_choices: [],
       effort_choices: [],
+      compaction_limit: "1m",
       created_at: "2026-05-16T00:00:00Z",
     };
     setupForward(

@@ -138,6 +138,7 @@ describe("SettingsView", () => {
             codex: {
               model_choices: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
               effort_choices: ["xhigh", "medium"],
+              default_compaction_limit: "auto",
               default_model: "gpt-6.2-sol",
               default_effort: "xhigh",
             },
@@ -157,6 +158,7 @@ describe("SettingsView", () => {
             codex: {
               model_choices: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
               effort_choices: ["xhigh", "medium"],
+              default_compaction_limit: "auto",
               default_model: "gpt-6.1-terra",
               default_effort: "xhigh",
             },
@@ -167,6 +169,65 @@ describe("SettingsView", () => {
     await waitFor(() =>
       expect(screen.getByTestId("agent-defaults-codex-summary")).toHaveTextContent("GPT-6.1 Terra"),
     );
+  });
+
+  it("keeps the default compaction limit when the default model changes", async () => {
+    preferences.agent_defaults.codex = {
+      ...DEFAULT_AGENT_SELECTIONS.codex,
+      default_compaction_limit: "828k",
+    };
+    render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
+    await fireEvent.click(await screen.findByTestId("agent-defaults-codex-summary"));
+    await fireEvent.change(screen.getByTestId("settings-selection-codex-model-current"), {
+      target: { value: "gpt-6.3-astra" },
+    });
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("set_preferences", {
+        preferences: expect.objectContaining({
+          agent_defaults: expect.objectContaining({
+            codex: expect.objectContaining({
+              default_model: "gpt-6.3-astra",
+              default_compaction_limit: "828k",
+            }),
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("saves the default compaction limit, and Auto's number follows the default model", async () => {
+    render(SettingsView, { props: { onClose: vi.fn(), section: "agents" } });
+    const summary = await screen.findByTestId("agent-defaults-codex-summary");
+    await fireEvent.click(summary);
+    const limit = screen.getByTestId<HTMLSelectElement>(
+      "settings-selection-codex-compaction-limit",
+    );
+    expect(limit.options[0]).toHaveTextContent("Auto (475K)");
+    await fireEvent.change(screen.getByTestId("settings-selection-codex-model-current"), {
+      target: { value: "gpt-6.3-astra" },
+    });
+    await waitFor(() => expect(limit.options[0]).toHaveTextContent("Auto (258K)"));
+
+    await fireEvent.change(limit, { target: { value: "828k" } });
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenLastCalledWith("set_preferences", {
+        preferences: expect.objectContaining({
+          agent_defaults: expect.objectContaining({
+            codex: expect.objectContaining({
+              default_model: "gpt-6.3-astra",
+              default_compaction_limit: "828k",
+            }),
+          }),
+        }),
+      }),
+    );
+    expect(limit).toHaveValue("828k");
+    expect(summary.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Codex Default model: GPT-6.3 Astra · Default effort: XHigh",
+    );
+    expect(screen.queryByTestId("settings-selection-antigravity-compaction-limit")).toBeNull();
   });
 
   it("keeps the preferred effort when the default model does not support it", async () => {
@@ -196,6 +257,7 @@ describe("SettingsView", () => {
     preferences.agent_defaults.codex = {
       model_choices: ["gpt-6.1-sol", "gpt-6.1-terra"],
       effort_choices: ["medium", "high"],
+      default_compaction_limit: "auto",
       default_model: "gpt-6.1-sol",
       default_effort: "medium",
     };
@@ -273,6 +335,7 @@ describe("SettingsView", () => {
     preferences.agent_defaults.claude_code = {
       model_choices: ["fable", "opus", "sonnet"],
       effort_choices: ["high", "medium"],
+      default_compaction_limit: "1m",
       default_model: "fable",
       default_effort: "high",
     };
@@ -286,6 +349,7 @@ describe("SettingsView", () => {
             claude_code: {
               model_choices: ["opus", "sonnet"],
               effort_choices: ["high", "medium"],
+              default_compaction_limit: "1m",
               default_model: "opus",
               default_effort: "high",
             },
@@ -305,6 +369,7 @@ describe("SettingsView", () => {
             claude_code: {
               model_choices: ["opus", "sonnet"],
               effort_choices: ["medium"],
+              default_compaction_limit: "1m",
               default_model: "opus",
               default_effort: "medium",
             },
@@ -402,6 +467,7 @@ describe("SettingsView", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["gemini-4-neon", "left-out-model"],
       effort_choices: ["medium", "xhigh"],
+      default_compaction_limit: null,
       default_model: "left-out-model",
       default_effort: "medium",
     };
@@ -451,6 +517,7 @@ describe("SettingsView", () => {
     const storedDefaults = {
       model_choices: ["medium-only-model"],
       effort_choices: ["high"],
+      default_compaction_limit: null,
       default_model: "medium-only-model",
       default_effort: "high",
     };
@@ -511,6 +578,7 @@ describe("SettingsView", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["medium-only-model"],
       effort_choices: ["high"],
+      default_compaction_limit: null,
       default_model: "medium-only-model",
       default_effort: "high",
     };
@@ -537,6 +605,7 @@ describe("SettingsView", () => {
     preferences.agent_defaults.antigravity = {
       model_choices: ["no-effort-model", "three-level-model"],
       effort_choices: ["high", "medium"],
+      default_compaction_limit: null,
       default_model: "no-effort-model",
       default_effort: "high",
     };
@@ -554,6 +623,7 @@ describe("SettingsView", () => {
             antigravity: {
               model_choices: ["no-effort-model", "three-level-model"],
               effort_choices: ["high", "medium"],
+              default_compaction_limit: null,
               default_model: "no-effort-model",
               default_effort: "medium",
             },
@@ -606,6 +676,7 @@ describe("SettingsView", () => {
         claude_code: {
           model_choices: ["sonnet"],
           effort_choices: ["low"],
+          default_compaction_limit: "1m",
           default_model: "sonnet",
           default_effort: "low",
         },
@@ -649,6 +720,7 @@ describe("SettingsView", () => {
             claude_code: {
               model_choices: ["sonnet"],
               effort_choices: ["low", "medium"],
+              default_compaction_limit: "1m",
               default_model: "sonnet",
               default_effort: "low",
             },

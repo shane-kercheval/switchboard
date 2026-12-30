@@ -1,4 +1,4 @@
-version: 2.1.329 (Claude Code)
+version: 2.1.358 (Claude Code)
 
 ===== claude --help
 Usage: claude [options] [command] [prompt]
@@ -18,6 +18,10 @@ Options:
                                         holds one (e.g. '{"reviewer":
                                         {"description": "Reviews code",
                                         "prompt": "You are a code reviewer"}}')
+  --allow-account-switch                When resuming, let your current sign-in
+                                        continue a session that was started with
+                                        another account or an API key (only
+                                        works with --print)
   --allow-dangerously-skip-permissions  Enable bypassing all permission checks
                                         as an option, without it being enabled
                                         by default. Recommended only for
@@ -231,8 +235,9 @@ Options:
                                         to load (user, project, local).
   --settings <file-or-json>             Settings file or JSON string to load
                                         more settings from
-  --strict-mcp-config                   Only use MCP servers from --mcp-config,
-                                        ignoring all other MCP configurations
+  --strict-mcp-config                   Only use built-in MCP servers and those
+                                        from --mcp-config, ignoring all other
+                                        MCP configurations
   --system-prompt <prompt>              System prompt to use for the session
   --system-prompt-snapshot <on|off>     Record the system prompt once per
                                         conversation and reuse it verbatim on
@@ -251,7 +256,7 @@ Options:
                                         iterating on prompt text). (choices:
                                         "on", "off")
   --teleport [session]                  Resume a teleport session, optionally
-                                        specify session ID
+                                        specify session ID or link
   --tmux                                Create a tmux session for the worktree
                                         (requires --worktree). Uses iTerm2
                                         native panes when available; use
@@ -265,6 +270,9 @@ Options:
                                         (optionally named)
 
 Commands:
+  accept-program [path]                 Let Claude Code run a moved or newly
+                                        installed program, such as git or bwrap.
+                                        With no path, list what changed.
   agents [options]                      Manage background agents
   attach <id|name>                      Open a background session in this
                                         terminal. <id> is the short id that
@@ -276,8 +284,7 @@ Commands:
   doctor                                Check the health of your Claude Code
                                         installation. Reads settings files in
                                         the current directory without a trust
-                                        prompt. For a full checkup that can also
-                                        fix issues, run /doctor in a session.
+                                        prompt.
   gateway [options]                     Run the enterprise auth/telemetry
                                         gateway
   import [options] [source]             Import config from another AI coding
@@ -314,6 +321,15 @@ Commands:
   update|upgrade                        Check for updates and install if
                                         available; package-manager installs
                                         update through the package manager
+
+===== claude accept-program --help
+Usage: claude accept-program [options] [path]
+
+Let Claude Code run a moved or newly installed program, such as git or bwrap.
+With no path, list what changed.
+
+Options:
+  -h, --help  Display help for command
 
 ===== claude agents --help
 Usage: claude agents [options]
@@ -357,13 +373,13 @@ Options:
                                         to load (user, project, local).
   --settings <file-or-json>             Settings file or JSON string to apply to
                                         the agent view and dispatched sessions
-  --strict-mcp-config                   Only use MCP servers from --mcp-config
-                                        in dispatched sessions
+  --strict-mcp-config                   Only use built-in MCP servers and those
+                                        from --mcp-config in dispatched sessions
 
 ===== claude attach --help
 Usage: claude attach <id|name>
 
-  Open the background session in this terminal. ← returns to agent view, Ctrl+Z drops back to your shell. The session keeps running either way. Part of the session name works in place of the id. Put a name with spaces in quotes.
+  Open the background session in this terminal (← to return to agent view · ctrl+z to drop back to your shell). The session keeps running either way. Part of the session name works in place of the id. Put a name with spaces in quotes.
 
 ===== claude auth --help
 Usage: claude auth [options] [command]
@@ -376,7 +392,7 @@ Options:
 Commands:
   help [command]    display help for command
   login [options]   Sign in to your Anthropic account
-  logout            Log out from your Anthropic account
+  logout [options]  Log out from your Anthropic account
   status [options]  Show authentication status
 
 ===== claude auth login --help
@@ -471,8 +487,7 @@ Options:
 Usage: claude doctor [options]
 
 Check the health of your Claude Code installation. Reads settings files in the
-current directory without a trust prompt. For a full checkup that can also fix
-issues, run /doctor in a session.
+current directory without a trust prompt.
 
 Options:
   -h, --help  Display help for command
@@ -483,8 +498,10 @@ Usage: claude gateway [options]
 Run the enterprise auth/telemetry gateway
 
 Options:
-  --config <path>  Path to gateway YAML config
-  -h, --help       Display help for command
+  --check <checks...>  Run these checks (comma or space-separated) and exit
+                       without starting. Available: config
+  --config <path>      Path to gateway YAML config
+  -h, --help           Display help for command
 
 ===== claude import --help
 Usage: claude import [options] [source]
@@ -535,13 +552,19 @@ Commands:
                                         Unapproved .mcp.json servers are shown
                                         as ⏸ Pending approval and not connected
                                         to; approved servers are health-checked
-                                        unless disabled for this project.
+                                        unless disabled for this project. In a
+                                        folder you have not trusted, user,
+                                        plugin, and managed stdio servers are
+                                        not started and show Not checked.
   help [command]                        display help for command
-  list                                  List configured MCP servers. Unapproved
+  list [options]                        List configured MCP servers. Unapproved
                                         .mcp.json servers are shown as ⏸ Pending
                                         approval and not connected to; approved
                                         servers are health-checked unless
-                                        disabled for this project.
+                                        disabled for this project. In a folder
+                                        you have not trusted, user, plugin, and
+                                        managed stdio servers are not started
+                                        and show Not checked.
   login [options] <name>                Authenticate with an MCP server (HTTP,
                                         SSE, or claude.ai connector)
   logout <name>                         Clear stored OAuth credentials for an
@@ -570,6 +593,9 @@ Examples:
   # Add stdio server with subprocess flags:
   claude mcp add my-server -- my-command --some-flag arg1
 
+  # Add HTTP server as a claude.ai connector:
+  claude mcp add --web notion https://mcp.notion.com/mcp
+
 Options:
   --callback-port <port>       Fixed port for OAuth callback (for servers
                                requiring pre-registered redirect URIs)
@@ -584,6 +610,9 @@ Options:
                                (default: "local")
   -t, --transport <transport>  Transport type (stdio, sse, http). Defaults to
                                stdio.
+  --web                        Add the server to claude.ai as a connector, not
+                               to your Claude Code config (needs a claude.ai
+                               sign-in on a paid plan)
 
 ===== claude mcp add-from-claude-desktop --help
 Usage: claude mcp add-from-claude-desktop [options]
@@ -613,7 +642,8 @@ Usage: claude mcp get [options] <name>
 
 Get details about an MCP server. Unapproved .mcp.json servers are shown as ⏸
 Pending approval and not connected to; approved servers are health-checked
-unless disabled for this project.
+unless disabled for this project. In a folder you have not trusted, user,
+plugin, and managed stdio servers are not started and show Not checked.
 
 Options:
   -h, --help  Display help for command
@@ -623,7 +653,8 @@ Usage: claude mcp list [options]
 
 List configured MCP servers. Unapproved .mcp.json servers are shown as ⏸ Pending
 approval and not connected to; approved servers are health-checked unless
-disabled for this project.
+disabled for this project. In a folder you have not trusted, user, plugin, and
+managed stdio servers are not started and show Not checked.
 
 Options:
   -h, --help  Display help for command
@@ -765,7 +796,8 @@ Usage: claude plugin disable [options] [plugin]
 Disable an enabled plugin
 
 Options:
-  -a, --all            Disable all enabled plugins
+  -a, --all            Disable all enabled plugins, except built-ins that are on
+                       by default
   -h, --help           Display help for command
   --json               Print one machine-readable result line on stdout instead
                        of the human message (same exit codes)
@@ -1087,6 +1119,9 @@ Runs every *.test.ts and *.test.tsx under dir, each file in a child of this
 binary, in an environment like the one the mod's hooks run in. A test file
 imports its kit from 'claude-code/testing'. Exits 1 when a test fails.
 
+To test a folder whose name starts with a dash, put -- first, or ./ in front
+of it.
+
 ===== claude plugin uninstall --help
 Usage: claude plugin uninstall|remove [options] <plugin>
 
@@ -1231,6 +1266,7 @@ auto-mode-setup
 autocompact
 batch
 claude-api
+claude-approvals
 clear
 code-review
 color
@@ -1240,12 +1276,10 @@ context
 dataviz
 debug
 deep-research
-design
-design-consent
-design-revoke
 design-sync
 doctor
 effort
+eval-builder
 fast
 fewer-permission-prompts
 focus

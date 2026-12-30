@@ -26,5 +26,7 @@
 {/each}
 
 {#if settled && turn.status === "failed" && turn.error}
-  <div class="text-status-failed text-xs" data-testid="turn-error">{turn.error}</div>
+  <div class="text-status-failed text-xs break-words whitespace-pre-line" data-testid="turn-error">
+    {turn.error}
+  </div>
 {/if}

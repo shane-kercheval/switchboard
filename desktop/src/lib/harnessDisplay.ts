@@ -20,6 +20,14 @@ export const HARNESS_LABEL: Record<HarnessKind, string> = {
   antigravity: "Antigravity",
 };
 
+/// The CLI's own name, for a sentence about what the CLI does. The label above
+/// shortens Claude Code to Claude.
+export const HARNESS_PRODUCT_NAME: Record<HarnessKind, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+};
+
 /// The canonical harness list + iteration order, derived from a type-checked
 /// `Record<HarnessKind, …>` rather than hand-written. A new `HarnessKind`
 /// variant can't be silently omitted: it must be added to `HARNESS_LABEL`
@@ -100,6 +108,15 @@ export const SUPPORTS_EFFORT_SELECTION: Record<HarnessKind, boolean> = {
   claude_code: true,
   codex: true,
   antigravity: true,
+};
+
+/// Frontend mirror of whether `HarnessKind::default_compaction_limit()` gives a
+/// limit. False for Antigravity, whose CLI has no option for one. Same sync +
+/// exhaustiveness rationale as [`SUPPORTS_MODEL_SELECTION`].
+export const SUPPORTS_COMPACTION_LIMIT: Record<HarnessKind, boolean> = {
+  claude_code: true,
+  codex: true,
+  antigravity: false,
 };
 
 /// Whether a harness is auto-seeded as a default agent when a new project is

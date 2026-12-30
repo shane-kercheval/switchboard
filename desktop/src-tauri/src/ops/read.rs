@@ -10,8 +10,10 @@ use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use switchboard_core::{AgentId, AgentRecord, Project, ProjectId, SendId};
+use switchboard_harness::model_list::effective_compaction_limit;
 use switchboard_harness::{SystemMarker, Turn, TurnOutcome, TurnStatus, turn_answer_text};
 use switchboard_prompts::{PromptError, ProviderStatus};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -160,8 +162,9 @@ pub struct AgentListing {
     /// observation; another caller can occupy it before the next send).
     pub busy: bool,
     /// The agent's context fullness from its newest finished turn, or a newer
-    /// compaction, as the sidebar's bar shows it. `None` while unknown, when
-    /// that turn's figures are unusable, or when the harness reports no window.
+    /// compaction, against its model and compaction limit now. `None` while
+    /// unknown, when that turn's figures are unusable, or when the harness
+    /// reports no window.
     pub context: Option<ContextFigures>,
     /// The agent's session file is still being read for `context`; call again.
     pub context_pending: bool,
@@ -170,6 +173,38 @@ pub struct AgentListing {
     /// output since the app started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<AgentActivity>,
+}
+
+/// `record` as a reply shows it: `compaction_limit` is the setting in effect,
+/// so a saved size the agent's model cannot take reads `auto`. For replies
+/// only: saving this record would lose the size.
+pub(crate) fn as_reported(mut record: AgentRecord) -> AgentRecord {
+    record.compaction_limit = effective_compaction_limit(
+        record.harness,
+        record.model.as_deref(),
+        record.compaction_limit.as_deref(),
+    )
+    .map(str::to_owned);
+    record
+}
+
+/// Start or join a read of the agent's session file that records its context.
+/// The receiver turns `true` when the read has finished.
+pub(crate) fn start_context_read(
+    state: &AppState,
+    project_id: ProjectId,
+    agent: &AgentRecord,
+    home_dir: &Path,
+) -> Result<watch::Receiver<bool>, AppError> {
+    let project = project_readonly(state, project_id)?;
+    let agent_id = agent.id;
+    let agent = agent.clone();
+    let home_dir = home_dir.to_path_buf();
+    Ok(state.context.ensure_reading(agent_id, async move {
+        tokio::task::spawn_blocking(move || load_agent_transcript(&project, &agent, &home_dir))
+            .await
+            .map_err(|e| AppError::Internal(format!("transcript load task failed: {e}")))?
+    }))
 }
 
 /// The project's roster with each agent's model, effort, quick choices,
@@ -191,14 +226,7 @@ pub async fn list_agents(
         if state.context.lookup(record.id) != ContextState::Unknown {
             continue;
         }
-        let project = project_readonly(state, project_id)?;
-        let agent = record.clone();
-        let home_dir = home_dir.to_path_buf();
-        reads.push(state.context.ensure_reading(record.id, async move {
-            tokio::task::spawn_blocking(move || load_agent_transcript(&project, &agent, &home_dir))
-                .await
-                .map_err(|e| AppError::Internal(format!("transcript load task failed: {e}")))?
-        }));
+        reads.push(start_context_read(state, project_id, record, home_dir)?);
     }
     if !reads.is_empty() {
         let finished = futures::future::join_all(reads.into_iter().map(|mut done| async move {
@@ -211,27 +239,35 @@ pub async fn list_agents(
             _ = tokio::time::timeout(CONTEXT_READ_WAIT, finished) => {}
         }
     }
-    let mut out = Vec::with_capacity(records.len());
-    for record in records {
+    let mut observed = HashMap::with_capacity(records.len());
+    for record in &records {
         let accepts = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(AppError::Interrupted),
             accepts = state.dispatcher.accepts_now(record.id) => accepts,
         };
-        let busy = !accepts;
-        let (context, context_pending) = match state.context.lookup(record.id) {
-            ContextState::Known(figures) => (figures, false),
-            ContextState::Unknown => (None, true),
-        };
-        out.push(AgentListing {
-            activity: state.ledger.activity(record.id),
-            record,
-            busy,
-            context,
-            context_pending,
-        });
+        observed.insert(record.id, (!accepts, state.ledger.activity(record.id)));
     }
-    Ok(out)
+    // Read again, because an agent's model or limit can change during the waits
+    // above. An agent created during them is left to the next listing.
+    let records = list_project_agents_readonly_impl(state, project_id)?;
+    Ok(records
+        .into_iter()
+        .filter_map(|record| {
+            let (busy, activity) = observed.remove(&record.id)?;
+            let (context, context_pending) = match state.context.lookup(record.id) {
+                ContextState::Known(reading) => (reading.and_then(|r| r.figures(&record)), false),
+                ContextState::Unknown => (None, true),
+            };
+            Some(AgentListing {
+                record: as_reported(record),
+                busy,
+                context,
+                context_pending,
+                activity,
+            })
+        })
+        .collect())
 }
 
 /// A project's conversation as an orchestrating agent reads it: what was sent,
@@ -722,14 +758,24 @@ pub(crate) struct CorrelatedTurn {
 
 /// The project's journal, read off the async workers: a blocking read cannot
 /// be interrupted by a wait's deadline, so it must not hold a worker thread.
+/// Fails as [`project_readonly`] does when the project was deleted after the
+/// caller looked it up, rather than reading as a project with no sends.
 pub(crate) async fn read_journal(
+    state: &AppState,
     project: &Project,
 ) -> Result<Vec<switchboard_core::JournalRecord>, AppError> {
+    crate::commands::wait_at_journal_read_seam(state).await;
     let path = project.journal_path();
-    tokio::task::spawn_blocking(move || switchboard_core::journal::read_records(&path))
-        .await
-        .map_err(|e| AppError::Internal(format!("journal read task failed: {e}")))?
-        .map_err(AppError::from)
+    let records =
+        tokio::task::spawn_blocking(move || switchboard_core::journal::read_records(&path))
+            .await
+            .map_err(|e| AppError::Internal(format!("journal read task failed: {e}")))??;
+    if records.is_empty() {
+        // A missing journal reads as empty, and a deletion takes the project
+        // off the index before it removes the journal.
+        project_readonly(state, project.id)?;
+    }
+    Ok(records)
 }
 
 /// Read one agent's transcript and correlate its turns to its journaled
@@ -789,7 +835,7 @@ async fn correlate_agent(
     home_dir: &Path,
 ) -> Result<(AgentJournalView, Vec<CorrelatedTurn>), AppError> {
     let project = project_readonly(state, project_id)?;
-    let records = read_journal(&project).await?;
+    let records = read_journal(state, &project).await?;
     let view = AgentJournalView::from_records(&records, agent.id);
     let turns = correlate_turns(&project, agent, &view, home_dir, &state.context).await?;
     Ok((view, turns))
@@ -870,9 +916,9 @@ pub struct LatestReply {
 }
 
 /// The agent's context fullness after its newest finished turn, when known.
-pub(crate) fn known_context(state: &AppState, agent_id: AgentId) -> Option<ContextFigures> {
-    match state.context.lookup(agent_id) {
-        ContextState::Known(figures) => figures,
+pub(crate) fn known_context(state: &AppState, agent: &AgentRecord) -> Option<ContextFigures> {
+    match state.context.lookup(agent.id) {
+        ContextState::Known(reading) => reading?.figures(agent),
         ContextState::Unknown => None,
     }
 }
@@ -908,7 +954,11 @@ pub async fn read_latest_reply(
     let open_before = state.ledger.open_turn(agent_id);
     let mut output =
         latest_reply_alone(state, project_id, agent_id, open_before.flatten(), home_dir).await?;
-    output.context = known_context(state, agent_id);
+    // Read here, because the agent's model or limit can change while its
+    // transcript is read.
+    output.context = agent_in_project(state, project_id, agent_id)
+        .ok()
+        .and_then(|agent| known_context(state, &agent));
     output.newer_turn_running |=
         open_before.is_some() || state.ledger.has_unfinished_send_to(agent_id);
     Ok(output)
@@ -940,7 +990,7 @@ async fn latest_reply_alone(
         });
     }
     let project = project_readonly(state, project_id)?;
-    let records = read_journal(&project).await?;
+    let records = read_journal(state, &project).await?;
     // The view pairs the transcript's turns with every send, the running one
     // included. The outcome check reads the sends without it, so a turn
     // cancelled or failed just before it is reported as such, not read from

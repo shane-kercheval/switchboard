@@ -78,6 +78,7 @@
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: null,
   });
   let defaultsInitialized = $state<boolean>(false);
 
@@ -244,10 +245,9 @@
   - **Embedded** (`onCancel` provided): bare form fields. The modal
     wrapper supplies its own title and centering via `Dialog`.
 
-  The form-field block (mode toggle → harness → name → optional UUID →
-  error → action row) is identical across both layouts.
+  The fields and the action row are identical across both layouts.
 -->
-{#snippet formBody()}
+{#snippet formFields()}
   <div class={cn(SEGMENTED_CONTAINER_CLASS, "flex")} role="tablist" data-testid="mode-toggle">
     <button
       type="button"
@@ -375,7 +375,7 @@
       oninput={() => (nameTouched = true)}
       onkeydown={submitOnEnter}
     />
-    {#if nameError}
+    {#if nameError && !onCancel}
       <span
         id="agent-name-error"
         class="text-status-failed block text-xs"
@@ -410,12 +410,25 @@
       {/if}
     </label>
   {/if}
+{/snippet}
 
+{#snippet formActions()}
   {#if error}
     <p class="text-status-failed text-xs" data-testid="error">{error}</p>
   {/if}
-  <div class="flex justify-end gap-2">
+  <div class="flex items-center justify-end gap-2">
     {#if onCancel}
+      <!-- Here and not under the field, which can be scrolled out of sight while
+           the message is why the button beside it is disabled. -->
+      {#if nameError}
+        <p
+          id="agent-name-error"
+          class="text-status-failed min-w-0 flex-1 text-xs [overflow-wrap:anywhere]"
+          data-testid="agent-name-error"
+        >
+          {nameError}
+        </p>
+      {/if}
       <Button
         variant="secondary"
         size="sm"
@@ -444,19 +457,32 @@
 {/snippet}
 
 {#if onCancel}
-  <!-- Embedded: bare form, modal supplies its own title/centering. -->
-  <div class="space-y-3.5" data-testid="create-agent-form-embedded">
-    {@render formBody()}
+  <!-- Embedded: modal supplies its own title/centering. The fields scroll and
+       the actions stay in view below them, with a failed create's error. The
+       height is the most `Dialog` allows its body, its cap less its title bar,
+       so the body never scrolls as well; the margin undoes its padding. -->
+  <div
+    class="-m-4 flex max-h-[calc(100dvh-5.5rem)] flex-col"
+    data-testid="create-agent-form-embedded"
+  >
+    <div class="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4" data-testid="create-agent-fields">
+      {@render formFields()}
+    </div>
+    <div class="border-border/80 shrink-0 space-y-3 border-t px-4 py-3">
+      {@render formActions()}
+    </div>
   </div>
 {:else}
-  <!-- Standalone: page-fill centered card + heading. -->
-  <div class="flex h-full flex-col items-center justify-center gap-6 p-8">
+  <!-- Standalone: page-fill centered card + heading. It grows with the form,
+       because centering a form taller than its box puts the top out of reach. -->
+  <div class="flex min-h-full shrink-0 flex-col items-center justify-center gap-6 p-8">
     <div class="border-border bg-raised w-full max-w-lg space-y-4 rounded-md border p-5">
       <div class="space-y-1">
         <h2 class="text-fg text-lg font-semibold">Create an agent</h2>
         <p class="text-muted text-sm">Agents live inside the active project.</p>
       </div>
-      {@render formBody()}
+      {@render formFields()}
+      {@render formActions()}
     </div>
   </div>
 {/if}

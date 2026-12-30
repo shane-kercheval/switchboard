@@ -34,6 +34,7 @@ fn fake_agent() -> AgentRecord {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -193,6 +194,32 @@ async fn failed_turn_fixture_yields_harness_error() {
         ),
         "expected TurnEnd(Failed(HarnessError))"
     );
+}
+
+/// Claude refuses to resume another account's session with a `result` that has no
+/// `result` text and exit 1, and prints the same reason on stderr. The turn shows
+/// that reason once. Recorded @ 2.1.358 with the account details replaced.
+#[tokio::test]
+async fn a_refused_resume_shows_claudes_own_reason() {
+    let agent = fake_agent();
+    let events = collect_events(&adapter(), &agent, &fixture("resume-refused")).await;
+
+    let outcomes: Vec<&TurnOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::TurnEnd { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    let [TurnOutcome::Failed { kind, message }] = outcomes.as_slice() else {
+        panic!("expected one failed terminal, got {outcomes:?}");
+    };
+    assert_eq!(*kind, FailureKind::HarnessError);
+    assert!(
+        message.starts_with("Failed to resume session: This session wasn't opened."),
+        "{message}"
+    );
+    assert_eq!(message.matches("It belongs to another account").count(), 1);
 }
 
 #[tokio::test]
@@ -999,6 +1026,49 @@ async fn dispatch_seeded(
         .await;
     let child_home = std::fs::read_to_string(&home_report).expect("child reported HOME");
     (terminal_usage(&events), child_home.trim().to_owned())
+}
+
+/// No stream event of a real turn reports the limit, so this is what shows a
+/// turn's process receives it.
+#[tokio::test]
+async fn a_turn_hands_the_process_its_compaction_limit() {
+    let scratch = tempfile::TempDir::new().unwrap();
+    let argv_path = scratch.path().join("argv");
+    let fixture_path = scratch.path().join("turn.jsonl");
+    let recorded = std::fs::read_to_string(fixture("text-only")).unwrap();
+    std::fs::write(
+        &fixture_path,
+        format!("// argv_to:{}\n{recorded}", argv_path.display()),
+    )
+    .unwrap();
+    let agent = AgentRecord {
+        model: Some("opus".to_owned()),
+        compaction_limit: Some("500k".to_owned()),
+        ..fake_agent()
+    };
+
+    let events: Vec<AdapterEvent> = adapter()
+        .with_home_dir(scratch.path())
+        .dispatch(
+            &agent,
+            scratch.path(),
+            fixture_path.to_str().unwrap(),
+            Uuid::now_v7(),
+            DispatchOptions::default(),
+        )
+        .await
+        .expect("dispatch should succeed")
+        .collect()
+        .await;
+
+    assert!(!events.is_empty());
+    let argv = std::fs::read_to_string(&argv_path).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--autocompact", "500000"]),
+        "{argv:?}"
+    );
 }
 
 #[tokio::test]

@@ -278,8 +278,9 @@
           </span>
         {/if}
         {#if state === "failed" && reason}
-          <span class="text-status-failed text-xs" data-testid={`workflow-step-reason-${i}`}
-            >{reason}</span
+          <span
+            class="text-status-failed text-xs break-words whitespace-pre-line"
+            data-testid={`workflow-step-reason-${i}`}>{reason}</span
           >
         {/if}
       </span>

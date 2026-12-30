@@ -35,8 +35,9 @@
 //! send is *accepted*, not necessarily started). The `turn_id` is delivered on
 //! the `TurnStart` event, which carries the originating `message_id` for
 //! correlation. A send that fails before any turn starts surfaces as
-//! `MessageFailed`. `AgentIdle` fires only when the actor parks with an empty
-//! backlog (genuine idle) — never between chained queued turns.
+//! `MessageFailed`. The dispatcher emits `AgentIdle` when the actor parks with
+//! an empty backlog. It emits no idle event between queued turns, when answering
+//! a query while idle, or when shutting the actor down.
 //!
 //! **Two kinds of work, one actor.** Besides sends, an agent can be asked to
 //! **compact its own conversation** ([`Dispatcher::compact_agent`]). A compaction
@@ -311,13 +312,16 @@ pub enum TurnKind {
     ContextReport,
 }
 
-/// The model/effort-dependent part of an agent record captured for one send.
-/// Ephemeral by design: it rides only in the in-memory queue; durable history
-/// records the harness-reported model/effort on the resulting turn.
+/// The part of an agent record captured for one send. Ephemeral by design: it
+/// rides only in the in-memory queue; durable history records the
+/// harness-reported model/effort on the resulting turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectionSnapshot {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The saved setting. The adapter works out the one in effect from it and
+    /// the model above when the turn starts.
+    pub compaction_limit: Option<String>,
 }
 
 /// Delivered once, when an awaited send's turn reaches a terminal state, over
@@ -730,7 +734,9 @@ impl Drop for Closing {
                 runtime.spawn(finish);
             }
             // No runtime means nothing can send to the agent either.
-            Err(_) => finish_closing(&self.agents, agent_id),
+            Err(_) => {
+                finish_closing(&self.agents, agent_id);
+            }
         }
     }
 }
@@ -746,18 +752,20 @@ enum RemovalClaim {
 }
 
 /// Settle a `Closing` slot once its actor has stopped: cleared, so a later
-/// send starts a fresh actor, or `Removed` when a removal deleted the agent
-/// meanwhile. Any other state is left alone.
-fn finish_closing(agents: &Mutex<HashMap<AgentId, AgentSlot>>, agent_id: AgentId) {
+/// send starts a fresh actor, or `Removed` if a removal marked the slot during
+/// shutdown. Return whether the slot was cleared for reuse.
+fn finish_closing(agents: &Mutex<HashMap<AgentId, AgentSlot>>, agent_id: AgentId) -> bool {
     let mut agents = lock(agents);
     match agents.get(&agent_id) {
         Some(AgentSlot::Closing { removed: true, .. }) => {
             agents.insert(agent_id, AgentSlot::Removed);
+            false
         }
         Some(AgentSlot::Closing { removed: false, .. }) => {
             agents.remove(&agent_id);
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1976,19 +1984,18 @@ impl Dispatcher {
     /// the slot only after the reply lets a *later* send (e.g. project re-open)
     /// create a new actor normally.
     ///
+    /// Returns `true` if this call stopped an actor and cleared its slot for reuse.
+    ///
     /// Cancel-safe: dropped before the actor stops, the slot is still cleared
     /// once it has (see [`Closing`]).
-    pub async fn shutdown_agent(&self, agent_id: AgentId, source: CancelSource) {
+    pub async fn shutdown_agent(&self, agent_id: AgentId, source: CancelSource) -> bool {
         // No actor, or already `Closing` (a concurrent shutdown owns the drain
         // and the clearing) or `Removed` — nothing for this call to do.
         let Some(mut closing) = self.begin_close(agent_id, source) else {
-            return;
+            return false;
         };
         closing.stopped().await;
-        // Actor has stopped — drop the `Closing` slot so the agent can be
-        // re-created by a later send (or mark it removed, if a removal deleted
-        // it meanwhile).
-        finish_closing(&self.agents, agent_id);
+        finish_closing(&self.agents, agent_id)
     }
 
     /// Remove `agent_id` for good: shut its actor down as
@@ -2150,9 +2157,29 @@ impl Default for Dispatcher {
     }
 }
 
+impl Command {
+    /// Whether the command only reads the actor's state.
+    fn is_query(&self) -> bool {
+        match self {
+            Self::WaitForCurrentTurn { .. }
+            | Self::PeekCurrentTurn { .. }
+            | Self::PeekWorkPending { .. }
+            | Self::PeekSendPending { .. }
+            | Self::PeekAcceptsNow { .. } => true,
+            Self::Enqueue { .. }
+            | Self::Remove { .. }
+            | Self::Cancel(_)
+            | Self::CancelSend { .. }
+            | Self::CancelAgent { .. }
+            | Self::Shutdown { .. } => false,
+        }
+    }
+}
+
 /// One agent's actor: the sole owner of its backlog, running-turn cancel state,
 /// and dispatch-context builder. Parks on `recv` when idle; drains its backlog
-/// one turn at a time; emits `AgentIdle` only when the backlog empties.
+/// one turn at a time; emits `AgentIdle` when the backlog empties, unless all
+/// it handled since parking were queries.
 async fn agent_actor(
     agent_id: AgentId,
     factory: Arc<dyn DispatchContextFactory>,
@@ -2166,6 +2193,9 @@ async fn agent_actor(
         let Some(cmd) = commands.recv().await else {
             break 'main;
         };
+        // A query changes nothing, so answering one must not announce idle:
+        // a listener that queries on `AgentIdle` would otherwise never stop.
+        let mut announce_idle = !cmd.is_query();
         if let IdleAfter::Shutdown(reply) =
             apply_idle_command(cmd, agent_id, &mut backlog, idle_emitter.as_ref(), &channel)
         {
@@ -2188,6 +2218,7 @@ async fn agent_actor(
             loop {
                 match commands.try_recv() {
                     Ok(cmd) => {
+                        announce_idle |= !cmd.is_query();
                         if let IdleAfter::Shutdown(reply) = apply_between_turns_command(
                             cmd,
                             agent_id,
@@ -2241,12 +2272,14 @@ async fn agent_actor(
                 }
             }
         }
-        emit_event(
-            idle_emitter.as_ref(),
-            &channel,
-            &NormalizedEvent::AgentIdle { agent_id },
-            agent_id,
-        );
+        if announce_idle {
+            emit_event(
+                idle_emitter.as_ref(),
+                &channel,
+                &NormalizedEvent::AgentIdle { agent_id },
+                agent_id,
+            );
+        }
     }
 }
 
@@ -2419,6 +2452,10 @@ async fn run_turn(
     if let Some(selection) = &item.selection {
         context.agent.model.clone_from(&selection.model);
         context.agent.effort.clone_from(&selection.effort);
+        context
+            .agent
+            .compaction_limit
+            .clone_from(&selection.compaction_limit);
     }
     let DispatchContext {
         adapter,

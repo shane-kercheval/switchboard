@@ -472,9 +472,9 @@ async fn tool_list_is_the_catalog_and_declares_the_result_size(lifecycle: Lifecy
     assert_eq!(
         selection.input_schema["required"],
         json!(["project_id", "agent_id"]),
-        "model and effort can be left out"
+        "model, effort and compaction limit can be left out"
     );
-    for axis in ["model", "effort"] {
+    for axis in ["model", "effort", "compaction_limit"] {
         let property = &selection.input_schema["properties"][axis];
         assert!(
             property.is_object() && property.get("default").is_none(),
@@ -506,10 +506,108 @@ async fn tool_list_is_the_catalog_and_declares_the_result_size(lifecycle: Lifecy
     for name in ["create_agent", "set_agent_model_and_effort"] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         assert_selection_tool_documentation(tool);
+        assert_compaction_limit_documentation(tool);
     }
 
     client.cancel().await.unwrap();
     listener.stop().await;
+}
+
+fn assert_compaction_limit_documentation(metadata: &rmcp::model::Tool) {
+    let tool: &str = metadata.name.as_ref();
+    let description = metadata.description.as_deref().unwrap();
+    let limit = metadata.input_schema["properties"]["compaction_limit"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        limit.contains("near which the harness replaces older messages with a summary"),
+        "{tool}: {limit}"
+    );
+    for (harness, values) in [
+        ("claude_code", "auto, 300k, 400k, 500k, 1m."),
+        ("codex", "auto, 475k, 828k."),
+        ("antigravity", "no compaction limit."),
+    ] {
+        assert!(
+            description.contains(&format!("- {harness}: {values}")),
+            "{tool} should list {harness}'s limits"
+        );
+    }
+    // An omitted limit takes the value in Settings on a create and is kept on a
+    // change, so neither line may call its value a default.
+    for (prefix, harness) in [
+        ("- claude_code: auto", HarnessKind::ClaudeCode),
+        ("- codex: auto", HarnessKind::Codex),
+    ] {
+        let line = line_after(description, prefix, tool);
+        let value = harness.default_compaction_limit().unwrap();
+        assert!(
+            line.contains(&format!("Settings hold {value} unless changed."))
+                && !line.contains("default"),
+            "{tool}: {line}"
+        );
+        assert_auto_sizes(line, model_list::for_harness(harness).unwrap(), tool);
+    }
+}
+
+/// Reads the sizes out of a harness's line, such as "200k on a, b, which take
+/// only auto, and 400k on every other known model.", and checks what it says of
+/// each model in the table.
+fn assert_auto_sizes(line: &str, list: &model_list::ModelList, tool: &str) {
+    const REST: &str = "every other known model";
+    let (_, sizes) = line.split_once(": ").unwrap();
+    let end = sizes.find(REST).unwrap() + REST.len();
+    let after = &sizes[end..];
+    let groups: Vec<(u32, Vec<&str>, bool)> = sizes[..end]
+        .split(", and ")
+        .map(|group| {
+            let (size, models) = group.split_once(" on ").unwrap();
+            let thousands: u32 = size.strip_suffix('k').expect(line).parse().unwrap();
+            let named = models.trim_end_matches(", which take only auto");
+            (
+                thousands * 1000,
+                named.split(", ").collect(),
+                named != models,
+            )
+        })
+        .collect();
+    assert!(after.starts_with('.'), "{tool}: {line}");
+    for model in list.callable_models() {
+        let id = model.value.as_str();
+        let (size, _, only_auto) = groups
+            .iter()
+            .find(|(_, models, _)| models.contains(&id))
+            .or(groups.last())
+            .unwrap();
+        let tokens = list.auto_compaction_limit(Some(id)).unwrap();
+        assert!(
+            size.abs_diff(tokens) <= 500,
+            "{tool} gives {id} {size}, and the table {tokens}: {line}"
+        );
+        assert_eq!(
+            *only_auto,
+            list.fitting_compaction_limits(Some(id)).next().is_none(),
+            "{tool} on whether {id} takes only auto: {line}"
+        );
+    }
+}
+
+#[test]
+fn one_auto_size_for_every_model_is_said_of_all_of_them() {
+    let list: model_list::ModelList = serde_json::from_value(json!({
+        "models": [
+            { "value": "a", "label": "A", "context_window": 1_000_000, "auto_compaction_limit": 400_000 },
+            { "value": "b", "label": "B", "context_window": 1_000_000, "auto_compaction_limit": 400_000 },
+        ],
+        "efforts": [],
+        "compaction_limits": [{ "value": "500k", "label": "500K", "tokens": 500_000 }],
+        "left_out": [],
+    }))
+    .unwrap();
+    assert_eq!(
+        super::tools::auto_sizes_text(&list),
+        "400k on all known models"
+    );
 }
 
 fn assert_selection_tool_documentation(metadata: &rmcp::model::Tool) {
@@ -542,9 +640,9 @@ fn assert_selection_tool_documentation(metadata: &rmcp::model::Tool) {
                 .collect::<Vec<_>>(),
             "low, medium, high, xhigh, max",
             &[
-                "claude-sonnet-4-6 does not support xhigh.",
-                "claude-opus-4-6 does not support xhigh.",
-                "claude-haiku-4-5-20251001 takes no effort.",
+                ("Not xhigh on ", "claude-sonnet-4-6"),
+                ("Not xhigh on ", "claude-opus-4-6"),
+                ("No effort level on ", "claude-haiku-4-5-20251001"),
             ][..],
         ),
         (
@@ -556,8 +654,8 @@ fn assert_selection_tool_documentation(metadata: &rmcp::model::Tool) {
                 .collect(),
             "low, medium, high, xhigh, max, ultra, persistent",
             &[
-                "gpt-6-luna does not support ultra or persistent.",
-                "gpt-6.2-sol does not support persistent.",
+                ("Not ultra or persistent on ", "gpt-6-luna"),
+                ("Not persistent on ", "gpt-6.2-sol"),
             ][..],
         ),
         (
@@ -569,9 +667,9 @@ fn assert_selection_tool_documentation(metadata: &rmcp::model::Tool) {
                 .collect(),
             "low, medium, high, xhigh",
             &[
-                "gemini-4-carbon does not support xhigh.",
-                "claude-opus-5-5 does not support xhigh.",
-                "gemini-pro-orchestrator takes no effort.",
+                ("Not xhigh on ", "gemini-4-carbon"),
+                ("Not xhigh on ", "claude-opus-5-5"),
+                ("No effort level on ", "gemini-pro-orchestrator"),
             ][..],
         ),
     ] {
@@ -583,10 +681,16 @@ fn assert_selection_tool_documentation(metadata: &rmcp::model::Tool) {
                     "{tool}: {harness} should list the offered models and provider levels: {line}"
                 )
             });
-        for exception in exceptions {
+        for (what, id) in exceptions {
+            let ids = body
+                .split(". ")
+                .find_map(|sentence| sentence.trim().strip_prefix(what))
+                .unwrap_or_else(|| panic!("{tool}: {harness} has no {what:?} sentence: {body}"));
             assert!(
-                body.contains(exception),
-                "{tool}: {harness} should include {exception}"
+                ids.trim_end_matches('.')
+                    .split(", ")
+                    .any(|listed| listed == *id),
+                "{tool}: {harness} should list {id} after {what:?}: {ids}"
             );
         }
     }
@@ -2239,7 +2343,7 @@ fn assert_saved_selection(
         .into_iter()
         .find(|a| a.id == record.id)
         .unwrap();
-    assert_eq!(record, saved);
+    assert_eq!(record, crate::ops::read::as_reported(saved.clone()));
     assert_eq!(env.state.agents_by_id.lock().unwrap()[&record.id], saved);
     record
 }
@@ -2360,6 +2464,126 @@ async fn mcp_selection_rejects_explicit_incompatible_effort_without_writing() {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[&original.id], original);
         assert!(env.sync.roster_changed.lock().unwrap().is_empty());
+    }
+}
+
+/// `null` takes Settings' limit on a create and clears the limit on a change,
+/// and only the arguments a client sends can tell the two apart from a field it
+/// left out.
+#[tokio::test]
+async fn the_compaction_limit_tells_null_blank_and_omitted_apart_in_both_tools() {
+    let mut env = TestEnv::new();
+    let project = selection_project(&mut env);
+    env.state
+        .preferences
+        .lock()
+        .unwrap()
+        .agent_defaults
+        .get_mut(&HarnessKind::ClaudeCode)
+        .unwrap()
+        .default_compaction_limit = Some("500k".to_owned());
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let mut id = 2;
+    let mut agent = Value::Null;
+    for (value, expected) in [
+        (None, "500k"),
+        (Some(Value::Null), "500k"),
+        (Some(json!("")), "auto"),
+        (Some(json!("300k")), "300k"),
+    ] {
+        let mut args = json!({"project_id": project.id, "name": format!("a{id}"), "harness": "claude_code", "model": "sonnet"});
+        if let Some(value) = &value {
+            args["compaction_limit"] = value.clone();
+        }
+        let (is_error, body) = call_in_process(&router, &session, id, "create_agent", &args).await;
+        assert!(!is_error, "{body}");
+        assert_eq!(body["result"]["compaction_limit"], expected, "{value:?}");
+        agent = body["result"]["id"].clone();
+        id += 1;
+    }
+    // The last agent holds 300k.
+    for (value, expected) in [
+        (None, "300k"),
+        (Some(json!("500k")), "500k"),
+        (Some(Value::Null), "auto"),
+        (Some(json!("1m")), "1m"),
+        (Some(json!(" ")), "auto"),
+    ] {
+        let mut args = json!({"project_id": project.id, "agent_id": agent, "effort": "high"});
+        if let Some(value) = &value {
+            args["compaction_limit"] = value.clone();
+        }
+        let (is_error, body) =
+            call_in_process(&router, &session, id, "set_agent_model_and_effort", &args).await;
+        assert!(!is_error, "{body}");
+        assert_eq!(body["result"]["compaction_limit"], expected, "{value:?}");
+        id += 1;
+    }
+}
+
+#[tokio::test]
+async fn a_change_answers_with_the_record_and_a_warning_only_when_there_is_one() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    env.state.context.note_live(
+        agent_id,
+        chrono::Utc::now(),
+        &crate::ops::test_support::turn_usage(320_000, Some(1_000_000)),
+    );
+    let (router, _shutdown) = in_process(&env);
+    let session = open_session(&router).await;
+    let mut id = 1;
+    let mut change = async |args: Value| {
+        id += 1;
+        let mut full = json!({ "project_id": project_id, "agent_id": agent_id });
+        full.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        call_in_process(&router, &session, id, "set_agent_model_and_effort", &full).await
+    };
+
+    let (_, roomy) = change(json!({ "model": "sonnet" })).await;
+    assert_eq!(roomy["result"]["compaction_limit"], "1m", "{roomy}");
+    assert!(roomy["result"].get("warning").is_none(), "{roomy}");
+
+    let (is_error, refused) = change(json!({ "compaction_limit": "300k" })).await;
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["code"], "invalid_argument", "{refused}");
+    assert_eq!(
+        refused["message"],
+        "Compaction limit 300k is 300,000 tokens, which is not larger than the conversation's \
+         current size of 320,000 tokens. The lowest limit that can be set now is 400k. Nothing \
+         changed."
+    );
+
+    let (_, warned) = change(json!({ "model": "claude-sonnet-4-6" })).await;
+    assert_eq!(warned["result"]["model"], "claude-sonnet-4-6", "{warned}");
+    assert_eq!(warned["result"]["compaction_limit"], "auto", "{warned}");
+    assert_eq!(
+        warned["result"]["warning"],
+        "The conversation is 320,000 tokens and the compaction limit on claude-sonnet-4-6 is \
+         200,000, so Claude Code may replace older messages with a summary on the next message."
+    );
+}
+
+#[test]
+fn list_agents_explains_the_limit_and_the_share_of_it_in_use() {
+    let tool = super::tools::catalog()
+        .into_iter()
+        .find(|tool| tool.name == "list_agents")
+        .unwrap();
+    let description = tool.description.as_deref().unwrap();
+    for part in [
+        "{used_tokens, window_tokens, window_fraction, compaction_limit_tokens, \
+         compaction_limit_fraction}",
+        "compaction_limit is the setting in effect, auto while the agent's model cannot take its \
+         saved size",
+        "Each harness compacts a little before that share reaches 1, and above 1 the conversation \
+         is larger than the limit",
+    ] {
+        assert!(description.contains(part), "missing: {part}\n{description}");
     }
 }
 
@@ -3812,6 +4036,15 @@ async fn a_finished_reply_carries_the_agents_context() {
         .adapter
         .push(Script::reply("done").with_context(150_000, 200_000));
     let (project_id, coder) = (t.project_id, t.coder);
+    t.env.put_on_sonnet_auto(coder);
+    // Every field, so one that was renamed cannot stay beside its new name.
+    let context = json!({
+        "used_tokens": 150_000,
+        "window_tokens": 200_000,
+        "window_fraction": 0.75,
+        "compaction_limit_tokens": 400_000,
+        "compaction_limit_fraction": 0.375,
+    });
     let sent = t
         .call(
             "send",
@@ -3825,9 +4058,10 @@ async fn a_finished_reply_carries_the_agents_context() {
         )
         .await;
     assert_eq!(done["result"]["done"], true);
-    let context = &done["result"]["recipients"][0]["context"];
-    assert_eq!(context["used_tokens"], 150_000, "{done}");
-    assert_eq!(context["window_tokens"], 200_000);
+    assert_eq!(
+        done["result"]["recipients"][0]["context"], context,
+        "{done}"
+    );
 
     let latest = t
         .call(
@@ -3835,14 +4069,72 @@ async fn a_finished_reply_carries_the_agents_context() {
             json!({ "project_id": project_id, "agent_id": coder }),
         )
         .await;
-    assert_eq!(latest["result"]["context"]["used_tokens"], 150_000);
+    assert_eq!(latest["result"]["context"], context);
     let idle = t
         .call(
             "wait_agent",
             json!({ "project_id": project_id, "agent_id": coder }),
         )
         .await;
-    assert_eq!(idle["result"]["output"]["context"]["used_tokens"], 150_000);
+    assert_eq!(idle["result"]["output"]["context"], context);
+    let agents = t
+        .call("list_agents", json!({ "project_id": project_id }))
+        .await;
+    let listed = agents["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| uuid(&agent["id"]) == coder)
+        .unwrap();
+    assert_eq!(listed["context"], context);
+}
+
+#[tokio::test]
+async fn a_conversation_over_its_limit_reports_a_share_above_1_and_one_with_no_window_reports_none()
+{
+    let mut t = Capped::start().await;
+    t.env.adapter.push(Script::reply("done"));
+    let (project_id, coder) = (t.project_id, t.coder);
+    t.env.put_on_sonnet_auto(coder);
+    let sent = t
+        .call(
+            "send",
+            json!({ "project_id": project_id, "recipients": [coder], "text": "go" }),
+        )
+        .await;
+    let wait = json!({ "project_id": project_id, "send_id": sent["result"]["send_id"], "timeout_seconds": 10 });
+    let latest = json!({ "project_id": project_id, "agent_id": coder });
+    assert_eq!(
+        t.call("wait_send", wait.clone()).await["result"]["done"],
+        true
+    );
+
+    let mut usage = crate::ops::test_support::turn_usage(450_000, Some(1_000_000));
+    t.env
+        .state
+        .context
+        .note_live(coder, chrono::Utc::now(), &usage);
+    let waited = t.call("wait_send", wait.clone()).await;
+    let read = t.call("read_latest_reply", latest.clone()).await;
+    for context in [
+        &waited["result"]["recipients"][0]["context"],
+        &read["result"]["context"],
+    ] {
+        assert_eq!(context["compaction_limit_fraction"], 1.125, "{context}");
+        assert_eq!(context["window_fraction"], 0.45, "{context}");
+    }
+
+    usage.context_window = None;
+    t.env
+        .state
+        .context
+        .note_live(coder, chrono::Utc::now(), &usage);
+    let waited = t.call("wait_send", wait).await;
+    let read = t.call("read_latest_reply", latest).await;
+    for carrier in [&waited["result"]["recipients"][0], &read["result"]] {
+        assert_eq!(carrier["status"], "completed", "{carrier}");
+        assert!(carrier.get("context").is_none(), "{carrier}");
+    }
 }
 
 const TWICE_WORKFLOW: &str = "name: twice

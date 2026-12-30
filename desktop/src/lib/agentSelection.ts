@@ -2,7 +2,9 @@
 /// JSON imports below. Model availability depends on the harness and account.
 
 import type { AgentSelection, AgentSelectionChanges, HarnessKind, Preferences } from "./types";
-import { HARNESS_DEFAULT_AGENT_NAME } from "./harnessDisplay";
+import { DEFAULT_COMPACTION_LIMIT, formatLimit, reachedCompactionLimit } from "./compactionLimit";
+import { HARNESS_DEFAULT_AGENT_NAME, HARNESS_PRODUCT_NAME } from "./harnessDisplay";
+import { formatTokens } from "./utils";
 import antigravityModels from "./antigravityModels.json";
 import claudeCodeModels from "./claudeCodeModels.json";
 import codexModels from "./codexModels.json";
@@ -197,12 +199,14 @@ export const DEFAULT_AGENT_SELECTIONS: Preferences["agent_defaults"] = {
     effort_choices: ["xhigh", "medium"],
     default_model: "opus",
     default_effort: "xhigh",
+    default_compaction_limit: DEFAULT_COMPACTION_LIMIT.claude_code,
   },
   codex: {
     model_choices: ["gpt-6.3-astra", "gpt-6.2-sol"],
     effort_choices: ["xhigh", "medium"],
     default_model: "gpt-6.2-sol",
     default_effort: "xhigh",
+    default_compaction_limit: DEFAULT_COMPACTION_LIMIT.codex,
   },
   // The window always stores an effort for a model with an effort axis (see
   // `effortIsRequired`), so the selected model must take the selected effort:
@@ -213,6 +217,7 @@ export const DEFAULT_AGENT_SELECTIONS: Preferences["agent_defaults"] = {
     effort_choices: ["xhigh", "medium"],
     default_model: "gemini-4-neon",
     default_effort: "xhigh",
+    default_compaction_limit: DEFAULT_COMPACTION_LIMIT.antigravity,
   },
 };
 
@@ -282,6 +287,18 @@ export function resolveModelChange(
   return { ok: true, selection: { ...selection, model, effort: effort ?? null } };
 }
 
+/// What a switch to `selection`'s model would do to a conversation of `size`
+/// tokens, or `null` when the limit there leaves room or is not known.
+export function modelSwitchNote(
+  harness: HarnessKind,
+  selection: Pick<AgentSelection, "model" | "compaction_limit">,
+  size: number | null,
+): string | null {
+  const limit = reachedCompactionLimit(harness, selection, size);
+  if (limit === null || size === null || selection.model === null) return null;
+  return `${HARNESS_PRODUCT_NAME[harness]} may replace older messages with a summary on the next message: the conversation is ${formatTokens(size)} tokens, and the limit on ${modelLabel(harness, selection.model)} is ${formatLimit(limit)}.`;
+}
+
 function sameChoices(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((value, i) => value === b[i]);
 }
@@ -302,6 +319,9 @@ export function selectionChanges(
   }
   if (!sameChoices(after.effort_choices, before.effort_choices)) {
     changes.effort_choices = after.effort_choices;
+  }
+  if (after.compaction_limit !== before.compaction_limit) {
+    changes.compaction_limit = after.compaction_limit;
   }
   return changes;
 }
@@ -330,6 +350,7 @@ export function selectionForNewAgent(
     effort: defaults.default_effort,
     model_choices: [...defaults.model_choices],
     effort_choices: [...defaults.effort_choices],
+    compaction_limit: defaults.default_compaction_limit,
   };
   if (selection.model === null) {
     return {

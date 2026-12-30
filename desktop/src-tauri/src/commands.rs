@@ -12,9 +12,9 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use switchboard_core::{
-    AgentId, AgentRecord, AgentSelection, Attachment, CoreError, Directory, HarnessKind,
-    MessagePin, Project, ProjectEntry, ProjectId, ProjectSummary, SelectionAxis, SendId,
-    SessionLocator, normalize_agent_selection,
+    AUTO_COMPACTION_LIMIT, AgentId, AgentRecord, AgentSelection, Attachment, CoreError, Directory,
+    HarnessKind, MessagePin, Project, ProjectEntry, ProjectId, ProjectSummary, SelectionAxis,
+    SendId, SessionLocator, normalize_agent_selection, normalize_selection,
 };
 use switchboard_dispatcher::{
     CancelOutcome, CompactOptions, CurrentTurnWait, DispatchContextFactory, Dispatcher,
@@ -26,9 +26,9 @@ use switchboard_harness::antigravity::account_usage::{
     read_usage_response,
 };
 use switchboard_harness::{
-    CancelSource, ForwardedBlock, HarnessAdapter, MessageId, TurnOutcome,
+    CancelSource, ForwardedBlock, HarnessAdapter, MessageId, NormalizedEvent, TurnOutcome,
     compose_forwarded_message, empty_sources_reason, is_forwardable_text,
-    latest_completed_agent_text, subprocess::PathSource,
+    latest_completed_agent_text, model_list, subprocess::PathSource,
 };
 use switchboard_prompts::PromptService;
 use tokio_util::sync::CancellationToken;
@@ -246,6 +246,28 @@ async fn wait_at_workflow_forwards_seam(state: &AppState) {
 #[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
 async fn wait_at_workflow_forwards_seam(_state: &AppState) {}
 
+/// Hold a journal read between its caller's lookup of the project and the file
+/// when a test asks. See [`crate::state::TestSeam::JournalRead`].
+#[cfg(test)]
+pub(crate) async fn wait_at_journal_read_seam(state: &AppState) {
+    wait_at_seam(test_seam(state, crate::state::TestSeam::JournalRead)).await;
+}
+
+#[cfg(not(test))]
+#[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
+pub(crate) async fn wait_at_journal_read_seam(_state: &AppState) {}
+
+/// Hold a wait between finding its work done and reading the reply when a test
+/// asks. See [`crate::state::TestSeam::WaitReply`].
+#[cfg(test)]
+pub(crate) async fn wait_at_wait_reply_seam(state: &AppState) {
+    wait_at_seam(test_seam(state, crate::state::TestSeam::WaitReply)).await;
+}
+
+#[cfg(not(test))]
+#[expect(clippy::unused_async, reason = "matches the cfg(test) signature")]
+pub(crate) async fn wait_at_wait_reply_seam(_state: &AppState) {}
+
 /// Hold a reading of a send the ledger does not hold at its dispatcher
 /// question when a test asks. See [`crate::state::TestSeam::WorkQuestion`].
 #[cfg(test)]
@@ -413,10 +435,16 @@ pub(crate) fn reject_if_generation_changed(
 /// delete opens between evicting routable state and rebuilding it — opening,
 /// creating, and dispatching. See [`AppState::maintenance`].
 fn reject_if_under_maintenance(state: &AppState, project_id: ProjectId) -> Result<(), AppError> {
-    if lock(&state.maintenance).contains(&project_id) {
+    if under_maintenance(state, project_id) {
         return Err(AppError::ProjectUnderMaintenance(project_id));
     }
     Ok(())
+}
+
+/// Whether a lifecycle operation holds `project_id` ([`MaintenanceGuard`]),
+/// which wakes the waits when it lets go.
+pub(crate) fn under_maintenance(state: &AppState, project_id: ProjectId) -> bool {
+    lock(&state.maintenance).contains(&project_id)
 }
 
 /// Owns one lifecycle operation's claim on a set of projects: their maintenance
@@ -436,6 +464,10 @@ fn reject_if_under_maintenance(state: &AppState, project_id: ProjectId) -> Resul
 /// [`Self::finish_restored`], [`Self::finish_discarded`], or `Drop` — which
 /// conservatively discards, releasing locks and clearing marks. An early `?`
 /// therefore leaves projects unloaded but *openable*, never wedged.
+///
+/// Every exit also wakes the waits: one on a project under maintenance parks
+/// until the mark clears, and a shutdown emits no further event for a turn that
+/// had already ended.
 struct MaintenanceGuard<'a> {
     state: &'a AppState,
     marked: HashSet<ProjectId>,
@@ -478,10 +510,17 @@ impl MaintenanceGuard<'_> {
         lock(&self.state.needs_session_meta).retain(|id| !dropped.contains(id));
     }
 
+    /// Callers have put the store and the routable state in their final shape:
+    /// a wait woken here reads them at once, and without `registry_write`,
+    /// which the caller may still hold.
     fn release(&mut self) {
         self.finished = true;
         let marked = &self.marked;
         lock(&self.state.maintenance).retain(|id| !marked.contains(id));
+        // After the marks: a wait that looks while one is set parks again.
+        for &project_id in marked {
+            self.state.ledger.wake_project(project_id);
+        }
     }
 }
 
@@ -770,11 +809,15 @@ pub async fn set_project_directory_impl(
     wait_at_maintenance_barrier(state).await;
     let agent_ids = guard.evicted_agents.clone();
     crate::workflow_commands::cancel_runs_for_projects(state, &[project_id]).await;
+    let mut stopped = Vec::new();
     for agent_id in agent_ids {
-        state
+        if state
             .dispatcher
             .shutdown_agent(agent_id, CancelSource::Shutdown)
-            .await;
+            .await
+        {
+            stopped.push(agent_id);
+        }
     }
 
     // Synchronous from here — no `.await` while `registry_write` is held.
@@ -786,6 +829,16 @@ pub async fn set_project_directory_impl(
     // The restore reads the index itself, so it rebuilds from whichever side of
     // the write actually landed — never from `new_path` as an assumption.
     guard.finish_restored(&[project_id]);
+    // Emit while holding registry_write so a fresh dispatch cannot publish its
+    // turn_start ahead of this idle event.
+    for agent_id in stopped {
+        if lookup_agent(state, agent_id).is_ok() {
+            state.emitter.emit(
+                &format!("agent:{agent_id}"),
+                serde_json::json!(NormalizedEvent::AgentIdle { agent_id }),
+            );
+        }
+    }
     write_result.map_err(AppError::from)
 }
 
@@ -2325,6 +2378,7 @@ pub async fn delete_project_impl(state: &AppState, project_id: ProjectId) -> Res
     // in. Marking it under maintenance closes both; the mark is cleared on every
     // exit below.
     let guard = begin_maintenance(state, &HashSet::from([project_id]))?;
+    wait_at_maintenance_barrier(state).await;
     let agent_ids = guard.evicted_agents.clone();
 
     // Cancel this project's workflow runs and let them settle to `cancelled`
@@ -2528,12 +2582,19 @@ pub fn create_agent_in_project_impl(
     selection: AgentSelection,
 ) -> Result<AgentRecord, AppError> {
     let _admission = crate::admission::reserve(state, project_id, None)?;
-    let selection = normalize_agent_selection(selection);
+    let selection = AgentSelection {
+        compaction_limit: normalize_selection(selection.compaction_limit),
+        ..selection
+    };
+    let selection = normalize_agent_selection(selection, harness);
     check_selection_supported(
         harness,
         selection.model.as_deref(),
         selection.effort.as_deref(),
     )?;
+    if let Some(name) = &selection.compaction_limit {
+        check_compaction_limit_name(harness, name)?;
+    }
     // Same TOCTOU protection as create_project_impl — register_agent has
     // an internal read-check-then-append window that two concurrent IPC
     // calls could race through.
@@ -3072,6 +3133,33 @@ fn check_selection_supported(
     Ok(())
 }
 
+/// Refuse a compaction limit that is not one of the harness's options. A size
+/// the agent's model is too small for is accepted: the agent is on `auto` while
+/// it is on that model ([`model_list::effective_compaction_limit`]). A limit on
+/// a harness without one is `core`'s to refuse.
+pub(crate) fn check_compaction_limit_name(
+    harness: HarnessKind,
+    name: &str,
+) -> Result<(), AppError> {
+    let Some(list) = model_list::for_harness(harness) else {
+        return Ok(());
+    };
+    if list.has_compaction_limit(name) {
+        return Ok(());
+    }
+    let sizes = list
+        .compaction_limits
+        .iter()
+        .map(|limit| limit.value.as_str());
+    let accepted: Vec<&str> = std::iter::once(AUTO_COMPACTION_LIMIT)
+        .chain(sizes)
+        .collect();
+    Err(AppError::InvalidArgument(format!(
+        "{name:?} is not a compaction limit for {harness}. Accepted values: {}.",
+        accepted.join(", ")
+    )))
+}
+
 /// Remove an agent: tear down its actor, then delete its registry record and
 /// Switchboard sidecars. Resolves the agent's *own* project from its id (never
 /// the active project), so it's free of the active-project coupling.
@@ -3109,7 +3197,9 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
     // before the irreversible shutdown so a non-existent agent fails fast —
     // nothing is torn down before we know the agent exists.
     let (project, _agent) = lookup_agent(state, agent_id)?;
-    state
+    #[cfg(test)]
+    wait_at_seam(test_seam(state, crate::state::TestSeam::AgentRemoval)).await;
+    let removed = state
         .dispatcher
         .remove_agent(agent_id, CancelSource::Shutdown, || {
             let _write = lock(&state.registry_write);
@@ -3145,7 +3235,13 @@ pub async fn remove_agent_impl(state: &AppState, agent_id: AgentId) -> Result<()
                 }
             }
         })
-        .await
+        .await;
+    // Even if the deletion failed: a shutdown emits no further event for a turn
+    // that had already ended. When another removal, a folder change or a project
+    // deletion owns the shutdown, the agent may still be stopping, and that
+    // operation wakes the waits again.
+    state.ledger.wake_agent(agent_id);
+    removed
 }
 
 /// What a removal's registry deletion did.
@@ -3292,7 +3388,7 @@ pub fn change_agent_selection_impl(
     agent_id: AgentId,
     changes: &crate::ops::change::SelectionChanges,
 ) -> Result<AgentRecord, AppError> {
-    update_agent_selection_impl(state, agent_id, |current| Ok(changes.apply(current)))
+    update_agent_selection_impl(state, agent_id, |current| changes.apply(current))
 }
 
 /// Rewrite a project's registry in `agent_ids` order — the roster's canonical
@@ -6027,9 +6123,7 @@ pub fn agent_session_info_impl(
     };
 
     let resume_command = resume_ref
-        .and_then(|r| {
-            switchboard_harness::interactive_resume_command(agent.harness, &r, &directory)
-        })
+        .and_then(|r| switchboard_harness::interactive_resume_command(&agent, &r, &directory))
         .map(|tokens| {
             let args = tokens
                 .iter()
@@ -12078,6 +12172,9 @@ mod tests {
         );
     }
 
+    /// The model, effort and compaction limit in effect a dispatch ran with.
+    type RecordedSelection = (Option<String>, Option<String>, Option<String>);
+
     /// Claude adapter for the forward↔queue tests. Records every dispatched
     /// prompt in dispatch order, and parks its `park_at`-th dispatch until `gate`
     /// fires — holding that turn deterministically in flight so a send queues
@@ -12092,8 +12189,6 @@ mod tests {
     /// exactly one agent may dispatch through it per test. A second dispatching
     /// Claude agent would interleave into the same counter and silently draw
     /// another agent's scripted turn.
-    type RecordedSelection = (Option<String>, Option<String>);
-
     struct GatedRecordingAdapter {
         prompts: Arc<Mutex<Vec<String>>>,
         selections: Option<Arc<Mutex<Vec<RecordedSelection>>>>,
@@ -12166,7 +12261,16 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             lock(&self.prompts).push(prompt.to_owned());
             if let Some(selections) = &self.selections {
-                lock(selections).push((agent.model.clone(), agent.effort.clone()));
+                lock(selections).push((
+                    agent.model.clone(),
+                    agent.effort.clone(),
+                    model_list::effective_compaction_limit(
+                        agent.harness,
+                        agent.model.as_deref(),
+                        agent.compaction_limit.as_deref(),
+                    )
+                    .map(str::to_owned),
+                ));
             }
             if let Some(chrome) = &self.chrome {
                 lock(chrome).push(options.chrome_integration);
@@ -17919,6 +18023,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 effort: Some("high".to_owned()),
                 model_choices: vec!["opus".to_owned()],
                 effort_choices: vec!["high".to_owned()],
+                compaction_limit: None,
             },
         )
         .unwrap();
@@ -17929,6 +18034,27 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         let stored = &reloaded.list_agents().unwrap()[0];
         assert_eq!(stored.model.as_deref(), Some("opus"));
         assert_eq!(stored.effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn create_agent_saves_the_limit_in_the_json_the_add_agent_form_sends() {
+        // Serde reads a missing `Option` as `None`, which then becomes the
+        // built-in default, so a mismatched field name would lose the picked
+        // limit without an error.
+        let (tmp, state, _) = fresh_state_with_mock();
+        register_test_directory(&state, tmp.path().to_str().unwrap());
+        let project = create_project_in_only_dir(&state, "alpha");
+        set_active_project_impl(&state, project.id).unwrap();
+        let selection: AgentSelection = serde_json::from_str(
+            r#"{"model":"sonnet","effort":"medium","model_choices":["sonnet","haiku"],"effort_choices":["medium","low"],"compaction_limit":"500k"}"#,
+        )
+        .unwrap();
+
+        create_agent_impl(&state, "a", HarnessKind::ClaudeCode, selection).unwrap();
+
+        let reloaded = lock(&state.projects).get(&project.id).cloned().unwrap();
+        let stored = &reloaded.list_agents().unwrap()[0];
+        assert_eq!(stored.compaction_limit.as_deref(), Some("500k"));
     }
 
     #[tokio::test]
@@ -17949,6 +18075,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 effort: Some(String::new()),
                 model_choices: vec![" ".to_owned()],
                 effort_choices: vec![String::new()],
+                compaction_limit: None,
             },
         )
         .unwrap();
@@ -17975,6 +18102,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
                 effort: Some("high".to_owned()),
                 model_choices: Vec::new(),
                 effort_choices: vec!["high".to_owned()],
+                compaction_limit: None,
             },
         )
         .unwrap_err();
@@ -17991,6 +18119,205 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
     }
 
     #[tokio::test]
+    async fn an_unknown_compaction_limit_is_refused_with_the_accepted_names() {
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, project_id) = project_with_agent(&state, &tmp);
+        let limited = |name: &str| AgentSelection {
+            compaction_limit: Some(name.to_owned()),
+            ..AgentSelection::default()
+        };
+
+        for (harness, name, accepted) in [
+            (
+                HarnessKind::ClaudeCode,
+                "475k",
+                "auto, 300k, 400k, 500k, 1m",
+            ),
+            (HarnessKind::Codex, "1m", "auto, 475k, 828k"),
+        ] {
+            let error = create_agent_impl(&state, "b", harness, limited(name)).unwrap_err();
+            assert!(
+                matches!(&error, AppError::InvalidArgument(message)
+                    if message.contains(name) && message.ends_with(&format!("{accepted}."))),
+                "{error}"
+            );
+        }
+        let error = change_agent_selection_impl(
+            &state,
+            agent.id,
+            &crate::ops::change::SelectionChanges {
+                compaction_limit: crate::ops::change::SelectionChange::set("700k"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, AppError::InvalidArgument(_)), "{error}");
+        assert_eq!(
+            list_agents_impl(&state, Some(project_id)).unwrap(),
+            [agent],
+            "nothing was created or changed"
+        );
+    }
+
+    fn limit_change(
+        value: crate::ops::change::SelectionChange,
+    ) -> crate::ops::change::SelectionChanges {
+        crate::ops::change::SelectionChanges {
+            compaction_limit: value,
+            ..Default::default()
+        }
+    }
+
+    /// The saved name is unknown to this version, as after a hand edit or a
+    /// newer version. Leaving it alone is allowed; asking for it is not.
+    #[tokio::test]
+    async fn restating_a_saved_unknown_limit_is_refused() {
+        use crate::ops::change::SelectionChange;
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, project_id) = project_with_agent(&state, &tmp);
+        let saved = set_agent_selection_impl(
+            &state,
+            agent.id,
+            AgentSelection {
+                compaction_limit: Some("700k".to_owned()),
+                ..AgentSelection::default()
+            },
+        )
+        .unwrap();
+
+        let error = change_agent_selection_impl(
+            &state,
+            agent.id,
+            &limit_change(SelectionChange::set("700k")),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, AppError::InvalidArgument(_)), "{error}");
+        assert_eq!(list_agents_impl(&state, Some(project_id)).unwrap(), [saved]);
+    }
+
+    #[tokio::test]
+    async fn a_reset_or_blank_limit_saves_auto_and_a_name_is_trimmed() {
+        use crate::ops::change::SelectionChange;
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, project_id) = project_with_agent(&state, &tmp);
+        assert_eq!(agent.compaction_limit.as_deref(), Some("1m"));
+        let project = lock(&state.projects).get(&project_id).cloned().unwrap();
+
+        for (change, saved) in [
+            (SelectionChange::set(" 500k "), "500k"),
+            (SelectionChange::reset(), "auto"),
+            (SelectionChange::set("300k"), "300k"),
+            (SelectionChange::set("  "), "auto"),
+        ] {
+            change_agent_selection_impl(&state, agent.id, &limit_change(change.clone())).unwrap();
+            assert_eq!(
+                project.list_agents().unwrap()[0]
+                    .compaction_limit
+                    .as_deref(),
+                Some(saved),
+                "{change:?}"
+            );
+        }
+
+        let created = create_agent_impl(
+            &state,
+            "b",
+            HarnessKind::ClaudeCode,
+            AgentSelection {
+                compaction_limit: Some(" 500k ".to_owned()),
+                ..AgentSelection::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.compaction_limit.as_deref(), Some("500k"));
+    }
+
+    #[tokio::test]
+    async fn a_limit_on_an_antigravity_agent_is_refused_and_a_reset_changes_nothing() {
+        use crate::ops::change::SelectionChange;
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (_, project_id) = project_with_agent(&state, &tmp);
+        let refused = |result: Result<AgentRecord, AppError>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(AppError::Core(CoreError::SelectionUnsupported {
+                        harness: HarnessKind::Antigravity,
+                        axis: SelectionAxis::CompactionLimit,
+                    }))
+                ),
+                "{result:?}"
+            );
+        };
+        refused(create_agent_impl(
+            &state,
+            "agy",
+            HarnessKind::Antigravity,
+            AgentSelection {
+                compaction_limit: Some("auto".to_owned()),
+                ..AgentSelection::default()
+            },
+        ));
+
+        let agent = create_agent_impl(
+            &state,
+            "agy",
+            HarnessKind::Antigravity,
+            AgentSelection::default(),
+        )
+        .unwrap();
+        refused(change_agent_selection_impl(
+            &state,
+            agent.id,
+            &limit_change(SelectionChange::set("1m")),
+        ));
+        for change in [SelectionChange::reset(), SelectionChange::set(" ")] {
+            assert_eq!(
+                change_agent_selection_impl(&state, agent.id, &limit_change(change)).unwrap(),
+                agent
+            );
+        }
+        assert!(
+            list_agents_impl(&state, Some(project_id))
+                .unwrap()
+                .contains(&agent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_change_keeps_a_saved_limit_the_model_or_the_table_does_not_take() {
+        let (tmp, state, _) = fresh_state_with_mock();
+        let (agent, _) = project_with_agent(&state, &tmp);
+        for saved in ["500k", "700k"] {
+            // Written past the name check, as a hand edit or a newer version would.
+            set_agent_selection_impl(
+                &state,
+                agent.id,
+                AgentSelection {
+                    model: Some("opus".to_owned()),
+                    compaction_limit: Some(saved.to_owned()),
+                    ..AgentSelection::default()
+                },
+            )
+            .unwrap();
+
+            let changed = change_agent_selection_impl(
+                &state,
+                agent.id,
+                &crate::ops::change::SelectionChanges {
+                    model: crate::ops::change::SelectionChange::set("claude-sonnet-4-6"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            assert_eq!(changed.model.as_deref(), Some("claude-sonnet-4-6"));
+            assert_eq!(changed.compaction_limit.as_deref(), Some(saved));
+        }
+    }
+
+    #[tokio::test]
     async fn selection_updates_refresh_the_registry_and_shared_cache() {
         let (tmp, state, _) = fresh_state_with_mock();
         let (agent, project_id) = project_with_agent(&state, &tmp);
@@ -17999,6 +18326,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             effort: Some("high".to_owned()),
             model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
             effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+            compaction_limit: None,
         };
         let updated = set_agent_selection_impl(&state, agent.id, selection).unwrap();
         assert_eq!(updated.model.as_deref(), Some("opus"));
@@ -18040,6 +18368,7 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             effort: Some("high".to_owned()),
             model_choices: vec!["opus".to_owned(), "sonnet".to_owned()],
             effort_choices: vec!["high".to_owned(), "medium".to_owned()],
+            compaction_limit: Some("500k".to_owned()),
         };
         set_agent_selection_impl(&state, agent.id, initial.clone()).unwrap();
 
@@ -18055,8 +18384,11 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             &state,
             agent.id,
             AgentSelection {
-                model: Some("sonnet".to_owned()),
+                // A 200K model, which no size fits, so its own send runs on `auto`
+                // while the send queued before it keeps 500k.
+                model: Some("claude-sonnet-4-6".to_owned()),
                 effort: Some("medium".to_owned()),
+                compaction_limit: Some("1m".to_owned()),
                 ..initial
             },
         )
@@ -18070,12 +18402,19 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
             emitter.wait_for_type("agent_idle", 1),
         )
         .await;
+        let recorded = |model: &str, effort: &str, limit: &str| {
+            (
+                Some(model.to_owned()),
+                Some(effort.to_owned()),
+                Some(limit.to_owned()),
+            )
+        };
         assert_eq!(
             *lock(&selections),
             vec![
-                (Some("opus".to_owned()), Some("high".to_owned())),
-                (Some("opus".to_owned()), Some("high".to_owned())),
-                (Some("sonnet".to_owned()), Some("medium".to_owned())),
+                recorded("opus", "high", "500k"),
+                recorded("opus", "high", "500k"),
+                recorded("claude-sonnet-4-6", "medium", "auto"),
             ]
         );
     }
@@ -18175,6 +18514,47 @@ printf '%s\n' '{"id":1,"result":{"rateLimitsByLimitId":{}}}'"#,
         let stored = &reloaded.list_agents().unwrap()[0];
         assert_eq!(stored.model, None);
         assert_eq!(stored.effort, None);
+    }
+
+    #[tokio::test]
+    async fn an_attached_session_takes_the_built_in_limit_not_the_settings_one() {
+        let (tmp_workdir, tmp_home, state, _) = fresh_state_with_active_project("alpha");
+        {
+            let mut preferences = lock(&state.preferences);
+            for (harness, other) in [
+                (HarnessKind::ClaudeCode, "500k"),
+                (HarnessKind::Codex, "828k"),
+            ] {
+                preferences
+                    .agent_defaults
+                    .get_mut(&harness)
+                    .unwrap()
+                    .default_compaction_limit = Some(other.to_owned());
+            }
+        }
+        let session_id = Uuid::now_v7();
+        stage_claude_session_file(tmp_home.path(), tmp_workdir.path(), &session_id);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+        stage_codex_session_file(tmp_home.path(), date, &session_id.to_string());
+
+        for (harness, limit) in [
+            (HarnessKind::ClaudeCode, "1m"),
+            (HarnessKind::Codex, "auto"),
+        ] {
+            let record = attach_agent_impl(
+                &state,
+                &format!("{harness:?}"),
+                harness,
+                &session_id.to_string(),
+                tmp_home.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                record.compaction_limit.as_deref(),
+                Some(limit),
+                "{harness:?}"
+            );
+        }
     }
 
     #[tokio::test]

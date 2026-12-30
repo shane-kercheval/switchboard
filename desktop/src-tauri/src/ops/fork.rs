@@ -56,7 +56,7 @@ use switchboard_core::{AgentId, AgentRecord, ProjectId, SendId, render_prompt_wi
 use switchboard_harness::check_prompt_size;
 
 use crate::commands::{
-    fork_agent_in_project, list_project_agents_readonly_impl, open_project_impl,
+    fork_agent_in_project, list_project_agents_readonly_impl, open_project_impl, under_maintenance,
 };
 use crate::error::AppError;
 use crate::state::{AppState, lock};
@@ -99,6 +99,15 @@ pub struct ForkReceipt {
     pub send: SendReceipt,
 }
 
+impl ForkReceipt {
+    fn new(fork: Option<AgentRecord>, send: SendReceipt) -> Self {
+        Self {
+            fork: fork.map(super::read::as_reported),
+            send,
+        }
+    }
+}
+
 /// The request as the retry key sees it.
 #[derive(Serialize)]
 struct Fingerprint<'a> {
@@ -137,13 +146,13 @@ pub async fn fork(
     let (send_id, existing) =
         match ledger.claim_fork(project_id, key.as_deref(), &hash, cancel.clone()) {
             ForkClaim::Fresh { send_id } => (send_id, None),
-            ForkClaim::Resume { send_id, fork } => (send_id, Some(fork)),
+            ForkClaim::Resume { send_id, fork } => (send_id, Some(*fork)),
             ForkClaim::Joined { send_id, result } => {
                 let send = await_joined(&budget, result, send_id).await?;
                 let fork = key
                     .as_deref()
                     .and_then(|key| ledger.fork_for_key(project_id, key));
-                return Ok(ForkReceipt { fork, send });
+                return Ok(ForkReceipt::new(fork, send));
             }
             ForkClaim::Mismatch => {
                 return Err(AppError::InvalidArgument(
@@ -212,12 +221,12 @@ async fn run(
     match result {
         Ok(send) => {
             tracing::info!(%project_id, %send_id, fork = ?fork.as_ref().map(|f| f.id), "fork dispatched");
-            Ok(ForkReceipt { fork, send })
+            Ok(ForkReceipt::new(fork, send))
         }
         // Cancelled while preparing: final under its key, as a send is,
         // whether or not the fork was created first.
         Err(_) if state.ledger.cancel_requested(send_id) => {
-            settle_cancelled(state, send_id).map(|send| ForkReceipt { fork, send })
+            settle_cancelled(state, send_id).map(|send| ForkReceipt::new(fork, send))
         }
         Err(error @ AppError::ProjectArchived { .. }) if fork.is_some() => {
             let error = Arc::new(error);
@@ -238,7 +247,7 @@ async fn run(
             let send = state.ledger.settle(send_id).ok_or_else(|| {
                 AppError::Internal("the fork's ledger entry vanished after its refusal".to_owned())
             })?;
-            Ok(ForkReceipt { fork, send })
+            Ok(ForkReceipt::new(fork, send))
         }
         Err(error) => {
             tracing::info!(%project_id, %send_id, code = error_code(&error), "fork refused");
@@ -259,15 +268,19 @@ async fn run(
 /// `wait_agent`. The questions to the agent run under the call's finishing
 /// allowance, as the send's busy check does: an agent preparing a turn
 /// answers none for seconds, and a stop must not leave the call hanging.
+///
+/// A source stopped under maintenance has no work left either, but no agent
+/// of its project can be looked up until that ends, so the fork waits it out.
 async fn await_source_released(
     state: &AppState,
+    project_id: ProjectId,
     source: AgentId,
     source_name: &str,
     budget: &WaitBudget,
 ) -> Result<(), AppError> {
     // Subscribed before the checks, so a release between a check and the
     // park is seen.
-    let mut signal = state.ledger.subscribe_agent(source);
+    let mut signal = state.ledger.subscribe_agent(project_id, source);
     loop {
         let running = match budget
             .run_with_grace(state.dispatcher.running_turn_kind(source))
@@ -298,7 +311,7 @@ async fn await_source_released(
             }
             Outcome::Cancelled => return Err(AppError::Interrupted),
         };
-        if !pending {
+        if !pending && !under_maintenance(state, project_id) {
             return Ok(());
         }
         match budget.run(signal.changed()).await {
@@ -454,6 +467,6 @@ async fn create_fork(
             Outcome::Cancelled => return Err(AppError::Interrupted),
         }
     }
-    await_source_released(state, source, &source_name, budget).await?;
+    await_source_released(state, project_id, source, &source_name, budget).await?;
     fork_agent_in_project(state, admission, source, home_dir).await
 }

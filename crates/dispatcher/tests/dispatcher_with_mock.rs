@@ -206,6 +206,7 @@ impl DispatchContextFactory for TestFactory {
         Some(SelectionSnapshot {
             model: self.agent.model.clone(),
             effort: self.agent.effort.clone(),
+            compaction_limit: self.agent.compaction_limit.clone(),
         })
     }
 
@@ -475,6 +476,7 @@ fn agent_record() -> AgentRecord {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -3690,6 +3692,138 @@ async fn queued_sends_keep_the_selection_captured_at_submission() {
             (Some("sonnet".to_owned()), Some("medium".to_owned())),
         ]
     );
+}
+
+#[tokio::test]
+async fn queries_to_an_idle_agent_emit_no_agent_idle() {
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let factory = TestFactory::new(
+        MockScenario::Streaming,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+
+    let first_send = Uuid::now_v7();
+    dispatcher
+        .send_message(
+            agent.id,
+            "first",
+            vec![],
+            first_send,
+            Arc::clone(&factory) as Arc<dyn DispatchContextFactory>,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "first turn settled",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+
+    assert!(!dispatcher.has_pending_work(agent.id).await);
+    assert!(!dispatcher.has_work_for_send(agent.id, first_send).await);
+    assert!(dispatcher.accepts_now(agent.id).await);
+    assert!(dispatcher.running_turn_kind(agent.id).await.is_none());
+    assert!(matches!(
+        dispatcher.wait_for_current_turn(agent.id).await,
+        CurrentTurnWait::Idle
+    ));
+
+    // The actor handles commands in order, so every event a query caused is
+    // recorded before the second turn's `agent_idle`.
+    dispatcher
+        .send_message(
+            agent.id,
+            "second",
+            vec![],
+            Uuid::now_v7(),
+            factory,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "second turn settled",
+        emitter.wait_for(|events| {
+            count_type(events, "turn_end") >= 2
+                && event_type(&events[events.len() - 1].1) == "agent_idle"
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        count_type(&emitter.snapshot(), "agent_idle"),
+        2,
+        "one agent_idle per turn, none for a query"
+    );
+}
+
+#[tokio::test]
+async fn a_send_queued_behind_a_query_to_an_idle_agent_still_ends_in_agent_idle() {
+    let dispatcher = Arc::new(Dispatcher::new());
+    let emitter = Arc::new(RecordingEmitter::new());
+    let agent = agent_record();
+    let factory = TestFactory::new(
+        MockScenario::Streaming,
+        agent.clone(),
+        Arc::clone(&emitter),
+        noop_journal(),
+    );
+
+    dispatcher
+        .send_message(
+            agent.id,
+            "first",
+            vec![],
+            Uuid::now_v7(),
+            Arc::clone(&factory) as Arc<dyn DispatchContextFactory>,
+            OnBusy::Enqueue,
+        )
+        .await;
+    within(
+        &emitter,
+        "first turn settled",
+        emitter.wait_for_type("agent_idle", 1),
+    )
+    .await;
+
+    // The order is the point: the query wakes the parked actor with the send
+    // already behind it. The single poll puts the query in the mailbox, and an
+    // `Enqueue` send never yields, so on this one-thread runtime the actor
+    // cannot run until the query is awaited.
+    let mut query = std::pin::pin!(dispatcher.has_pending_work(agent.id));
+    assert!(futures::poll!(query.as_mut()).is_pending());
+    dispatcher
+        .send_message(
+            agent.id,
+            "second",
+            vec![],
+            Uuid::now_v7(),
+            factory,
+            OnBusy::Enqueue,
+        )
+        .await;
+    assert_eq!(
+        count_type(&emitter.snapshot(), "turn_start"),
+        1,
+        "the actor has not run since the query was sent"
+    );
+    assert!(!query.await, "answered before the send was admitted");
+
+    within(
+        &emitter,
+        "agent_idle after the second turn",
+        emitter.wait_for_type("agent_idle", 2),
+    )
+    .await;
+    let events = emitter.snapshot();
+    assert_eq!(count_type(&events, "turn_end"), 2);
+    assert_eq!(count_type(&events, "agent_idle"), 2);
+    assert_eq!(event_type(&events[events.len() - 1].1), "agent_idle");
 }
 
 #[tokio::test]
@@ -7834,7 +7968,7 @@ async fn closing_agent<'a>(
     agent: &AgentRecord,
 ) -> (
     Arc<tokio::sync::Notify>,
-    Pin<Box<dyn Future<Output = ()> + 'a>>,
+    Pin<Box<dyn Future<Output = bool> + 'a>>,
 ) {
     let release = Arc::new(tokio::sync::Notify::new());
     let running = TestFactory::new(
@@ -7859,7 +7993,7 @@ async fn closing_agent<'a>(
         emitter.wait_for_type("turn_start", 1),
     )
     .await;
-    let mut shutdown: Pin<Box<dyn Future<Output = ()> + 'a>> =
+    let mut shutdown: Pin<Box<dyn Future<Output = bool> + 'a>> =
         Box::pin(dispatcher.shutdown_agent(agent.id, CancelSource::Shutdown));
     assert!(
         futures::poll!(shutdown.as_mut()).is_pending(),
@@ -8208,9 +8342,10 @@ mod removal {
             "still closing: the drain has not finished"
         );
         hold.notify_waiters();
-        tokio::time::timeout(WAIT, shutdown)
+        let reusable = tokio::time::timeout(WAIT, shutdown)
             .await
             .expect("the shutdown finishes");
+        assert!(!reusable, "the failed removal still blocks new turns");
         assert!(matches!(
             send(&dispatcher, &agent, &factory, OnBusy::FailFast).await,
             SendOutcome::Busy

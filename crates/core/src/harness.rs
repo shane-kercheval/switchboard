@@ -23,6 +23,9 @@ pub enum HarnessKind {
     Antigravity,
 }
 
+/// The compaction limit that leaves the choice to the harness.
+pub const AUTO_COMPACTION_LIMIT: &str = "auto";
+
 impl HarnessKind {
     /// Whether Switchboard can set this harness's model per agent (via a
     /// per-invocation CLI flag). True for every harness: Claude (`--model`),
@@ -91,6 +94,23 @@ impl HarnessKind {
         match self {
             Self::Antigravity => true,
             Self::ClaudeCode | Self::Codex => false,
+        }
+    }
+
+    /// The compaction limit an agent on this harness starts with, or `None` when
+    /// Switchboard cannot set one. The single authority for that capability: a
+    /// harness with no default has no compaction limit.
+    ///
+    /// A limit is stored by name ([`AUTO_COMPACTION_LIMIT`] or a size such as
+    /// `1m`). The sizes and what each means to a CLI are in the harness crate's
+    /// model tables, so this crate checks no name. Antigravity's CLI has no
+    /// option for a limit.
+    #[must_use]
+    pub fn default_compaction_limit(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCode => Some("1m"),
+            Self::Codex => Some(AUTO_COMPACTION_LIMIT),
+            Self::Antigravity => None,
         }
     }
 
@@ -258,25 +278,24 @@ impl HarnessKind {
     }
 }
 
-/// The two independent per-agent selection axes. A closed, complete set — model
-/// and effort are the whole feature; a third axis would be a new feature, not an
-/// additive variant — so this is deliberately **not** `#[non_exhaustive]`: every
-/// match site should break if the set ever changes. Used to tag which axis a
-/// [`crate::error::CoreError::SelectionUnsupported`] refers to, modeled as a
-/// type (not a string) so a mistyped axis is a compile error, consistent with
-/// the rest of the crate's closed-set-as-enum style.
+/// The per-agent selection axes, naming the one a
+/// [`crate::error::CoreError::SelectionUnsupported`] refers to. Deliberately
+/// **not** `#[non_exhaustive]`: every match site should break when an axis is
+/// added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionAxis {
     Model,
     Effort,
+    CompactionLimit,
 }
 
-/// Lowercase wording for error messages (`"model"` / `"effort"`).
+/// Lowercase wording for error messages.
 impl fmt::Display for SelectionAxis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Model => f.write_str("model"),
             Self::Effort => f.write_str("effort"),
+            Self::CompactionLimit => f.write_str("compaction limit"),
         }
     }
 }
@@ -423,6 +442,10 @@ mod tests {
     fn selection_axis_display_is_lowercase_wording() {
         assert_eq!(SelectionAxis::Model.to_string(), "model");
         assert_eq!(SelectionAxis::Effort.to_string(), "effort");
+        assert_eq!(
+            SelectionAxis::CompactionLimit.to_string(),
+            "compaction limit"
+        );
     }
 
     #[test]

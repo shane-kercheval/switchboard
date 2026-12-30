@@ -3,12 +3,13 @@
 //! first (a no-op when loaded) where the change needs it, then notifies the
 //! window without waiting on it.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use switchboard_core::{
-    AgentId, AgentRecord, AgentSelection, CoreError, HarnessKind, ProjectId, ProjectSummary,
-    normalize_selection,
+    AUTO_COMPACTION_LIMIT, AgentId, AgentRecord, AgentSelection, CoreError, HarnessKind, ProjectId,
+    ProjectSummary, normalize_selection,
 };
 use switchboard_harness::antigravity::{EFFORT_LEVELS, model_catalog};
 use switchboard_harness::model_list;
@@ -16,16 +17,17 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::commands::{
-    ProjectListing, create_agent_in_project_impl, create_project_impl, list_projects_impl,
-    open_project_impl, remove_agent_impl, rename_agent_impl, rename_project_impl,
-    update_agent_selection_impl,
+    ProjectListing, check_compaction_limit_name, create_agent_in_project_impl, create_project_impl,
+    list_projects_impl, open_project_impl, remove_agent_impl, rename_agent_impl,
+    rename_project_impl, update_agent_selection_impl,
 };
 use crate::error::AppError;
 use crate::state::{AppState, lock};
 use crate::workflow_commands::{abandon_workflow_run_impl, classify_run_file, read_run_files};
 
+use super::context::{CONTEXT_READ_WAIT, ContextState};
 use super::handle::AppStateHandle;
-use super::read::agent_in_project;
+use super::read::{agent_in_project, as_reported, start_context_read};
 
 /// Create a project for `directory`. Seeds no agents: the desktop seeds one
 /// per installed harness, but an orchestrator adds the agents it wants.
@@ -92,6 +94,9 @@ fn listed_project(state: &AppState, project_id: ProjectId) -> Result<ProjectList
         .ok_or_else(|| CoreError::ProjectNotFound(project_id).into())
 }
 
+/// Create an agent. An argument left out takes its value from Agent Defaults,
+/// and a blank one leaves the choice to the harness. A default compaction limit
+/// the model cannot take is saved as it is; one the caller names has to fit.
 pub fn create_agent(
     state: &AppState,
     project_id: ProjectId,
@@ -99,6 +104,7 @@ pub fn create_agent(
     harness: HarnessKind,
     model: Option<String>,
     effort: Option<String>,
+    compaction_limit: Option<String>,
 ) -> Result<AgentRecord, AppError> {
     crate::admission::check(state, project_id, None)?;
     open_project_impl(state, project_id)?;
@@ -113,11 +119,19 @@ pub fn create_agent(
         effort: effort.or(defaults.default_effort),
         model_choices: defaults.model_choices,
         effort_choices: defaults.effort_choices,
+        compaction_limit: defaults.default_compaction_limit,
     };
-    let selection = resolve_mcp_effort(harness, selection, explicit_effort)?;
+    let mut selection = resolve_mcp_effort(harness, selection, explicit_effort)?;
+    if let Some(value) = compaction_limit {
+        let named = normalize_selection(Some(value));
+        if let Some(name) = &named {
+            check_limit_for_model(harness, selection.model.as_deref(), name)?;
+        }
+        selection.compaction_limit = named.or_else(|| cleared_limit(harness));
+    }
     let record = create_agent_in_project_impl(state, project_id, name, harness, selection)?;
     state.desktop_sync.roster_changed(project_id);
-    Ok(record)
+    Ok(as_reported(record))
 }
 
 pub fn rename_agent(
@@ -130,7 +144,7 @@ pub fn rename_agent(
     agent_in_project(state, project_id, agent_id)?;
     let record = rename_agent_impl(state, agent_id, name)?;
     state.desktop_sync.roster_changed(project_id);
-    Ok(record)
+    Ok(as_reported(record))
 }
 
 /// What a removal took away, so the caller's report can name it.
@@ -294,14 +308,30 @@ pub struct SelectionChanges {
     pub model_choices: Option<Vec<String>>,
     #[serde(default)]
     pub effort_choices: Option<Vec<String>>,
+    /// `null` or a blank string sets `auto`, not the limit a new agent starts
+    /// with. On a harness without a limit both change nothing.
+    #[serde(default)]
+    pub compaction_limit: SelectionChange,
 }
 
 impl SelectionChanges {
     /// The whole selection to write, given the record as it is now. Called
-    /// under the registry lock, so `current` is the latest write.
-    #[must_use]
-    pub fn apply(&self, current: &AgentRecord) -> AgentSelection {
-        AgentSelection {
+    /// under the registry lock, so `current` is the latest write. Refuses a
+    /// compaction limit this change names that is not one of the harness's
+    /// options; the saved one is kept unchecked, so a record holding a name this
+    /// version does not list still takes a change of its model.
+    pub fn apply(&self, current: &AgentRecord) -> Result<AgentSelection, AppError> {
+        let compaction_limit = match &self.compaction_limit.0 {
+            None => current.compaction_limit.clone(),
+            Some(value) => {
+                let name = normalize_selection(value.clone());
+                if let Some(name) = &name {
+                    check_compaction_limit_name(current.harness, name)?;
+                }
+                name.or_else(|| cleared_limit(current.harness))
+            }
+        };
+        Ok(AgentSelection {
             model: self.model.apply(current.model.clone()),
             effort: self.effort.apply(current.effort.clone()),
             model_choices: self
@@ -312,35 +342,242 @@ impl SelectionChanges {
                 .effort_choices
                 .clone()
                 .unwrap_or_else(|| current.effort_choices.clone()),
-        }
+            compaction_limit,
+        })
     }
 }
 
-/// Change an agent's model and/or effort, leaving quick choices to the window.
-/// Validate explicit effort or repair kept effort for known models
-/// under the same registry lock as the merge and write.
-pub fn set_agent_model_and_effort(
+/// What clearing a compaction limit saves: `auto`, or nothing for a harness
+/// without a limit.
+fn cleared_limit(harness: HarnessKind) -> Option<String> {
+    harness
+        .default_compaction_limit()
+        .map(|_| AUTO_COMPACTION_LIMIT.to_owned())
+}
+
+/// An agent's record after a change.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ChangedAgent {
+    #[serde(flatten)]
+    pub record: AgentRecord,
+    /// The change moved the agent to a model whose compaction limit its
+    /// conversation has already reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Change an agent's model, effort and compaction limit, leaving quick choices
+/// to the window. Validates explicit effort or repairs kept effort for known
+/// models under the same registry lock as the merge and write.
+///
+/// A new compaction limit has to be larger than the conversation, or the
+/// harness would compact at once. That comparison runs under the lock too, on
+/// the size Switchboard holds then. When nothing has reported for the agent
+/// since launch, the session file is read first, for up to
+/// [`CONTEXT_READ_WAIT`]. A change of model alone never waits: it is saved, with
+/// a warning when the conversation has reached the limit it leads to.
+pub async fn set_agent_model_and_effort(
     state: &AppState,
     project_id: ProjectId,
     agent_id: AgentId,
-    model: &SelectionChange,
-    effort: &SelectionChange,
-) -> Result<AgentRecord, AppError> {
+    changes: &SelectionChanges,
+    home_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<ChangedAgent, AppError> {
     open_project_impl(state, project_id)?;
     let record = agent_in_project(state, project_id, agent_id)?;
-    if model.0.is_none() && effort.0.is_none() {
-        return Ok(record);
+    if *changes == SelectionChanges::default() {
+        return Ok(ChangedAgent {
+            record: as_reported(record),
+            warning: None,
+        });
     }
-    let changes = SelectionChanges {
-        model: model.clone(),
-        effort: effort.clone(),
-        ..SelectionChanges::default()
-    };
+    // Merged here as well as under the lock, so a change that would be refused
+    // anyway is refused without waiting on a file.
+    let planned = merged_selection(&record, changes)?;
+    if moves_limit(&record, changes, &planned)
+        && state.context.lookup(agent_id) == ContextState::Unknown
+    {
+        let mut read = start_context_read(state, project_id, &record, home_dir)?;
+        let finished = async move {
+            // The guard the wait returns is dropped here, so nothing
+            // non-`Send` is held across the select.
+            let _ = read.wait_for(|done| *done).await;
+        };
+        tokio::select! {
+            () = cancel.cancelled() => return Err(AppError::Interrupted),
+            _ = tokio::time::timeout(CONTEXT_READ_WAIT, finished) => {}
+        }
+    }
+    let mut warning = None;
     let record = update_agent_selection_impl(state, agent_id, |current| {
-        resolve_mcp_effort(current.harness, changes.apply(current), effort.0.is_some())
+        let selection = merged_selection(current, changes)?;
+        let held = state.context.lookup(agent_id);
+        if moves_limit(current, changes, &selection) {
+            let ContextState::Known(reading) = held else {
+                return Err(AppError::ContextReadPending);
+            };
+            if let Some(size) = reading.and_then(|reading| reading.used_tokens) {
+                refuse_reached_limit(current.harness, &selection, size)?;
+            }
+        } else if selection.model != current.model
+            && let ContextState::Known(Some(reading)) = held
+            && let Some(size) = reading.used_tokens
+        {
+            warning = model_switch_warning(current.harness, &selection, size);
+        }
+        Ok(selection)
     })?;
     state.desktop_sync.roster_changed(project_id);
-    Ok(record)
+    Ok(ChangedAgent {
+        record: as_reported(record),
+        warning,
+    })
+}
+
+fn merged_selection(
+    current: &AgentRecord,
+    changes: &SelectionChanges,
+) -> Result<AgentSelection, AppError> {
+    if let Some(name) = normalize_selection(changes.compaction_limit.0.clone().flatten()) {
+        let model = normalize_selection(changes.model.apply(current.model.clone()));
+        check_limit_for_model(current.harness, model.as_deref(), &name)?;
+    }
+    let selection = changes.apply(current)?;
+    // A change of the limit alone leaves the effort as it was saved, even one
+    // the model does not take.
+    if changes.model.0.is_none() && changes.effort.0.is_none() {
+        return Ok(selection);
+    }
+    resolve_mcp_effort(current.harness, selection, changes.effort.0.is_some())
+}
+
+/// Refuse a compaction limit a caller names that the agent's model does not
+/// accept. A model the tables do not list accepts every one.
+fn check_limit_for_model(
+    harness: HarnessKind,
+    model: Option<&str>,
+    name: &str,
+) -> Result<(), AppError> {
+    let Some(list) = model_list::for_harness(harness) else {
+        return Err(AppError::InvalidArgument(format!(
+            "{harness} has no compaction limit to set. Leave compaction_limit out."
+        )));
+    };
+    let accepted: Vec<&str> = std::iter::once(AUTO_COMPACTION_LIMIT)
+        .chain(
+            list.fitting_compaction_limits(model)
+                .map(|limit| limit.value.as_str()),
+        )
+        .collect();
+    if accepted.contains(&name) {
+        return Ok(());
+    }
+    let refused = match model {
+        Some(id) => format!("Model {id:?} does not accept compaction limit {name:?}."),
+        None => format!("{name:?} is not a compaction limit for {harness}."),
+    };
+    Err(AppError::InvalidArgument(format!(
+        "{refused} Accepted values: {}.",
+        accepted.join(", ")
+    )))
+}
+
+/// Whether the caller sets a compaction limit that differs from the one in
+/// effect now. Restating the current one changes nothing, so it is not checked.
+fn moves_limit(current: &AgentRecord, changes: &SelectionChanges, next: &AgentSelection) -> bool {
+    let in_effect = |model: Option<&str>, saved: Option<&str>| {
+        model_list::effective_compaction_limit(current.harness, model, saved)
+    };
+    changes.compaction_limit.0.is_some()
+        && in_effect(
+            current.model.as_deref(),
+            current.compaction_limit.as_deref(),
+        ) != in_effect(next.model.as_deref(), next.compaction_limit.as_deref())
+}
+
+/// The limit `selection` puts in effect and its tokens, when a conversation of
+/// `size` tokens has already reached it.
+fn reached_limit(
+    harness: HarnessKind,
+    selection: &AgentSelection,
+    size: u64,
+) -> Option<(&'static str, u32)> {
+    let model = selection.model.as_deref();
+    let name = model_list::effective_compaction_limit(
+        harness,
+        model,
+        selection.compaction_limit.as_deref(),
+    )?;
+    let tokens = model_list::for_harness(harness)?.compaction_limit_tokens(name, model)?;
+    (u64::from(tokens) <= size).then_some((name, tokens))
+}
+
+fn refuse_reached_limit(
+    harness: HarnessKind,
+    selection: &AgentSelection,
+    size: u64,
+) -> Result<(), AppError> {
+    let Some((name, tokens)) = reached_limit(harness, selection, size) else {
+        return Ok(());
+    };
+    let model = selection.model.as_deref();
+    let auto = model_list::for_harness(harness).and_then(|list| list.auto_compaction_limit(model));
+    // Sizes first, so one with Auto's number is named and not `auto`, whose
+    // number changes with the model.
+    let lowest = model_list::for_harness(harness)
+        .into_iter()
+        .flat_map(|list| list.fitting_compaction_limits(model))
+        .map(|limit| (limit.tokens, limit.value.as_str()))
+        .chain(auto.map(|tokens| (tokens, AUTO_COMPACTION_LIMIT)))
+        .filter(|(tokens, _)| u64::from(*tokens) > size)
+        .min_by_key(|(tokens, _)| *tokens);
+    let next = match lowest {
+        Some((_, lowest)) => format!("The lowest limit that can be set now is {lowest}."),
+        None if auto.is_none() => {
+            "No size is larger, so only auto can be set until the agent is compacted \
+             (compact_agent)."
+                .to_owned()
+        }
+        None => "No limit is larger, so compact the agent first (compact_agent).".to_owned(),
+    };
+    Err(AppError::InvalidArgument(format!(
+        "Compaction limit {name} is {} tokens, which is not larger than the conversation's \
+         current size of {} tokens. {next} Nothing changed.",
+        grouped(tokens.into()),
+        grouped(size)
+    )))
+}
+
+fn model_switch_warning(
+    harness: HarnessKind,
+    selection: &AgentSelection,
+    size: u64,
+) -> Option<String> {
+    let (_, tokens) = reached_limit(harness, selection, size)?;
+    let model = selection
+        .model
+        .as_deref()
+        .unwrap_or("the harness's default model");
+    Some(format!(
+        "The conversation is {} tokens and the compaction limit on {model} is {}, so {harness} \
+         may replace older messages with a summary on the next message.",
+        grouped(size),
+        grouped(tokens.into())
+    ))
+}
+
+/// `n` with a comma between each group of three digits.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 pub(crate) const REASONING_EFFORT_ORDER: &[&str] = &[
@@ -518,6 +755,40 @@ mod tests {
             set.model.apply(Some("opus".to_owned())).as_deref(),
             Some("haiku")
         );
+    }
+
+    #[test]
+    fn a_compaction_limit_change_keeps_resets_or_sets() {
+        let record = |harness: &str, saved: &str| -> AgentRecord {
+            serde_json::from_str(&format!(
+                r#"{{"id":"019e2c5f-aaaa-7000-8000-000000000001","project_id":"019e2c5f-bbbb-7000-8000-000000000002","name":"a","harness":"{harness}","session_locator":null,"compaction_limit":{saved},"created_at":"2026-05-15T12:30:45Z"}}"#
+            ))
+            .unwrap()
+        };
+        let claude = record("claude_code", r#""500k""#);
+        let antigravity = record("antigravity", "null");
+        for (changes, on_claude, on_antigravity) in [
+            ("{}", "500k", None),
+            (r#"{"compaction_limit": null}"#, "auto", None),
+            (r#"{"compaction_limit": "  "}"#, "auto", None),
+            (r#"{"compaction_limit": "300k"}"#, "300k", Some("300k")),
+        ] {
+            let parsed: SelectionChanges = serde_json::from_str(changes).unwrap();
+            assert_eq!(
+                parsed.apply(&claude).unwrap().compaction_limit.as_deref(),
+                Some(on_claude),
+                "{changes}"
+            );
+            assert_eq!(
+                parsed
+                    .apply(&antigravity)
+                    .unwrap()
+                    .compaction_limit
+                    .as_deref(),
+                on_antigravity,
+                "{changes}: a name reaches core, which refuses it"
+            );
+        }
     }
 
     fn selection_with_model_and_effort(model: &str, effort: Option<&str>) -> AgentSelection {

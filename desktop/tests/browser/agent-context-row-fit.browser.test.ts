@@ -31,10 +31,13 @@ import { layout } from "$lib/layout.svelte";
 const DEFAULT_WIDTH = 280;
 const MIN_WIDTH = 200;
 
+/// The widest reading the row can hold: three digits on each side and in the
+/// percentage.
+const AT_ITS_LIMIT = { agent: { ...ALICE, compaction_limit: "500k" }, used: 500_000 };
+
 /// A Claude agent whose last turn reported occupancy, which is what makes the
-/// context row render at all. The token figures are the widest realistic shape:
-/// six characters of used, a megabyte window, a two-digit percentage.
-function seedContextBar(): void {
+/// context row render at all.
+function seedContextBar(used: number): void {
   transcripts[ALICE.id] = [
     {
       role: "agent",
@@ -47,8 +50,8 @@ function seedContextBar(): void {
       usage: {
         input_tokens: 10,
         output_tokens: 5,
-        context_input_tokens: 121_100,
-        context_tokens_after_turn: 121_100,
+        context_input_tokens: used,
+        context_tokens_after_turn: used,
         context_window: 1_000_000,
       },
     },
@@ -58,20 +61,27 @@ function seedContextBar(): void {
 /// The meter's label is the only element in this row that can shrink — every
 /// button and the token detail beside it are `shrink-0` — so its clipping is
 /// the row's whole fit story.
-function labelClipping(): number {
+function contextLabel(): HTMLElement {
   const bar = page.getByTestId("agent-context-bar").element() as HTMLElement;
-  const label = bar.querySelector("span.truncate") as HTMLElement;
+  return bar.querySelector("span.truncate") as HTMLElement;
+}
+
+function labelClipping(): number {
+  const label = contextLabel();
   return label.scrollWidth - label.clientWidth;
 }
 
 /// The harness caps the sidebar to a fraction of the viewport, so a narrow
 /// default window silently measures the minimum width instead of the one asked
 /// for. Widen the viewport first or this test quietly stops testing anything.
-async function renderAt(width: number): Promise<void> {
+async function renderAt(
+  width: number,
+  { agent, used } = { agent: ALICE, used: 121_100 },
+): Promise<void> {
   await page.viewport(1600, 900);
   layout.agentsSidebarWidth = width;
-  seedContextBar();
-  render(SidebarHost, { projectId: PROJECT_ID, agents: [ALICE] });
+  seedContextBar(used);
+  render(SidebarHost, { projectId: PROJECT_ID, agents: [agent] });
   await expect.element(page.getByTestId("agent-context-bar")).toBeInTheDocument();
 }
 
@@ -98,6 +108,26 @@ test("the context row records its residual clipping at the minimum width", async
 
   expect(labelClipping()).toBeGreaterThan(0);
   expect(labelClipping()).toBeLessThan(30);
+});
+
+test("the widest reading fits at the default width", async () => {
+  await renderAt(DEFAULT_WIDTH, AT_ITS_LIMIT);
+
+  const bar = page.getByTestId("agent-context-bar");
+  await expect.element(bar).toHaveTextContent("500k / 500k 100%");
+  expect((bar.element() as HTMLElement).querySelectorAll("button")).toHaveLength(2);
+  expect(labelClipping()).toBe(0);
+});
+
+test("the widest reading leaves a sliver of the label at the minimum width", async () => {
+  // The label is 41px wide and clips by 39px here, so both bounds fail when the
+  // row takes the rest of it, the second whatever the label's own width.
+  await renderAt(MIN_WIDTH, AT_ITS_LIMIT);
+
+  await expect.element(page.getByTestId("agent-context-bar")).toHaveTextContent("500k / 500k 100%");
+  expect(labelClipping()).toBeGreaterThan(0);
+  expect(labelClipping()).toBeLessThanOrEqual(40);
+  expect(contextLabel().clientWidth).toBeGreaterThan(0);
 });
 
 test("restoring focus to context breakdown does not open its tooltip", async () => {

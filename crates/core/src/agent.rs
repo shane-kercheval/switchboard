@@ -6,7 +6,8 @@ use crate::harness::HarnessKind;
 
 pub type AgentId = Uuid;
 
-/// The complete model/reasoning-effort selection configuration for an agent.
+/// The complete model, reasoning-effort and compaction-limit configuration for
+/// an agent.
 /// Current values are stored directly because dispatch snapshots them, while
 /// each choice list controls which values the UI can switch to quickly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -15,6 +16,9 @@ pub struct AgentSelection {
     pub effort: Option<String>,
     pub model_choices: Vec<String>,
     pub effort_choices: Vec<String>,
+    /// See [`AgentRecord::compaction_limit`]. `None` here means "not stated",
+    /// which [`normalize_agent_selection`] turns into the harness's default.
+    pub compaction_limit: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -125,7 +129,7 @@ impl SessionLocator {
 ///
 /// Records are appended on registration. A small set of fields mutate after
 /// that, each through its own dedicated `Project` method (never a generic
-/// update API): `name` (rename), the model/effort selection configuration,
+/// update API): `name` (rename), the selection configuration,
 /// `session_locator`
 /// (runtime capture for Codex/Antigravity, including the Antigravity
 /// fork-and-heal case — see [`crate::project::Project::set_session_locator`]),
@@ -177,6 +181,16 @@ pub struct AgentRecord {
     pub model_choices: Vec<String>,
     /// Reasoning-effort levels exposed as quick choices.
     pub effort_choices: Vec<String>,
+    /// The size at which the harness compacts the conversation, by name:
+    /// [`crate::harness::AUTO_COMPACTION_LIMIT`] or a size from the harness
+    /// crate's model tables. `None` exactly when the harness has no limit
+    /// ([`HarnessKind::default_compaction_limit`]): on read, a record without
+    /// one gets the harness's default.
+    ///
+    /// The saved setting, kept as written even when the agent's model is too
+    /// small for it or no table holds its name. The harness crate's
+    /// `effective_compaction_limit` gives the setting in effect.
+    pub compaction_limit: Option<String>,
     /// For a forked agent: the **parent session UUID** to `--resume` from when
     /// this agent's own session file does not exist yet. `None` for every agent
     /// that wasn't created by forking.
@@ -247,6 +261,8 @@ struct AgentRecordWire {
     model_choices: Option<Vec<String>>,
     #[serde(default)]
     effort_choices: Option<Vec<String>>,
+    #[serde(default)]
+    compaction_limit: Option<String>,
     /// Presence of the old object is the legacy discriminator. The old writer
     /// always emitted it, while the new writer never does; this lets the flat
     /// `model`/`effort` keys keep their wire names for downgrade tolerance.
@@ -290,6 +306,7 @@ impl<'de> Deserialize<'de> for AgentRecord {
                         .as_ref()
                         .and_then(|profile| profile.effort.as_ref()),
                 ),
+                compaction_limit: wire.compaction_limit,
             }
         } else {
             let model_choices = wire
@@ -303,9 +320,10 @@ impl<'de> Deserialize<'de> for AgentRecord {
                 effort: wire.effort,
                 model_choices,
                 effort_choices,
+                compaction_limit: wire.compaction_limit,
             }
         };
-        let selection = normalize_agent_selection(selection);
+        let selection = normalize_agent_selection(selection, wire.harness);
         Ok(Self {
             id: wire.id,
             project_id: wire.project_id,
@@ -316,6 +334,7 @@ impl<'de> Deserialize<'de> for AgentRecord {
             effort: selection.effort,
             model_choices: selection.model_choices,
             effort_choices: selection.effort_choices,
+            compaction_limit: selection.compaction_limit,
             forked_from_session: wire.forked_from_session,
             created_at: wire.created_at,
         })
@@ -335,6 +354,7 @@ impl AgentRecord {
             effort: self.effort.clone(),
             model_choices: self.model_choices.clone(),
             effort_choices: self.effort_choices.clone(),
+            compaction_limit: self.compaction_limit.clone(),
         }
     }
 
@@ -393,6 +413,12 @@ impl AgentRecord {
                 axis: crate::harness::SelectionAxis::Effort,
             });
         }
+        if self.compaction_limit.is_some() && self.harness.default_compaction_limit().is_none() {
+            return Err(CoreError::SelectionUnsupported {
+                harness: self.harness,
+                axis: crate::harness::SelectionAxis::CompactionLimit,
+            });
+        }
         if self.harness.effort_requires_model() && self.effort.is_some() && self.model.is_none() {
             return Err(CoreError::EffortWithoutModel {
                 harness: self.harness,
@@ -434,17 +460,27 @@ pub fn normalize_selection(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// Normalize a complete selection configuration while preserving choice order.
-/// Current values are appended when absent so every dispatch-ready value is
-/// also reachable through the quick-choice UI.
+/// Normalize a complete selection configuration for `harness` while preserving
+/// choice order. Current values are appended when absent so every
+/// dispatch-ready value is also reachable through the quick-choice UI.
+///
+/// A missing compaction limit becomes the harness's default. A stated one is
+/// left as written, because this also runs on every record read: whoever takes
+/// a limit from a caller trims and checks it.
 #[must_use]
-pub fn normalize_agent_selection(mut selection: AgentSelection) -> AgentSelection {
+pub fn normalize_agent_selection(
+    mut selection: AgentSelection,
+    harness: HarnessKind,
+) -> AgentSelection {
     selection.model = normalize_selection(selection.model);
     selection.effort = normalize_selection(selection.effort);
     selection.model_choices = normalize_choices(selection.model_choices);
     selection.effort_choices = normalize_choices(selection.effort_choices);
     include_current(&mut selection.model_choices, selection.model.as_ref());
     include_current(&mut selection.effort_choices, selection.effort.as_ref());
+    selection.compaction_limit = selection
+        .compaction_limit
+        .or_else(|| harness.default_compaction_limit().map(str::to_owned));
     selection
 }
 
@@ -483,6 +519,7 @@ mod tests {
             effort: None,
             model_choices: Vec::new(),
             effort_choices: Vec::new(),
+            compaction_limit: Some("1m".to_owned()),
             forked_from_session: None,
             created_at: Utc::now(),
         }
@@ -582,6 +619,82 @@ mod tests {
         assert_eq!(parsed.model_choices, ["gemini-3.1-pro"]);
         assert_eq!(parsed.effort_choices, ["high"]);
         parsed.validate().unwrap();
+    }
+
+    /// A record written before the field existed, in either shape it had.
+    #[test]
+    fn a_record_without_a_compaction_limit_reads_as_its_harness_default() {
+        let read = |harness: &str, selection: &str| -> AgentRecord {
+            serde_json::from_str(&format!(
+                r#"{{"id":"019e2c5f-aaaa-7000-8000-000000000001","project_id":"019e2c5f-bbbb-7000-8000-000000000002","name":"legacy","harness":"{harness}","session_locator":null,{selection},"created_at":"2026-05-15T12:30:45Z"}}"#
+            ))
+            .unwrap()
+        };
+        for selection in [
+            r#""model":"m","effort":null,"model_choices":["m"],"effort_choices":[]"#,
+            r#""model":"m","effort":null,"compaction_limit":null"#,
+            r#""model":"m","effort":null,"profiles":{"secondary":null,"active":"primary"}"#,
+        ] {
+            for (harness, limit) in [
+                ("claude_code", Some("1m")),
+                ("codex", Some("auto")),
+                ("antigravity", None),
+            ] {
+                let record = read(harness, selection);
+                assert_eq!(
+                    record.compaction_limit.as_deref(),
+                    limit,
+                    "{harness}: {selection}"
+                );
+                record.validate().unwrap();
+            }
+        }
+    }
+
+    /// Reading never changes a stored limit: a name no table holds, or one with
+    /// spaces, stays as written in each shape a registry line has had.
+    #[test]
+    fn a_stored_compaction_limit_is_kept_as_written_in_every_shape() {
+        for limit in ["500k", "700k", " 500k ", " ", ""] {
+            for shape in [
+                r#""model_choices":["m"],"effort_choices":[]"#,
+                r#""effort":null"#,
+                r#""profiles":{"secondary":null,"active":"primary"}"#,
+            ] {
+                let json = format!(
+                    r#"{{"id":"019e2c5f-aaaa-7000-8000-000000000001","project_id":"019e2c5f-bbbb-7000-8000-000000000002","name":"a","harness":"claude_code","session_locator":null,"model":"m",{shape},"compaction_limit":"{limit}","created_at":"2026-05-15T12:30:45Z"}}"#
+                );
+                let record: AgentRecord = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    record.compaction_limit.as_deref(),
+                    Some(limit),
+                    "{limit:?} in {shape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_record_roundtrips_with_a_compaction_limit() {
+        let mut record = record_with_locator(None);
+        record.compaction_limit = Some("500k".to_owned());
+        let json = serde_json::to_string(&record).unwrap();
+        let parsed: AgentRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, record);
+        assert_eq!(parsed.selection().compaction_limit.as_deref(), Some("500k"));
+    }
+
+    #[test]
+    fn a_compaction_limit_on_an_antigravity_record_fails_validation() {
+        let mut record = record_with_locator(None);
+        record.harness = HarnessKind::Antigravity;
+        assert!(matches!(
+            record.validate(),
+            Err(crate::error::CoreError::SelectionUnsupported {
+                harness: HarnessKind::Antigravity,
+                axis: crate::harness::SelectionAxis::CompactionLimit,
+            })
+        ));
     }
 
     #[test]

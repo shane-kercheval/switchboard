@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import type { AgentRecord, ConversationItem, NormalizedEvent } from "$lib/types";
+import { DEFAULT_COMPACTION_LIMIT } from "$lib/compactionLimit";
 // Static import so the component-tree transform happens at module collection,
 // not inside the first test's timeout (cold CI transforms have no vite cache).
 // `vi.mock` is hoisted above imports, so the mocks below still apply.
@@ -73,6 +74,7 @@ const ALICE: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "1m",
   created_at: "2026-05-16T00:00:00Z",
 };
 const BOB: AgentRecord = {
@@ -85,22 +87,25 @@ const BOB: AgentRecord = {
   effort: null,
   model_choices: [],
   effort_choices: [],
+  compaction_limit: "auto",
   created_at: "2026-05-16T00:00:01Z",
 };
 const ROSTER = [ALICE, BOB];
 const ROSTER_IDS = [ALICE.id, BOB.id];
 
 function numberedAgent(index: number): AgentRecord {
+  const harness = index % 2 === 0 ? "codex" : "claude_code";
   return {
     id: `00000000-0000-7000-8000-${String(index).padStart(12, "0")}`,
     project_id: PROJECT_ID,
     name: `agent-${index}`,
-    harness: index % 2 === 0 ? "codex" : "claude_code",
+    harness,
     session_locator: null,
     model: null,
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: DEFAULT_COMPACTION_LIMIT[harness],
     created_at: `2026-05-16T00:00:${String(index).padStart(2, "0")}Z`,
   };
 }

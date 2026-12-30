@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use switchboard_core::{AgentId, JournalRecord, ProjectId, SessionLocator};
+use switchboard_core::{AgentId, CoreError, JournalRecord, ProjectId, SessionLocator};
 use switchboard_harness::{CancelSource, TurnOutcome};
 use switchboard_workflow::{InputValue, RunRecord, TerminalStatus};
 use tokio::sync::Notify;
@@ -27,7 +27,7 @@ use crate::workflow_commands::ProjectDispatchFactoryProvider;
 
 use super::budget::fit;
 use super::change::{
-    SelectionChange, SelectionChanges, archive_project, create_agent, create_project,
+    ChangedAgent, SelectionChange, SelectionChanges, archive_project, create_agent, create_project,
     dismiss_workflow_run, rename_agent, set_agent_model_and_effort, unarchive_project,
 };
 use super::desktop_sync::{Hearing, SyncAck, SyncFork};
@@ -148,6 +148,7 @@ async fn agent_lifecycle_on_an_unopened_project() {
         switchboard_core::HarnessKind::ClaudeCode,
         None,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -160,28 +161,28 @@ async fn agent_lifecycle_on_an_unopened_project() {
     let renamed = rename_agent(&env.state, project_id, created.id, "builder").unwrap();
     assert_eq!(renamed.name, "builder");
 
-    let changed = set_agent_model_and_effort(
-        &env.state,
+    let changed = change_model(
+        &env,
         project_id,
         created.id,
-        &SelectionChange::set("haiku"),
-        &SelectionChange::unchanged(),
+        SelectionChange::set("haiku"),
+        SelectionChange::unchanged(),
     )
-    .unwrap();
+    .await;
     assert_eq!(changed.model.as_deref(), Some("haiku"));
     assert!(
         changed.model_choices.contains(&"haiku".to_owned()),
         "a new value joins the list"
     );
 
-    let reset = set_agent_model_and_effort(
-        &env.state,
+    let reset = change_model(
+        &env,
         project_id,
         created.id,
-        &SelectionChange::reset(),
-        &SelectionChange::unchanged(),
+        SelectionChange::reset(),
+        SelectionChange::unchanged(),
     )
-    .unwrap();
+    .await;
     assert_eq!(reset.model, None, "null resets to the harness default");
 
     let listed = list_agents(
@@ -207,6 +208,839 @@ async fn agent_lifecycle_on_an_unopened_project() {
     );
 }
 
+async fn change_agent(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    changes: SelectionChanges,
+) -> Result<ChangedAgent, AppError> {
+    set_agent_model_and_effort(
+        &env.state,
+        project_id,
+        agent_id,
+        &changes,
+        &env.home(),
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+async fn change_model(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    model: SelectionChange,
+    effort: SelectionChange,
+) -> switchboard_core::AgentRecord {
+    let changes = SelectionChanges {
+        model,
+        effort,
+        ..SelectionChanges::default()
+    };
+    change_agent(env, project_id, agent_id, changes)
+        .await
+        .unwrap()
+        .record
+}
+
+fn to_model(model: &str) -> SelectionChanges {
+    SelectionChanges {
+        model: SelectionChange::set(model),
+        ..SelectionChanges::default()
+    }
+}
+
+fn to_limit(limit: &str) -> SelectionChanges {
+    SelectionChanges {
+        compaction_limit: SelectionChange::set(limit),
+        ..SelectionChanges::default()
+    }
+}
+
+/// An agent on `model` with `limit` saved, made as the window makes one.
+fn agent_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    harness: switchboard_core::HarnessKind,
+    model: &str,
+    limit: Option<&str>,
+) -> AgentId {
+    crate::commands::create_agent_in_project_impl(
+        &env.state,
+        project_id,
+        &format!("a{}", Uuid::now_v7().simple()),
+        harness,
+        switchboard_core::AgentSelection {
+            model: Some(model.to_owned()),
+            compaction_limit: limit.map(str::to_owned),
+            ..switchboard_core::AgentSelection::default()
+        },
+    )
+    .unwrap()
+    .id
+}
+
+fn saved_limit(env: &TestEnv, project_id: ProjectId, agent_id: AgentId) -> Option<String> {
+    super::read::agent_in_project(&env.state, project_id, agent_id)
+        .unwrap()
+        .compaction_limit
+}
+
+/// The agent's conversation is `size` tokens, as a turn that just ended says.
+fn holds(env: &TestEnv, agent_id: AgentId, size: u64) {
+    env.state.context.note_live(
+        agent_id,
+        Utc::now(),
+        &super::test_support::turn_usage(size, Some(1_000_000)),
+    );
+}
+
+#[tokio::test]
+async fn create_agent_saves_the_settings_compaction_limit_whether_or_not_it_fits() {
+    use switchboard_core::HarnessKind;
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    lock(&env.state.preferences)
+        .agent_defaults
+        .get_mut(&HarnessKind::Codex)
+        .unwrap()
+        .default_compaction_limit = Some("828k".to_owned());
+    for (name, harness, model, reported, saved) in [
+        (
+            "small",
+            HarnessKind::ClaudeCode,
+            "claude-sonnet-4-6",
+            Some("auto"),
+            Some("1m"),
+        ),
+        (
+            "codex",
+            HarnessKind::Codex,
+            "gpt-6-luna",
+            Some("828k"),
+            Some("828k"),
+        ),
+        ("agy", HarnessKind::Antigravity, "gemini-4-neon", None, None),
+    ] {
+        let created = create_agent(
+            &env.state,
+            project_id,
+            name,
+            harness,
+            Some(model.to_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(created.compaction_limit.as_deref(), reported, "{name}");
+        assert_eq!(
+            saved_limit(&env, project_id, created.id).as_deref(),
+            saved,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_agent_takes_a_compaction_limit_the_model_accepts() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let create = |harness, model: &str, limit: &str| {
+        create_agent(
+            &env.state,
+            project_id,
+            &format!("a{}", Uuid::now_v7().simple()),
+            harness,
+            Some(model.to_owned()),
+            None,
+            Some(limit.to_owned()),
+        )
+    };
+    for (harness, model, limit, saved) in [
+        (ClaudeCode, "sonnet", " 500k ", Some("500k")),
+        (ClaudeCode, "sonnet", " ", Some("auto")),
+        (ClaudeCode, "claude-sonnet-4-6", "auto", Some("auto")),
+        (ClaudeCode, "claude-unlisted", "1m", Some("1m")),
+        (Codex, "gpt-6.2-sol", "828k", Some("828k")),
+        (Codex, "gpt-6.2-sol", "", Some("auto")),
+        (Antigravity, "gemini-4-neon", "", None),
+    ] {
+        let created = create(harness, model, limit).unwrap();
+        assert_eq!(
+            saved_limit(&env, project_id, created.id).as_deref(),
+            saved,
+            "{harness} on {model}: {limit:?}"
+        );
+    }
+
+    let before = list_project_agents_readonly_impl(&env.state, project_id).unwrap();
+    for (harness, model, limit, message) in [
+        (
+            ClaudeCode,
+            "claude-sonnet-4-6",
+            "300k",
+            "Model \"claude-sonnet-4-6\" does not accept compaction limit \"300k\". Accepted values: auto.",
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "475k",
+            "Model \"sonnet\" does not accept compaction limit \"475k\". Accepted values: auto, 300k, 400k, 500k, 1m.",
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "1m",
+            "Model \"gpt-6.2-sol\" does not accept compaction limit \"1m\". Accepted values: auto, 475k, 828k.",
+        ),
+        (
+            Antigravity,
+            "gemini-4-neon",
+            "auto",
+            "Antigravity has no compaction limit to set. Leave compaction_limit out.",
+        ),
+    ] {
+        let refused = create(harness, model, limit).unwrap_err();
+        assert_eq!(error_code(&refused), error_code::INVALID_ARGUMENT);
+        assert_eq!(refused.to_string(), message);
+    }
+    assert_eq!(
+        list_project_agents_readonly_impl(&env.state, project_id).unwrap(),
+        before,
+        "a refused create adds no agent"
+    );
+}
+
+#[tokio::test]
+async fn a_change_keeps_clears_or_sets_the_compaction_limit() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let cleared = SelectionChanges {
+        compaction_limit: SelectionChange::reset(),
+        ..SelectionChanges::default()
+    };
+    let small_and_auto = SelectionChanges {
+        compaction_limit: SelectionChange::set("auto"),
+        ..to_model("claude-sonnet-4-6")
+    };
+    for (harness, model, start, changes, saved) in [
+        // Left out, whatever the call does to the model.
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            to_model("opus"),
+            Some("500k"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            to_model("claude-sonnet-4-6"),
+            Some("500k"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            cleared.clone(),
+            Some("auto"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("500k"),
+            to_limit(" "),
+            Some("auto"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("1m"),
+            to_limit(" 300k "),
+            Some("300k"),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            Some("1m"),
+            small_and_auto,
+            Some("auto"),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            Some("auto"),
+            to_limit("828k"),
+            Some("828k"),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            Some("828k"),
+            cleared.clone(),
+            Some("auto"),
+        ),
+        (Antigravity, "gemini-4-neon", None, cleared, None),
+        (Antigravity, "gemini-4-neon", None, to_limit(""), None),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, start);
+        let what = format!("{harness} on {model} at {start:?}: {changes:?}");
+        change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_limit(&env, project_id, agent_id).as_deref(),
+            saved,
+            "{what}"
+        );
+    }
+}
+
+/// The window can leave an agent on an effort its model does not take, and a
+/// request that names only the limit says nothing about it.
+#[tokio::test]
+async fn a_change_of_the_limit_alone_leaves_an_unsupported_effort_as_it_was() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let cleared = SelectionChanges {
+        compaction_limit: SelectionChange::reset(),
+        ..SelectionChanges::default()
+    };
+    for (harness, model, changes) in [
+        (Antigravity, "gemini-4-carbon", cleared),
+        (Antigravity, "gemini-4-carbon", to_limit("")),
+        (ClaudeCode, "claude-sonnet-4-6", to_limit("auto")),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, None);
+        crate::commands::change_agent_selection_impl(
+            &env.state,
+            agent_id,
+            &SelectionChanges {
+                effort: SelectionChange::set("xhigh"),
+                ..SelectionChanges::default()
+            },
+        )
+        .unwrap();
+        let changed = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap();
+        assert_eq!(changed.record.effort.as_deref(), Some("xhigh"), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_compaction_limit_is_checked_against_every_value_when_no_model_is_set() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let message = "\"700k\" is not a compaction limit for Claude Code. Accepted values: auto, 300k, \
+         400k, 500k, 1m.";
+    let agent_id = env.agent(project_id, "a");
+    let refused = change_agent(&env, project_id, agent_id, to_limit("700k"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), message);
+
+    let refused = create_agent(
+        &env.state,
+        project_id,
+        "b",
+        switchboard_core::HarnessKind::ClaudeCode,
+        Some(String::new()),
+        None,
+        Some("700k".to_owned()),
+    )
+    .unwrap_err();
+    assert_eq!(refused.to_string(), message);
+}
+
+/// A saved size the model cannot take counts as `auto` already, so naming
+/// `auto` replaces the size without a check on the conversation.
+#[tokio::test]
+async fn an_explicit_auto_replaces_a_saved_size_the_model_cannot_take() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = agent_on(
+        &env,
+        project_id,
+        switchboard_core::HarnessKind::ClaudeCode,
+        "claude-sonnet-4-6",
+        Some("500k"),
+    );
+    holds(&env, agent_id, 200_000);
+    change_agent(&env, project_id, agent_id, to_limit("auto"))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("auto")
+    );
+}
+
+/// The model a name is checked against is the one the call leaves the agent on.
+#[tokio::test]
+async fn a_change_refuses_a_compaction_limit_the_model_does_not_accept() {
+    use switchboard_core::HarnessKind::{Antigravity, ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let small = |limit: &str| SelectionChanges {
+        compaction_limit: SelectionChange::set(limit),
+        ..to_model("claude-sonnet-4-6")
+    };
+    for (harness, model, changes, message) in [
+        (
+            ClaudeCode,
+            "sonnet",
+            small("300k"),
+            "Model \"claude-sonnet-4-6\" does not accept compaction limit \"300k\". Accepted values: auto.",
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            to_limit("300k"),
+            "Model \"gpt-6.2-sol\" does not accept compaction limit \"300k\". Accepted values: auto, 475k, 828k.",
+        ),
+        (
+            Antigravity,
+            "gemini-4-neon",
+            to_limit("auto"),
+            "Antigravity has no compaction limit to set. Leave compaction_limit out.",
+        ),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, None);
+        let before = super::read::agent_in_project(&env.state, project_id, agent_id).unwrap();
+        let refused = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&refused), error_code::INVALID_ARGUMENT);
+        assert_eq!(refused.to_string(), message);
+        assert_eq!(
+            super::read::agent_in_project(&env.state, project_id, agent_id).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_limit_the_conversation_has_reached_is_refused_and_changes_nothing() {
+    use switchboard_core::HarnessKind::{ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let to_astra_on_auto = SelectionChanges {
+        compaction_limit: SelectionChange::set("auto"),
+        ..to_model("gpt-6.3-astra")
+    };
+    let cleared = SelectionChanges {
+        compaction_limit: SelectionChange::reset(),
+        ..SelectionChanges::default()
+    };
+    let auto_is_reached = "Compaction limit auto is 400,000 tokens, which is not larger than the \
+         conversation's current size of 400,000 tokens. The lowest limit that can be set now is \
+         500k. Nothing changed.";
+    for (harness, model, start, size, changes, message) in [
+        // 400k and Auto have the same number, and the size is the one named.
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            320_000,
+            to_limit("300k"),
+            "Compaction limit 300k is 300,000 tokens, which is not larger than the conversation's \
+             current size of 320,000 tokens. The lowest limit that can be set now is 400k. Nothing \
+             changed.",
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            400_000,
+            to_limit("auto"),
+            auto_is_reached,
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            400_000,
+            to_limit(" "),
+            auto_is_reached,
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "1m",
+            400_000,
+            cleared,
+            auto_is_reached,
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "828k",
+            300_000,
+            to_astra_on_auto,
+            "Compaction limit auto is 258,400 tokens, which is not larger than the conversation's \
+             current size of 300,000 tokens. The lowest limit that can be set now is 475k. Nothing \
+             changed.",
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "828k",
+            828_400,
+            to_limit("475k"),
+            "Compaction limit 475k is 475,000 tokens, which is not larger than the conversation's \
+             current size of 828,400 tokens. No limit is larger, so compact the agent first \
+             (compact_agent). Nothing changed.",
+        ),
+        (
+            ClaudeCode,
+            "claude-unlisted",
+            "1m",
+            1_000_000,
+            to_limit("500k"),
+            "Compaction limit 500k is 500,000 tokens, which is not larger than the conversation's \
+             current size of 1,000,000 tokens. No size is larger, so only auto can be set until \
+             the agent is compacted (compact_agent). Nothing changed.",
+        ),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, Some(start));
+        holds(&env, agent_id, size);
+        let before = super::read::agent_in_project(&env.state, project_id, agent_id).unwrap();
+        let notified = lock(&env.sync.roster_changed).len();
+        let refused = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&refused), error_code::INVALID_ARGUMENT);
+        assert_eq!(refused.to_string(), message);
+        assert_eq!(
+            super::read::agent_in_project(&env.state, project_id, agent_id).unwrap(),
+            before
+        );
+        assert_eq!(lock(&env.sync.roster_changed).len(), notified);
+    }
+}
+
+#[tokio::test]
+async fn restating_the_limit_in_effect_is_not_refused() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = agent_on(
+        &env,
+        project_id,
+        switchboard_core::HarnessKind::ClaudeCode,
+        "sonnet",
+        Some("300k"),
+    );
+    holds(&env, agent_id, 320_000);
+    let restated = SelectionChanges {
+        effort: SelectionChange::set("high"),
+        ..to_limit("300k")
+    };
+    let changed = change_agent(&env, project_id, agent_id, restated)
+        .await
+        .unwrap();
+    assert_eq!(changed.record.effort.as_deref(), Some("high"));
+    assert_eq!(changed.warning, None);
+}
+
+/// Rewrite the agent's session file as one turn that left `size` tokens.
+fn seed_session_of(env: &TestEnv, project_id: ProjectId, agent_id: AgentId, size: u64) {
+    let at = Utc::now() - chrono::Duration::hours(1);
+    env.seed_claude_turns(project_id, agent_id, &[("one", "answer", "a1", at)]);
+    env.set_claude_input_tokens(project_id, agent_id, size);
+}
+
+#[tokio::test]
+async fn a_limit_is_checked_against_a_session_file_nothing_has_read_since_launch() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    seed_session_of(&env, project_id, agent_id, 320_000);
+    let env = env.restart();
+
+    let refused = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap_err();
+
+    assert!(
+        refused
+            .to_string()
+            .contains("current size of 320,005 tokens"),
+        "{refused}"
+    );
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("1m")
+    );
+}
+
+#[tokio::test]
+async fn a_settled_context_with_no_size_refuses_nothing_and_is_not_read_again() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    let home = env.home();
+    list_agents(&env.state, project_id, &home, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        env.state.context.lookup(agent_id),
+        super::context::ContextState::Known(None)
+    );
+    // A second read would find this and refuse the limit.
+    seed_session_of(&env, project_id, agent_id, 320_000);
+
+    let changed = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap();
+
+    assert_eq!(changed.record.compaction_limit.as_deref(), Some("300k"));
+}
+
+/// A read of the agent's session file that ends when the gate fires.
+fn held_context_read(env: &TestEnv, agent_id: AgentId) -> Arc<Notify> {
+    let gate = Arc::new(Notify::new());
+    let held = Arc::clone(&gate);
+    let _ = env.state.context.ensure_reading(agent_id, async move {
+        held.notified().await;
+        Ok(switchboard_harness::LoadedTranscript::default())
+    });
+    gate
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_change_says_to_call_again_while_the_context_is_still_being_read() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    let gate = held_context_read(&env, agent_id);
+    let started = tokio::time::Instant::now();
+
+    let refused = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap_err();
+
+    assert!(started.elapsed() >= super::context::CONTEXT_READ_WAIT);
+    assert!(
+        matches!(refused, AppError::ContextReadPending),
+        "{refused:?}"
+    );
+    assert_eq!(error_code(&refused), error_code::INTERNAL);
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("1m")
+    );
+
+    gate.notify_one();
+    let changed = change_agent(&env, project_id, agent_id, to_limit("300k"))
+        .await
+        .unwrap();
+    assert_eq!(changed.record.compaction_limit.as_deref(), Some("300k"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_change_cancelled_during_its_context_read_is_interrupted() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    let _gate = held_context_read(&env, agent_id);
+    let cancel = CancellationToken::new();
+    let call = tokio::spawn({
+        let (state, home, cancel) = (Arc::clone(&env.state), env.home(), cancel.clone());
+        async move {
+            set_agent_model_and_effort(
+                &state,
+                project_id,
+                agent_id,
+                &to_limit("300k"),
+                &home,
+                &cancel,
+            )
+            .await
+        }
+    });
+    // One virtual second in: the call is inside its five-second wait.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cancelled_at = tokio::time::Instant::now();
+    cancel.cancel();
+
+    let result = call.await.unwrap();
+
+    assert!(matches!(result, Err(AppError::Interrupted)), "{result:?}");
+    assert_eq!(cancelled_at.elapsed(), Duration::ZERO);
+    assert_eq!(
+        saved_limit(&env, project_id, agent_id).as_deref(),
+        Some("1m")
+    );
+}
+
+#[tokio::test]
+async fn a_model_switch_warns_when_the_conversation_has_reached_the_limit_it_leads_to() {
+    use switchboard_core::HarnessKind::{ClaudeCode, Codex};
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let restated = SelectionChanges {
+        compaction_limit: SelectionChange::set("auto"),
+        ..to_model("gpt-6.3-astra")
+    };
+    let codex_warning = "The conversation is 400,000 tokens and the compaction limit on \
+         gpt-6.3-astra is 258,400, so Codex may replace older messages with a summary on the next \
+         message.";
+    for (harness, model, start, size, changes, warning) in [
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            400_000,
+            to_model("gpt-6.3-astra"),
+            Some(codex_warning),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            400_000,
+            restated,
+            Some(codex_warning),
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            258_399,
+            to_model("gpt-6.3-astra"),
+            None,
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "828k",
+            400_000,
+            to_model("gpt-6.3-astra"),
+            None,
+        ),
+        (
+            Codex,
+            "gpt-6.2-sol",
+            "auto",
+            400_000,
+            to_model("gpt-unlisted"),
+            None,
+        ),
+        // No model leaves the harness's default, and the size still applies.
+        (
+            ClaudeCode,
+            "sonnet",
+            "300k",
+            320_000,
+            SelectionChanges {
+                model: SelectionChange::reset(),
+                ..SelectionChanges::default()
+            },
+            Some(
+                "The conversation is 320,000 tokens and the compaction limit on the harness's \
+                 default model is 300,000, so Claude Code may replace older messages with a \
+                 summary on the next message.",
+            ),
+        ),
+        (
+            ClaudeCode,
+            "sonnet",
+            "500k",
+            250_000,
+            to_model("claude-sonnet-4-6"),
+            Some(
+                "The conversation is 250,000 tokens and the compaction limit on claude-sonnet-4-6 \
+                 is 200,000, so Claude Code may replace older messages with a summary on the next \
+                 message.",
+            ),
+        ),
+    ] {
+        let agent_id = agent_on(&env, project_id, harness, model, Some(start));
+        holds(&env, agent_id, size);
+        let model = changes.model.clone();
+        let outcome = change_agent(&env, project_id, agent_id, changes)
+            .await
+            .unwrap();
+        assert_eq!(SelectionChange(Some(outcome.record.model.clone())), model);
+        assert_eq!(outcome.warning.as_deref(), warning, "{outcome:?}");
+        assert_eq!(
+            saved_limit(&env, project_id, agent_id).as_deref(),
+            Some(start)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_model_switch_reads_no_session_file_and_gives_no_warning_without_a_size() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = env.agent(project_id, "a");
+    seed_session_of(&env, project_id, agent_id, 320_000);
+    let env = env.restart();
+
+    let changed = change_agent(&env, project_id, agent_id, to_model("claude-sonnet-4-6"))
+        .await
+        .unwrap();
+
+    assert_eq!(changed.record.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(changed.warning, None);
+    assert_eq!(
+        env.state.context.lookup(agent_id),
+        super::context::ContextState::Unknown,
+        "no read was started"
+    );
+}
+
+#[tokio::test]
+async fn every_reply_shows_the_limit_in_effect_and_the_record_keeps_the_saved_one() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("proj");
+    let agent_id = agent_on(
+        &env,
+        project_id,
+        switchboard_core::HarnessKind::ClaudeCode,
+        "sonnet",
+        Some("500k"),
+    );
+    let home = env.home();
+    let cancel = CancellationToken::new();
+    for (model, in_effect) in [("claude-sonnet-4-6", "auto"), ("sonnet", "500k")] {
+        let changed = change_agent(&env, project_id, agent_id, to_model(model))
+            .await
+            .unwrap();
+        let unchanged = change_agent(&env, project_id, agent_id, SelectionChanges::default())
+            .await
+            .unwrap();
+        let renamed =
+            rename_agent(&env.state, project_id, agent_id, &format!("on-{model}")).unwrap();
+        let listed = list_agents(&env.state, project_id, &home, &cancel)
+            .await
+            .unwrap();
+        for record in [
+            &changed.record,
+            &unchanged.record,
+            &renamed,
+            &listed[0].record,
+        ] {
+            assert_eq!(
+                record.compaction_limit.as_deref(),
+                Some(in_effect),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            saved_limit(&env, project_id, agent_id).as_deref(),
+            Some("500k"),
+            "{model}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn create_agent_rejects_an_invalid_selection_as_invalid_argument() {
     let mut env = TestEnv::new();
@@ -223,6 +1057,7 @@ async fn create_agent_rejects_an_invalid_selection_as_invalid_argument() {
         switchboard_core::HarnessKind::Antigravity,
         None,
         Some("high".to_owned()),
+        None,
     )
     .expect_err("Antigravity's effort is meaningful only with a model");
     assert_eq!(error_code(&err), error_code::INVALID_ARGUMENT);
@@ -2400,6 +3235,7 @@ async fn create_send_forward_and_read_leave_the_expected_files() {
         switchboard_core::HarnessKind::ClaudeCode,
         None,
         None,
+        None,
     )
     .unwrap();
     let reviewer = create_agent(
@@ -2407,6 +3243,7 @@ async fn create_send_forward_and_read_leave_the_expected_files() {
         project.id,
         "reviewer",
         switchboard_core::HarnessKind::ClaudeCode,
+        None,
         None,
         None,
     )
@@ -2809,26 +3646,36 @@ async fn concurrent_selection_changes_both_survive() {
     let barrier = env.seam(TestSeam::SelectionUpdate);
     let state = Arc::clone(&env.state);
     let first = tokio::task::spawn_blocking(move || {
-        set_agent_model_and_effort(
+        tokio::runtime::Handle::current().block_on(set_agent_model_and_effort(
             &state,
             project_id,
             agent_id,
-            &SelectionChange::set("opus"),
-            &SelectionChange::unchanged(),
-        )
+            &SelectionChanges {
+                model: SelectionChange::set("opus"),
+                effort: SelectionChange::unchanged(),
+                ..SelectionChanges::default()
+            },
+            Path::new("/nonexistent"),
+            &CancellationToken::new(),
+        ))
     });
     barrier.entered.notified().await;
     // The first holds the registry lock between its read and its write; the
     // second must wait for it rather than merge onto a stale read.
     let state = Arc::clone(&env.state);
     let second = tokio::task::spawn_blocking(move || {
-        set_agent_model_and_effort(
+        tokio::runtime::Handle::current().block_on(set_agent_model_and_effort(
             &state,
             project_id,
             agent_id,
-            &SelectionChange::unchanged(),
-            &SelectionChange::set("high"),
-        )
+            &SelectionChanges {
+                model: SelectionChange::unchanged(),
+                effort: SelectionChange::set("high"),
+                ..SelectionChanges::default()
+            },
+            Path::new("/nonexistent"),
+            &CancellationToken::new(),
+        ))
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -2838,7 +3685,7 @@ async fn concurrent_selection_changes_both_survive() {
     env.clear_seam(TestSeam::SelectionUpdate);
     barrier.release.notify_one();
     first.await.unwrap().unwrap();
-    let record = second.await.unwrap().unwrap();
+    let record = second.await.unwrap().unwrap().record;
     assert_eq!(record.model.as_deref(), Some("opus"));
     assert_eq!(record.effort.as_deref(), Some("high"));
 }
@@ -2871,6 +3718,7 @@ async fn a_workflow_runs_the_agent_an_id_names_even_after_a_rename_and_name_reus
         project_id,
         "coder",
         switchboard_core::HarnessKind::ClaudeCode,
+        None,
         None,
         None,
     )
@@ -5463,6 +6311,1647 @@ async fn an_agent_removed_or_moved_mid_turn_leaves_no_turn_open() {
     }
 }
 
+/// What stops an agent in the tests below.
+#[derive(Debug, Clone, Copy)]
+enum StoppedBy {
+    Removal,
+    FolderChange,
+    ProjectDeletion,
+}
+
+/// What the last recipient of [`window_send_whose_last_recipient_winds_down`]
+/// answers.
+const LAST_REPLY: &str = "the last recipient's reply";
+
+/// A message the window sent to every one of `recipients`, whose last
+/// recipient is winding down: its turn has ended and its harness stays open
+/// until the returned gate fires, so its actor holds work for the send and
+/// announces nothing more for it. The other recipients have answered.
+async fn window_send_whose_last_recipient_winds_down(
+    env: &TestEnv,
+    project_id: ProjectId,
+    recipients: &[AgentId],
+) -> (Uuid, Arc<Notify>) {
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    let (&last, answered) = recipients.split_last().unwrap();
+    let (park, exit) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    for &agent_id in answered {
+        env.adapter.push_for(agent_id, Script::reply("ack"));
+    }
+    env.adapter
+        .push_for(last, Script::parked(LAST_REPLY, &park).draining(&exit));
+    let sent = Uuid::now_v7();
+    for &agent_id in recipients {
+        send_message_impl(&env.state, agent_id, "go", Vec::new(), sent, &env.home())
+            .await
+            .unwrap();
+    }
+    await_open_turn(env, last, sent).await;
+    for &agent_id in answered {
+        await_journaled(env, project_id, sent, agent_id).await;
+        await_dispatcher(env, "the recipient finishes its turn", async |dispatcher| {
+            !dispatcher.has_work_for_send(agent_id, sent).await
+        })
+        .await;
+    }
+    park.notify_one();
+    await_no_open_turn(env, last).await;
+    assert!(
+        dispatcher_answer(env.state.dispatcher.has_work_for_send(last, sent)).await,
+        "the last recipient's harness is still exiting"
+    );
+    (sent, exit)
+}
+
+/// Poll until `reached` answers true of the dispatcher. Fails after
+/// [`STEP_WITHIN`], also when the dispatcher never answers.
+async fn await_dispatcher(
+    env: &TestEnv,
+    what: &str,
+    reached: impl AsyncFn(&switchboard_dispatcher::Dispatcher) -> bool,
+) {
+    within(STEP_WITHIN, what, async {
+        while !reached(&env.state.dispatcher).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// The dispatcher's answer to `question`. Fails if none comes within
+/// [`STEP_WITHIN`].
+async fn dispatcher_answer(question: impl Future<Output = bool>) -> bool {
+    within(STEP_WITHIN, "the dispatcher answered", question).await
+}
+
+/// How long one step of a test may take. On a paused clock this passes at once
+/// when nothing is left to run.
+const STEP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a wait that may run to its own 30-second timeout is given. Only on
+/// a paused clock.
+const TIMED_OUT_WITHIN: Duration = Duration::from_mins(1);
+
+/// What `step` returns. Fails if it takes longer than `limit`.
+async fn within<U>(limit: Duration, what: &str, step: impl Future<Output = U>) -> U {
+    tokio::time::timeout(limit, step)
+        .await
+        .unwrap_or_else(|_| panic!("not in time: {what}"))
+}
+
+/// What `step` of the running `task` returns. Fails if the task returns before
+/// it, or if it takes longer than [`STEP_WITHIN`].
+async fn step_of<W, U>(task: &mut W, what: &str, step: impl Future<Output = U>) -> U
+where
+    W: Future<Output: std::fmt::Debug> + Unpin,
+{
+    within(STEP_WITHIN, what, async {
+        tokio::select! {
+            biased;
+            reached = step => reached,
+            returned = task => panic!("the task returned before {what}: {returned:?}"),
+        }
+    })
+    .await
+}
+
+/// Return once every task is parked. Only on a paused clock, which Tokio moves
+/// when no task can run and no blocking work is in progress: the timer cannot
+/// fire while a task still has something to do.
+async fn every_task_parked() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// Pause the clock, run `wait` in the background, and return once it has
+/// parked: every task being parked, its first look is over, and it has not
+/// finished, so that look found nothing to return.
+async fn parked<T: Send + 'static>(
+    wait: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::time::pause();
+    let waiting = tokio::spawn(wait);
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the wait's first look ended it");
+    waiting
+}
+
+/// Change `project_id`'s folder to the returned one, in the background.
+fn change_folder(
+    env: &TestEnv,
+    project_id: ProjectId,
+) -> (
+    tokio::task::JoinHandle<Result<(), AppError>>,
+    tempfile::TempDir,
+) {
+    let folder = tempfile::TempDir::new().unwrap();
+    (change_folder_to(env, project_id, folder.path()), folder)
+}
+
+fn change_folder_to(
+    env: &TestEnv,
+    project_id: ProjectId,
+    folder: &std::path::Path,
+) -> tokio::task::JoinHandle<Result<(), AppError>> {
+    let new_path = folder.to_str().unwrap().to_owned();
+    let state = Arc::clone(&env.state);
+    tokio::spawn(async move {
+        crate::commands::set_project_directory_impl(&state, project_id, &new_path).await
+    })
+}
+
+fn delete_project(
+    env: &TestEnv,
+    project_id: ProjectId,
+) -> tokio::task::JoinHandle<Result<(), AppError>> {
+    let state = Arc::clone(&env.state);
+    tokio::spawn(async move { crate::commands::delete_project_impl(&state, project_id).await })
+}
+
+/// A folder change or a deletion that has put its project under maintenance
+/// and stopped no agent yet.
+struct HeldOperation {
+    running: tokio::task::JoinHandle<Result<(), AppError>>,
+    held: Arc<crate::state::MaintenanceBarrier>,
+    /// The folder a change moves the project to, kept for the wait to read the
+    /// project in.
+    _folder: Option<tempfile::TempDir>,
+}
+
+impl HeldOperation {
+    async fn folder_change(env: &TestEnv, project_id: ProjectId) -> Self {
+        let held = env.seam(TestSeam::Maintenance);
+        let (running, folder) = change_folder(env, project_id);
+        Self::once_held(held, running, Some(folder)).await
+    }
+
+    /// A change to the folder the project is already in.
+    async fn folder_change_in_place(env: &TestEnv, project_id: ProjectId) -> Self {
+        let project = super::read::project_readonly(&env.state, project_id).unwrap();
+        let held = env.seam(TestSeam::Maintenance);
+        let running = change_folder_to(env, project_id, &project.directory);
+        Self::once_held(held, running, None).await
+    }
+
+    async fn deletion(env: &TestEnv, project_id: ProjectId) -> Self {
+        let held = env.seam(TestSeam::Maintenance);
+        let running = delete_project(env, project_id);
+        Self::once_held(held, running, None).await
+    }
+
+    async fn once_held(
+        held: Arc<crate::state::MaintenanceBarrier>,
+        mut running: tokio::task::JoinHandle<Result<(), AppError>>,
+        folder: Option<tempfile::TempDir>,
+    ) -> Self {
+        step_of(
+            &mut running,
+            "the operation began its maintenance",
+            held.entered.notified(),
+        )
+        .await;
+        Self {
+            running,
+            held,
+            _folder: folder,
+        }
+    }
+
+    async fn finish(&mut self) {
+        self.held.release.notify_one();
+        within(STEP_WITHIN, "the operation ended", &mut self.running)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// A removal of `agent` that has looked it up and not yet claimed its slot, so
+/// an operation can start in between and own the shutdown the removal joins.
+async fn removal_held_before_its_claim(
+    env: &TestEnv,
+    agent: AgentId,
+) -> (
+    tokio::task::JoinHandle<Result<(), AppError>>,
+    Arc<crate::state::MaintenanceBarrier>,
+) {
+    let held = env.seam(TestSeam::AgentRemoval);
+    let state = Arc::clone(&env.state);
+    let mut removal =
+        tokio::spawn(async move { crate::commands::remove_agent_impl(&state, agent).await });
+    step_of(
+        &mut removal,
+        "the removal looked the agent up",
+        held.entered.notified(),
+    )
+    .await;
+    env.clear_seam(TestSeam::AgentRemoval);
+    (removal, held)
+}
+
+/// An agent whose turn has ended accepts a send until it is told to stop.
+async fn await_told_to_stop(env: &TestEnv, agent: AgentId) {
+    await_dispatcher(env, "the agent is told to stop", async |dispatcher| {
+        !dispatcher.accepts_now(agent).await
+    })
+    .await;
+}
+
+/// A message the window sent to `agent`, answered with [`LAST_REPLY`], whose
+/// harness has exited.
+async fn answered_window_send(env: &TestEnv, project_id: ProjectId, agent: AgentId) -> Uuid {
+    let sent = send_from_the_window(env, project_id, agent, "go", Script::reply(LAST_REPLY)).await;
+    await_journaled(env, project_id, sent, agent).await;
+    await_dispatcher(env, "the recipient finishes its turn", async |dispatcher| {
+        !dispatcher.has_work_for_send(agent, sent).await
+    })
+    .await;
+    sent
+}
+
+/// Whether the store write of the operation that stops an agent succeeds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StoreWrite {
+    Succeeds,
+    Fails,
+}
+
+/// A directory no file can be created in until this is dropped, so a store
+/// write there fails before it replaces anything.
+struct ReadOnly {
+    path: PathBuf,
+    writable: std::fs::Permissions,
+}
+
+impl ReadOnly {
+    fn new(path: PathBuf) -> Self {
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        Self { path, writable }
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, self.writable.clone());
+    }
+}
+
+struct FolderChangeEmitter {
+    inner: Arc<dyn switchboard_dispatcher::EventEmitter>,
+    state: std::sync::Weak<crate::state::AppState>,
+}
+
+impl switchboard_dispatcher::EventEmitter for FolderChangeEmitter {
+    fn emit(&self, name: &str, payload: serde_json::Value) {
+        if payload["type"] == "agent_idle"
+            && let Some(state) = self.state.upgrade()
+        {
+            assert!(
+                matches!(
+                    state.registry_write.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "registry_write must still be held when the folder change emits agent_idle"
+            );
+            let agent_id = serde_json::from_value(payload["agent_id"].clone()).unwrap();
+            crate::commands::lookup_agent(&state, agent_id)
+                .expect("the agent can be routed when agent_idle is emitted");
+        }
+        self.inner.emit(name, payload);
+    }
+}
+
+async fn assert_folder_change_announces_idle(write: StoreWrite) {
+    let (mut env, project_id, agents) = project_with_agents(&["working", "never-started"]);
+    let mut state = Arc::try_unwrap(env.state).ok().unwrap();
+    env.state = Arc::new_cyclic(|weak| {
+        state.emitter = Arc::new(FolderChangeEmitter {
+            inner: Arc::clone(&state.emitter),
+            state: weak.clone(),
+        });
+        state
+    });
+    let agent_id = agents[0];
+    let channel = format!("agent:{agent_id}");
+    send_from_the_window_and_hold(&env, project_id, agent_id, "go", &Arc::new(Notify::new())).await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let _read_only =
+        (write == StoreWrite::Fails).then(|| ReadOnly::new(env.state.store.root().to_path_buf()));
+
+    let moved = crate::commands::set_project_directory_impl(
+        &env.state,
+        project_id,
+        folder.path().to_str().unwrap(),
+    )
+    .await;
+    match write {
+        StoreWrite::Succeeds => moved.unwrap(),
+        StoreWrite::Fails => assert!(matches!(moved, Err(AppError::Core(_))), "{moved:?}"),
+    }
+
+    let expected: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/folder-change-agent-events.json"
+    ))
+    .unwrap();
+    let mut lifecycle = Vec::new();
+    for (name, event) in env.emitter.snapshot() {
+        match event["type"].as_str() {
+            Some("turn_end") => {
+                assert_eq!(name, channel);
+                lifecycle
+                    .push(serde_json::json!({ "type": "turn_end", "outcome": event["outcome"] }));
+            }
+            Some("agent_idle") => {
+                assert_eq!(name, channel);
+                assert_eq!(event["agent_id"], agent_id.to_string());
+                lifecycle.push(serde_json::json!({ "type": "agent_idle" }));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lifecycle, expected, "folder change event sequence");
+
+    env.adapter.push_for(agent_id, Script::reply("ack"));
+    send_message_impl(
+        &env.state,
+        agent_id,
+        "again",
+        Vec::new(),
+        Uuid::now_v7(),
+        &env.home(),
+    )
+    .await
+    .expect("the project accepts a send after agent_idle without reopening");
+}
+
+#[tokio::test]
+async fn folder_change_announces_idle_after_cancelling_a_turn() {
+    assert_folder_change_announces_idle(StoreWrite::Succeeds).await;
+}
+
+#[tokio::test]
+async fn folder_change_announces_idle_after_cancelling_a_turn_even_if_the_store_write_fails() {
+    assert_folder_change_announces_idle(StoreWrite::Fails).await;
+}
+
+/// Stop `agent_id` while its harness is still exiting, and return what the
+/// operation returned, with the folder a folder change moves the project to.
+/// The operation's shutdown waits for the harness, which exits once the actor
+/// has been told to stop.
+async fn stop_as_its_harness_exits(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    (how, write): (StoppedBy, StoreWrite),
+    exit: &Notify,
+) -> (Result<(), AppError>, tempfile::TempDir) {
+    let folder = tempfile::TempDir::new().unwrap();
+    let new_path = folder.path().to_str().unwrap().to_owned();
+    let _read_only = (write == StoreWrite::Fails).then(|| {
+        ReadOnly::new(match how {
+            // The agent's record is in the project's own registry.
+            StoppedBy::Removal => env.state.store.project_root(project_id),
+            // The project's folder, and the project itself, are in the index.
+            StoppedBy::FolderChange | StoppedBy::ProjectDeletion => {
+                env.state.store.root().to_path_buf()
+            }
+        })
+    });
+    let state = Arc::clone(&env.state);
+    let stopping = tokio::spawn(async move {
+        match how {
+            StoppedBy::Removal => crate::commands::remove_agent_impl(&state, agent_id).await,
+            StoppedBy::FolderChange => {
+                crate::commands::set_project_directory_impl(&state, project_id, &new_path).await
+            }
+            StoppedBy::ProjectDeletion => {
+                crate::commands::delete_project_impl(&state, project_id).await
+            }
+        }
+    });
+    await_told_to_stop(env, agent_id).await;
+    exit.notify_one();
+    let stopped = within(STEP_WITHIN, "the operation ended", stopping).await;
+    (stopped.unwrap(), folder)
+}
+
+/// How long a woken wait is given to return: far short of its own timeout.
+const WOKEN_WITHIN: Duration = Duration::from_secs(5);
+
+/// What a woken wait returned.
+async fn woken<T>(waiting: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once woken, not at its timeout")
+        .unwrap()
+}
+
+/// `wait_send` on `sent` with a 30-second timeout.
+fn wait_send_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    sent: Uuid,
+) -> impl Future<Output = Result<super::send::WaitSendReply, AppError>> + Send + use<> {
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    async move {
+        let budget = WaitBudget::new(Some(30), false);
+        wait_send(&state, project_id, sent, &budget, &home).await
+    }
+}
+
+/// `wait_any_send` on `sends` with a 30-second timeout.
+fn wait_any_send_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    sends: Vec<Uuid>,
+) -> impl Future<Output = Result<super::send::WaitAnySendReply, AppError>> + Send + use<> {
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    async move {
+        let budget = WaitBudget::new(Some(30), false);
+        wait_any_send(&state, project_id, sends, &budget, &home).await
+    }
+}
+
+/// `wait_agent` on `agent` with a 30-second timeout.
+fn wait_agent_on(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agent: AgentId,
+) -> impl Future<Output = Result<super::send::WaitAgentReply, AppError>> + Send + use<> {
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    async move {
+        let budget = WaitBudget::new(Some(30), false);
+        wait_agent(&state, project_id, agent, &budget, &home).await
+    }
+}
+
+/// A wait on a window send to `names`, parked on its last recipient's exiting
+/// harness, as it returns after an operation stops that recipient.
+struct WaitAcrossAStop {
+    waited: Result<super::send::WaitSendReply, AppError>,
+    stopped_agent: AgentId,
+    /// What the operation returned.
+    stopped: Result<(), AppError>,
+}
+
+/// The wait reports `agent`'s reply: the agent's session outlasts whatever
+/// stopped it.
+fn assert_reports_last_reply(reply: &super::send::WaitSendReply, agent: AgentId) {
+    let recipient = reply
+        .recipients
+        .iter()
+        .find(|recipient| recipient.agent_id == agent)
+        .map(|recipient| (recipient.status, recipient.text.as_deref()));
+    assert_eq!(
+        (reply.done, recipient),
+        (true, Some((SendStatus::Completed, Some(LAST_REPLY)))),
+        "{reply:?}"
+    );
+}
+
+fn assert_project_not_found<T: std::fmt::Debug>(waited: &Result<T, AppError>) {
+    assert!(
+        matches!(waited, Err(AppError::Core(CoreError::ProjectNotFound(_)))),
+        "{waited:?}"
+    );
+}
+
+async fn wait_parked_on_a_recipient_then_stopped(
+    how: (StoppedBy, StoreWrite),
+    names: &[&str],
+) -> WaitAcrossAStop {
+    let (env, project_id, agents) = project_with_agents(names);
+    let last = *agents.last().unwrap();
+    let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+
+    let (stopped, _folder) = stop_as_its_harness_exits(&env, project_id, last, how, &exit).await;
+
+    let waited = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .unwrap_or_else(|_| panic!("{how:?} of {names:?}: the wait ran on towards its timeout"))
+        .unwrap();
+    WaitAcrossAStop {
+        waited,
+        stopped_agent: last,
+        stopped,
+    }
+}
+
+/// The roster no longer holds a removed agent, so the wait cannot confirm its
+/// outcome and reports the turn it started.
+async fn assert_a_removal_ends_the_wait(names: &[&str]) {
+    let across =
+        wait_parked_on_a_recipient_then_stopped((StoppedBy::Removal, StoreWrite::Succeeds), names)
+            .await;
+    across.stopped.unwrap();
+    let reply = across.waited.unwrap();
+    let status = reply
+        .recipients
+        .iter()
+        .find(|recipient| recipient.agent_id == across.stopped_agent)
+        .map(|recipient| recipient.status);
+    assert_eq!(
+        (reply.done, status),
+        (true, Some(SendStatus::Started)),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_only_recipient_is_removed_as_its_harness_exits() {
+    assert_a_removal_ends_the_wait(&["only"]).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_last_unfinished_recipient_is_removed_as_its_harness_exits() {
+    assert_a_removal_ends_the_wait(&["answered", "removed"]).await;
+}
+
+async fn assert_a_folder_change_ends_the_wait(names: &[&str]) {
+    let across = wait_parked_on_a_recipient_then_stopped(
+        (StoppedBy::FolderChange, StoreWrite::Succeeds),
+        names,
+    )
+    .await;
+    across.stopped.unwrap();
+    assert_reports_last_reply(&across.waited.unwrap(), across.stopped_agent);
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_the_folder_changes_as_its_only_recipients_harness_exits() {
+    assert_a_folder_change_ends_the_wait(&["only"]).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_the_folder_changes_as_its_last_unfinished_recipients_harness_exits() {
+    assert_a_folder_change_ends_the_wait(&["answered", "moved"]).await;
+}
+
+/// The project is gone, so the wait has nothing to report.
+async fn assert_a_project_deletion_ends_the_wait(names: &[&str]) {
+    let across = wait_parked_on_a_recipient_then_stopped(
+        (StoppedBy::ProjectDeletion, StoreWrite::Succeeds),
+        names,
+    )
+    .await;
+    across.stopped.unwrap();
+    assert_project_not_found(&across.waited);
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_project_is_deleted_as_its_only_recipients_harness_exits() {
+    assert_a_project_deletion_ends_the_wait(&["only"]).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_its_project_is_deleted_as_its_last_unfinished_recipients_harness_exits()
+ {
+    assert_a_project_deletion_ends_the_wait(&["answered", "deleted"]).await;
+}
+
+/// Each operation stops the agent before its store write, so a write that
+/// fails leaves the agent stopped and the project as it was: the wait returns
+/// all the same.
+async fn assert_a_failed_store_write_ends_the_wait(how: StoppedBy) {
+    let across = wait_parked_on_a_recipient_then_stopped((how, StoreWrite::Fails), &["only"]).await;
+    assert!(
+        matches!(across.stopped, Err(AppError::Core(_))),
+        "the store write failed: {:?}",
+        across.stopped
+    );
+    assert_reports_last_reply(&across.waited.unwrap(), across.stopped_agent);
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_a_removal_stops_its_recipient_and_fails_its_store_write() {
+    assert_a_failed_store_write_ends_the_wait(StoppedBy::Removal).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_a_folder_change_stops_its_recipient_and_fails_its_store_write() {
+    assert_a_failed_store_write_ends_the_wait(StoppedBy::FolderChange).await;
+}
+
+#[tokio::test]
+async fn a_wait_returns_when_a_project_deletion_stops_its_recipient_and_fails_its_store_write() {
+    assert_a_failed_store_write_ends_the_wait(StoppedBy::ProjectDeletion).await;
+}
+
+/// A second removal of an agent whose first removal still waits for the
+/// harness returns at once, while the actor still holds the send's work: the
+/// wait it wakes parks again, and returns when the first removal ends.
+#[tokio::test]
+async fn a_wait_woken_by_a_removal_that_joined_another_returns_when_the_first_ends() {
+    let (env, project_id, agents) = project_with_agents(&["only"]);
+    let agent = agents[0];
+    let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+    let first = tokio::spawn({
+        let state = Arc::clone(&env.state);
+        async move { crate::commands::remove_agent_impl(&state, agent).await }
+    });
+    await_told_to_stop(&env, agent).await;
+    let question = env.seam(TestSeam::WorkQuestion);
+
+    within(
+        STEP_WITHIN,
+        "the removal ended",
+        crate::commands::remove_agent_impl(&env.state, agent),
+    )
+    .await
+    .unwrap();
+
+    await_work_question(&env, &question).await;
+    question.release.notify_one();
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the wait parked again");
+    exit.notify_one();
+    within(STEP_WITHIN, "the first removal ended", first)
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once the first removal had ended")
+        .unwrap()
+        .unwrap();
+    assert!(reply.done, "{reply:?}");
+}
+
+/// A removed agent never accepts a send again, so a wait for it to be idle
+/// would otherwise run to its timeout.
+#[tokio::test]
+async fn wait_agent_on_an_agent_removed_while_it_waits_reports_the_agent_gone() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    let drain = Arc::new(Notify::new());
+    let held = removal_held_at_drain(&env, project_id, agent, &drain);
+    let removal = within(STEP_WITHIN, "the removal was held", held).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    drain.notify_one();
+    within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let waited = woken(waiting).await;
+    assert!(
+        matches!(&waited, Err(AppError::AgentNotInProject { agent_id, .. }) if *agent_id == agent),
+        "{waited:?}"
+    );
+}
+
+/// The project goes while a removal still waits for the agent's harness, and
+/// takes the roster with it: the wait ends at the deletion, not when the
+/// removal does.
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_it_is_deleted_during_the_agents_removal() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    let drain = Arc::new(Notify::new());
+    let held = removal_held_at_drain(&env, project_id, agent, &drain);
+    let removal = within(STEP_WITHIN, "the removal was held", held).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    within(
+        STEP_WITHIN,
+        "the deletion ended",
+        crate::commands::delete_project_impl(&env.state, project_id),
+    )
+    .await
+    .unwrap();
+
+    assert_project_not_found(&woken(waiting).await);
+    drain.notify_one();
+    let removed = within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap();
+    assert!(
+        matches!(removed, Err(AppError::AgentRemovalUnconfirmed { .. })),
+        "{removed:?}"
+    );
+}
+
+/// `wait_agent` on an agent whose project's deletion is already stopping it
+/// when its removal, past its lookup, joins in.
+async fn assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(write: StoreWrite) {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    let (_sent, exit) =
+        window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let (removal, removing) = removal_held_before_its_claim(&env, agent).await;
+    let deletion = delete_project(&env, project_id);
+    await_told_to_stop(&env, agent).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    let read_only = (write == StoreWrite::Fails)
+        .then(|| ReadOnly::new(env.state.store.project_root(project_id)));
+    removing.release.notify_one();
+    let removed = within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap();
+    drop(read_only);
+    assert_eq!(
+        removed.is_ok(),
+        write == StoreWrite::Succeeds,
+        "{removed:?}"
+    );
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the project is still being deleted");
+    exit.notify_one();
+    within(STEP_WITHIN, "the deletion ended", deletion)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_project_not_found(&woken(waiting).await);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_removal_joined_its_deletion() {
+    assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(StoreWrite::Succeeds).await;
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_failed_removal_joined_its_deletion() {
+    assert_a_removal_joining_a_deletion_leaves_the_wait_to_the_deletion(StoreWrite::Fails).await;
+}
+
+#[tokio::test]
+async fn wait_any_send_returns_when_one_sends_last_recipient_is_removed_as_its_harness_exits() {
+    let (env, project_id, agents) = project_with_agents(&["removed", "running"]);
+    let (removed, running) = (agents[0], agents[1]);
+    let gate = Arc::new(Notify::new());
+    let held = send_from_the_window_and_hold(&env, project_id, running, "go", &gate);
+    let unfinished = within(STEP_WITHIN, "the turn was running", held).await;
+    let (sent, exit) =
+        window_send_whose_last_recipient_winds_down(&env, project_id, &[removed]).await;
+    let waiting = parked({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move {
+            wait_any_send(
+                &state,
+                project_id,
+                vec![sent, unfinished],
+                &WaitBudget::new(Some(30), false),
+                &home,
+            )
+            .await
+        }
+    })
+    .await;
+
+    stop_as_its_harness_exits(
+        &env,
+        project_id,
+        removed,
+        (StoppedBy::Removal, StoreWrite::Succeeds),
+        &exit,
+    )
+    .await
+    .0
+    .unwrap();
+
+    let reply = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .expect("the wait returned once the agent had stopped, not at its timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.any_done, reply.sends[0].done, reply.sends[1].done),
+        (true, true, false),
+        "{reply:?}"
+    );
+    gate.notify_one();
+}
+
+/// The change cancels the reply, whose end wakes the wait before the change is
+/// over.
+#[tokio::test]
+async fn a_wait_reports_the_reply_a_folder_change_cancelled() {
+    let (env, project_id, agents) = project_with_agents(&["running"]);
+    let gate = Arc::new(Notify::new());
+    let held = send_from_the_window_and_hold(&env, project_id, agents[0], "go", &gate);
+    let sent = within(STEP_WITHIN, "the turn was running", held).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+
+    let (change, _folder) = change_folder(&env, project_id);
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let reply = woken(waiting).await.unwrap();
+    assert_eq!(
+        (reply.done, reply.recipients[0].status),
+        (true, SendStatus::Cancelled),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_woken_by_another_projects_removal_during_a_folder_change_reports_the_reply() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("moved");
+    let agent = env.agent(project_id, "a");
+    let elsewhere = env.project("elsewhere");
+    let stranger = env.agent(elsewhere, "stranger");
+    let (sent, exit) =
+        window_send_whose_last_recipient_winds_down(&env, project_id, &[agent]).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+    let (change, _folder) = change_folder(&env, project_id);
+    await_told_to_stop(&env, agent).await;
+
+    within(
+        STEP_WITHIN,
+        "the removal ended",
+        crate::commands::remove_agent_impl(&env.state, stranger),
+    )
+    .await
+    .unwrap();
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+    exit.notify_one();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap(), agent);
+}
+
+/// The removal takes the agent off the roster at once and leaves the harness
+/// to the folder change, so the wait reads the turn as started, as after any
+/// removal.
+#[tokio::test]
+async fn a_wait_woken_by_a_removal_that_joined_a_folder_change_returns_when_the_change_ends() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    let (sent, exit) = window_send_whose_last_recipient_winds_down(&env, project_id, &agents).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+    let (removal, removing) = removal_held_before_its_claim(&env, agent).await;
+    let (change, _folder) = change_folder(&env, project_id);
+    await_told_to_stop(&env, agent).await;
+
+    removing.release.notify_one();
+    within(STEP_WITHIN, "the removal ended", removal)
+        .await
+        .unwrap()
+        .unwrap();
+    every_task_parked().await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+    exit.notify_one();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let reply = woken(waiting).await.unwrap();
+    assert_eq!(
+        (reply.done, reply.recipients[0].status),
+        (true, SendStatus::Started),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn wait_send_called_during_a_folder_change_reports_the_reply_after_it() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_send_on(&env, project_id, sent)).await;
+
+    change.finish().await;
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap(), agents[0]);
+}
+
+#[tokio::test]
+async fn wait_any_send_called_during_a_folder_change_reports_the_reply_after_it() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_any_send_on(&env, project_id, vec![sent])).await;
+
+    change.finish().await;
+
+    let reply = woken(waiting).await.unwrap();
+    assert!(reply.any_done, "{reply:?}");
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+}
+
+fn assert_idle_with_last_reply(reply: &super::send::WaitAgentReply) {
+    let output = reply.output.as_ref().and_then(|o| o.text.as_deref());
+    assert_eq!(
+        (reply.status, output),
+        (AgentWaitStatus::Idle, Some(LAST_REPLY)),
+        "{reply:?}"
+    );
+}
+
+/// The change has already stopped this agent, which would therefore accept a
+/// send, and is still stopping its sibling.
+#[tokio::test]
+async fn wait_agent_on_an_agent_a_folder_change_has_stopped_waits_for_the_change_to_end() {
+    let (env, project_id, agents) = project_with_agents(&["one", "two"]);
+    let mut exits = Vec::new();
+    for agent in &agents {
+        let recipient = std::slice::from_ref(agent);
+        let (_, exit) =
+            window_send_whose_last_recipient_winds_down(&env, project_id, recipient).await;
+        exits.push(exit);
+    }
+    let (change, _folder) = change_folder(&env, project_id);
+    // The change stops one agent at a time, in no set order.
+    await_dispatcher(&env, "an agent is told to stop", async |dispatcher| {
+        !dispatcher.accepts_now(agents[0]).await || !dispatcher.accepts_now(agents[1]).await
+    })
+    .await;
+    let first = usize::from(dispatcher_answer(env.state.dispatcher.accepts_now(agents[0])).await);
+    let (stopped, sibling) = (agents[first], agents[1 - first]);
+    exits[first].notify_one();
+    await_told_to_stop(&env, sibling).await;
+    assert!(dispatcher_answer(env.state.dispatcher.accepts_now(stopped)).await);
+
+    let waiting = parked(wait_agent_on(&env, project_id, stopped)).await;
+    exits[1 - first].notify_one();
+    within(STEP_WITHIN, "the folder change ended", change)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_idle_with_last_reply(&woken(waiting).await.unwrap());
+}
+
+/// A send the ledger holds needs no journal, so it still ends the wait.
+#[tokio::test]
+async fn wait_any_send_during_a_folder_change_reports_the_send_the_ledger_holds() {
+    let (env, project_id, agents) = project_with_agents(&["a", "b"]);
+    env.adapter.push_for(agents[0], Script::reply(LAST_REPLY));
+    let held = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agents[0]], "go"),
+    )
+    .await
+    .unwrap()
+    .send_id;
+    let answered = wait_done(&env, project_id, held);
+    within(STEP_WITHIN, "the send was answered", answered).await;
+    let from_the_window = answered_window_send(&env, project_id, agents[1]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+
+    let wait = wait_any_send_on(&env, project_id, vec![from_the_window, held]);
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", wait)
+        .await
+        .unwrap();
+
+    assert_eq!(started.elapsed(), Duration::ZERO, "it did not wait");
+    assert!(reply.any_done);
+    assert!(!reply.sends[0].done, "{reply:?}");
+    assert_reports_last_reply(&reply.sends[1], agents[0]);
+    change.finish().await;
+}
+
+#[tokio::test]
+async fn waits_whose_time_runs_out_during_a_folder_change_report_the_work_unfinished() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+
+    let wait = wait_send_on(&env, project_id, sent);
+    let one = within(TIMED_OUT_WITHIN, "wait_send returned", wait)
+        .await
+        .unwrap();
+    assert!(!one.done, "{one:?}");
+    let wait = wait_any_send_on(&env, project_id, vec![sent]);
+    let any = within(TIMED_OUT_WITHIN, "wait_any_send returned", wait)
+        .await
+        .unwrap();
+    assert!(!any.any_done, "{any:?}");
+    let wait = wait_agent_on(&env, project_id, agents[0]);
+    let agent = within(TIMED_OUT_WITHIN, "wait_agent returned", wait)
+        .await
+        .unwrap();
+    assert_eq!(agent.status, AgentWaitStatus::Running, "{agent:?}");
+
+    assert_eq!(started.elapsed().as_secs(), 90, "each ran its 30 seconds");
+    change.finish().await;
+}
+
+/// Run `wait` in the background until it has found its work done and before it
+/// reads a reply. Each release lets one read begin, in the order the wait
+/// names its sends. Pauses the clock.
+async fn held_before_its_replies<T: std::fmt::Debug + Send + 'static>(
+    env: &TestEnv,
+    wait: impl Future<Output = T> + Send + 'static,
+) -> (
+    tokio::task::JoinHandle<T>,
+    Arc<crate::state::MaintenanceBarrier>,
+) {
+    tokio::time::pause();
+    let found_done = env.seam(TestSeam::WaitReply);
+    let mut waiting = tokio::spawn(wait);
+    step_of(
+        &mut waiting,
+        "it found its work done",
+        found_done.entered.notified(),
+    )
+    .await;
+    every_task_parked().await;
+    env.clear_seam(TestSeam::WaitReply);
+    (waiting, found_done)
+}
+
+/// Start a folder change once `wait` has found its work done and before it
+/// reads the reply, let it read on `delay` into the wait, and return both once
+/// every task has parked. Pauses the clock.
+async fn overtaken_by_a_folder_change<T: std::fmt::Debug + Send + 'static>(
+    env: &TestEnv,
+    project_id: ProjectId,
+    delay: Duration,
+    wait: impl Future<Output = T> + Send + 'static,
+) -> (tokio::task::JoinHandle<T>, HeldOperation) {
+    let (waiting, found_done) = held_before_its_replies(env, wait).await;
+    let change = HeldOperation::folder_change(env, project_id).await;
+    tokio::time::sleep(delay).await;
+    found_done.release.notify_one();
+    every_task_parked().await;
+    (waiting, change)
+}
+
+#[tokio::test]
+async fn wait_send_overtaken_by_a_folder_change_before_its_reply_reports_it_after_the_change() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_send_on(&env, project_id, sent);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::ZERO, wait).await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+
+    change.finish().await;
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap(), agents[0]);
+}
+
+#[tokio::test]
+async fn wait_any_send_overtaken_by_a_folder_change_before_its_reply_reports_it_after_the_change() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_any_send_on(&env, project_id, vec![sent]);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::ZERO, wait).await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+
+    change.finish().await;
+
+    assert_reports_last_reply(&woken(waiting).await.unwrap().sends[0], agents[0]);
+}
+
+#[tokio::test]
+async fn wait_agent_overtaken_by_a_folder_change_before_its_output_reports_it_after_the_change() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_agent_on(&env, project_id, agents[0]);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::ZERO, wait).await;
+    assert!(!waiting.is_finished(), "the folder is still changing");
+
+    change.finish().await;
+
+    assert_idle_with_last_reply(&woken(waiting).await.unwrap());
+}
+
+/// Going back to look again keeps the deadline the call started with.
+#[tokio::test]
+async fn wait_send_overtaken_by_a_folder_change_still_ends_at_its_first_deadline() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let started = tokio::time::Instant::now();
+    let wait = wait_send_on(&env, project_id, sent);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::from_secs(20), wait).await;
+
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 30);
+    assert!(!reply.done, "{reply:?}");
+    change.finish().await;
+}
+
+#[tokio::test]
+async fn wait_agent_overtaken_by_a_folder_change_still_ends_at_its_first_deadline() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    answered_window_send(&env, project_id, agents[0]).await;
+    let started = tokio::time::Instant::now();
+    let wait = wait_agent_on(&env, project_id, agents[0]);
+    let (waiting, mut change) =
+        overtaken_by_a_folder_change(&env, project_id, Duration::from_secs(20), wait).await;
+
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 30);
+    assert_eq!(reply.status, AgentWaitStatus::Running, "{reply:?}");
+    change.finish().await;
+}
+
+/// A named pipe in place of a project's registry: a read of the roster blocks on
+/// it until [`Self::end_read`].
+///
+/// The write end belongs to a thread of its own, which closes it after
+/// [`STEP_WITHIN`] even while a deletion blocks the test on a lock the read
+/// holds.
+struct RosterPipe {
+    path: PathBuf,
+    begun: tokio::sync::oneshot::Receiver<()>,
+    contents: std::sync::mpsc::Sender<Vec<u8>>,
+    ended: bool,
+    /// Outside the project, so that a deletion leaves the pipe for `drop`.
+    _dir: tempfile::TempDir,
+}
+
+impl RosterPipe {
+    fn in_place_of_the_registry(env: &TestEnv, project_id: ProjectId) -> Self {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed: {made}");
+        let registry = registry_path(env, project_id);
+        std::fs::remove_file(&registry).unwrap();
+        std::os::unix::fs::symlink(&path, &registry).unwrap();
+        let (opened, begun) = tokio::sync::oneshot::channel();
+        let (contents, given) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn({
+            let path = path.clone();
+            move || {
+                // Returns once a read of the roster opens the other end.
+                let mut pipe = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                let _ = opened.send(());
+                if let Ok(contents) = given.recv_timeout(STEP_WITHIN) {
+                    std::io::Write::write_all(&mut pipe, &contents).unwrap();
+                }
+            }
+        });
+        Self {
+            path,
+            begun,
+            contents,
+            ended: false,
+            _dir: dir,
+        }
+    }
+
+    /// End the read, which finds `contents` in the registry. Fails if the read
+    /// was not held until now.
+    fn end_read(mut self, contents: Vec<u8>) {
+        self.contents
+            .send(contents)
+            .expect("the read of the roster was held until now");
+        self.ended = true;
+    }
+}
+
+impl Drop for RosterPipe {
+    fn drop(&mut self) {
+        // On macOS, opening the pipe again as the writer closes it can make the
+        // read miss the end of the file and block for good.
+        if self.ended {
+            return;
+        }
+        // Opening both ends never blocks. It ends an open of either end that
+        // still waits for the other, as when no read of the roster began.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+    }
+}
+
+fn registry_path(env: &TestEnv, project_id: ProjectId) -> PathBuf {
+    let root = env.state.store.project_root(project_id);
+    root.join("registry.jsonl")
+}
+
+/// A wait on a thread and a runtime of its own, so that a read of the roster
+/// that blocks it holds up neither the test nor the test's end.
+struct WaitOnAThread<T>(tokio::sync::oneshot::Receiver<T>);
+
+impl<T: std::fmt::Debug + Send + 'static> WaitOnAThread<T> {
+    fn start(wait: impl Future<Output = T> + Send + 'static) -> Self {
+        let (returned, waited) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = returned.send(runtime.block_on(wait));
+        });
+        Self(waited)
+    }
+
+    /// [`step_of`] this wait.
+    async fn until<U>(&mut self, what: &str, step: impl Future<Output = U>) -> U {
+        step_of(&mut self.0, what, step).await
+    }
+
+    async fn returned(self) -> T {
+        within(STEP_WITHIN, "the wait returned", self.0)
+            .await
+            .unwrap()
+    }
+}
+
+/// What `waiting` returns when its project is deleted while it reads the roster
+/// from `pipe`, so that the read finds no agents.
+async fn deleted_during_the_roster_read<T: std::fmt::Debug + Send + 'static>(
+    env: &TestEnv,
+    project_id: ProjectId,
+    mut waiting: WaitOnAThread<T>,
+    mut pipe: RosterPipe,
+) -> T {
+    waiting
+        .until("it read the roster", &mut pipe.begun)
+        .await
+        .unwrap();
+    waiting
+        .until("the project was deleted", delete_project(env, project_id))
+        .await
+        .unwrap()
+        .unwrap();
+    pipe.end_read(Vec::new());
+    waiting.returned().await
+}
+
+/// Unload the project, as a deletion does when it begins, and leave out its
+/// maintenance mark: a wait that looked just before finds the project so. The
+/// roster of a loaded project is read under a lock the deletion needs.
+fn unload(env: &TestEnv, project_id: ProjectId) {
+    lock(&env.state.projects).remove(&project_id);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_it_looks_in() {
+    let (env, project_id, agents) = project_with_agents(&["running"]);
+    let gate = Arc::new(Notify::new());
+    let held = send_from_the_window_and_hold(&env, project_id, agents[0], "go", &gate);
+    within(STEP_WITHIN, "the turn was running", held).await;
+    unload(&env, project_id);
+    let registry = std::fs::read(registry_path(&env, project_id)).unwrap();
+    let mut first_read = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let mut waiting = WaitOnAThread::start(wait_agent_on(&env, project_id, agents[0]));
+    waiting
+        .until("it read the roster as it started", &mut first_read.begun)
+        .await
+        .unwrap();
+    let second_read = RosterPipe::in_place_of_the_registry(&env, project_id);
+    first_read.end_read(registry);
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, second_read).await;
+
+    assert_project_not_found(&waited);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_as_it_starts() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let waiting = WaitOnAThread::start(wait_agent_on(&env, project_id, agents[0]));
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_a_deletion_empties_the_roster_before_the_reply() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let found_idle = env.seam(TestSeam::WaitReply);
+    let mut waiting = WaitOnAThread::start(wait_agent_on(&env, project_id, agents[0]));
+    waiting
+        .until("it found the agent idle", found_idle.entered.notified())
+        .await;
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    found_idle.release.notify_one();
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+/// Without the roster the finished reply cannot be read, and the message would
+/// pass for one whose outcome is unknown.
+#[tokio::test]
+async fn wait_send_reports_the_project_gone_when_a_deletion_empties_the_roster() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    unload(&env, project_id);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let waiting = WaitOnAThread::start(wait_send_on(&env, project_id, sent));
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+#[tokio::test]
+async fn wait_any_send_reports_the_project_gone_when_a_deletion_empties_the_roster() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    unload(&env, project_id);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let waiting = WaitOnAThread::start(wait_any_send_on(&env, project_id, vec![sent]));
+
+    let waited = deleted_during_the_roster_read(&env, project_id, waiting, pipe).await;
+
+    assert_project_not_found(&waited);
+}
+
+/// The reading behind a forward that names a reply and `read_workflow_run`.
+#[tokio::test]
+async fn a_send_read_without_waiting_reports_the_project_gone_when_a_deletion_empties_the_roster() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    unload(&env, project_id);
+    let pipe = RosterPipe::in_place_of_the_registry(&env, project_id);
+    let (state, home) = (Arc::clone(&env.state), env.home());
+    let reading = WaitOnAThread::start(async move {
+        super::send::current_send(&state, project_id, sent, &home)
+            .await
+            .map(|current| current.reply)
+    });
+
+    let read = deleted_during_the_roster_read(&env, project_id, reading, pipe).await;
+
+    assert_project_not_found(&read);
+}
+
+/// What `wait` returns when its project is deleted after it looked the project
+/// up to read the reply and before it opened the journal.
+async fn deleted_before_the_journal_is_read<T: std::fmt::Debug + Send + 'static>(
+    env: &TestEnv,
+    project_id: ProjectId,
+    wait: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let (mut waiting, found_done) = held_before_its_replies(env, wait).await;
+    let reading = env.seam(TestSeam::JournalRead);
+    found_done.release.notify_one();
+    step_of(
+        &mut waiting,
+        "it began to read the journal",
+        reading.entered.notified(),
+    )
+    .await;
+    env.clear_seam(TestSeam::JournalRead);
+    step_of(
+        &mut waiting,
+        "the project was deleted",
+        delete_project(env, project_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    reading.release.notify_one();
+    within(STEP_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn wait_send_reports_the_project_gone_when_it_is_deleted_before_the_journal_is_read() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let sent = answered_window_send(&env, project_id, agents[0]).await;
+    let wait = wait_send_on(&env, project_id, sent);
+
+    let waited = deleted_before_the_journal_is_read(&env, project_id, wait).await;
+
+    assert_project_not_found(&waited);
+}
+
+/// Without its journal the agent's failed last turn is unknown, and the reply
+/// before it would pass for the latest.
+#[tokio::test]
+async fn wait_agent_reports_the_project_gone_when_it_is_deleted_before_the_journal_is_read() {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    let agent = agents[0];
+    answered_window_send(&env, project_id, agent).await;
+    let failed =
+        send_from_the_window(&env, project_id, agent, "more", Script::failing("nope")).await;
+    await_journaled(&env, project_id, failed, agent).await;
+    await_dispatcher(&env, "the failed turn ends", async |dispatcher| {
+        !dispatcher.has_work_for_send(agent, failed).await
+    })
+    .await;
+    let wait = wait_agent_on(&env, project_id, agent);
+
+    let waited = deleted_before_the_journal_is_read(&env, project_id, wait).await;
+
+    assert_project_not_found(&waited);
+}
+
+/// One read is refused by the folder change and another takes all the time the
+/// call has left: neither costs the caller the reply that needed no read.
+#[tokio::test]
+async fn wait_any_send_keeps_a_finished_reply_when_a_folder_change_and_a_slow_read_end_the_call() {
+    let (env, project_id, agents) = project_with_agents(&["held", "slow", "refused"]);
+    env.adapter.push_for(agents[0], Script::reply(LAST_REPLY));
+    let held = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agents[0]], "go"),
+    )
+    .await
+    .unwrap()
+    .send_id;
+    let answered = wait_done(&env, project_id, held);
+    within(STEP_WITHIN, "the send was answered", answered).await;
+    let slow = answered_window_send(&env, project_id, agents[1]).await;
+    let refused = answered_window_send(&env, project_id, agents[2]).await;
+    let wait = wait_any_send_on(&env, project_id, vec![held, slow, refused]);
+    let (mut waiting, found_done) = held_before_its_replies(&env, wait).await;
+    let slow_read = env.seam(TestSeam::JournalRead);
+    found_done.release.notify_one();
+    step_of(
+        &mut waiting,
+        "it began to read the journal",
+        slow_read.entered.notified(),
+    )
+    .await;
+    env.clear_seam(TestSeam::JournalRead);
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    found_done.release.notify_one();
+
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(reply.any_done, "{reply:?}");
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+    assert!(!reply.sends[1].done && !reply.sends[2].done, "{reply:?}");
+    change.finish().await;
+}
+
+/// One read finds the project deleted and another takes all the time the call
+/// has left, so the call has none in which to look again.
+#[tokio::test]
+async fn wait_any_send_reports_the_project_gone_when_a_deletion_and_a_slow_read_end_the_call() {
+    let (env, project_id, agents) = project_with_agents(&["slow", "refused"]);
+    let slow = answered_window_send(&env, project_id, agents[0]).await;
+    let refused = answered_window_send(&env, project_id, agents[1]).await;
+    let wait = wait_any_send_on(&env, project_id, vec![slow, refused]);
+    let (mut waiting, found_done) = held_before_its_replies(&env, wait).await;
+    let slow_read = env.seam(TestSeam::JournalRead);
+    found_done.release.notify_one();
+    step_of(
+        &mut waiting,
+        "it began to read the journal",
+        slow_read.entered.notified(),
+    )
+    .await;
+    env.clear_seam(TestSeam::JournalRead);
+    within(
+        STEP_WITHIN,
+        "the deletion ended",
+        delete_project(&env, project_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    found_done.release.notify_one();
+
+    let waited = within(TIMED_OUT_WITHIN, "the wait returned", waiting).await;
+    assert_project_not_found(&waited.unwrap());
+}
+
+/// `wait_any_send` on two answered messages from the window, which has read
+/// the first's reply and is held before the second's.
+async fn wait_any_send_between_two_replies(
+    env: &TestEnv,
+    project_id: ProjectId,
+    agents: &[AgentId],
+) -> (
+    tokio::task::JoinHandle<Result<super::send::WaitAnySendReply, AppError>>,
+    Arc<crate::state::MaintenanceBarrier>,
+) {
+    let first = answered_window_send(env, project_id, agents[0]).await;
+    let second = answered_window_send(env, project_id, agents[1]).await;
+    let wait = wait_any_send_on(env, project_id, vec![first, second]);
+    let (waiting, found_done) = held_before_its_replies(env, wait).await;
+    found_done.release.notify_one();
+    every_task_parked().await;
+    (waiting, found_done)
+}
+
+#[tokio::test]
+async fn wait_any_send_returns_a_reply_it_has_read_when_a_folder_change_begins_before_the_next() {
+    let (env, project_id, agents) = project_with_agents(&["a", "b"]);
+    let (waiting, found_done) = wait_any_send_between_two_replies(&env, project_id, &agents).await;
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+
+    found_done.release.notify_one();
+    every_task_parked().await;
+
+    assert!(waiting.is_finished(), "it did not wait for the change");
+    let reply = waiting.await.unwrap().unwrap();
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+    assert!(!reply.sends[1].done, "{reply:?}");
+    change.finish().await;
+}
+
+#[tokio::test]
+async fn wait_any_send_returns_a_reply_it_has_read_when_the_project_is_deleted_before_the_next() {
+    let (env, project_id, agents) = project_with_agents(&["a", "b"]);
+    let (waiting, found_done) = wait_any_send_between_two_replies(&env, project_id, &agents).await;
+    within(
+        STEP_WITHIN,
+        "the deletion ended",
+        delete_project(&env, project_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    found_done.release.notify_one();
+
+    let reply = within(TIMED_OUT_WITHIN, "the wait returned", waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_reports_last_reply(&reply.sends[0], agents[0]);
+    assert!(!reply.sends[1].done, "{reply:?}");
+}
+
+/// A project nothing has opened: an operation on it has no agent to stop.
+fn unopened_project() -> (TestEnv, ProjectId, AgentId) {
+    let (env, project_id, agents) = project_with_agents(&["a"]);
+    assert!(lock(&env.state.projects).is_empty());
+    assert!(lock(&env.state.agents_by_id).is_empty());
+    (env, project_id, agents[0])
+}
+
+#[tokio::test]
+async fn wait_send_on_an_unopened_project_returns_when_its_folder_has_changed() {
+    let (env, project_id, _) = unopened_project();
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_send_on(&env, project_id, Uuid::now_v7())).await;
+
+    change.finish().await;
+
+    let reply = woken(waiting).await.unwrap();
+    assert!(reply.done, "no send by that id: {reply:?}");
+}
+
+#[tokio::test]
+async fn wait_agent_on_an_unopened_project_returns_when_its_folder_has_changed() {
+    let (env, project_id, agent) = unopened_project();
+    let mut change = HeldOperation::folder_change(&env, project_id).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    change.finish().await;
+
+    let reply = woken(waiting).await.unwrap();
+    assert_eq!(reply.status, AgentWaitStatus::Idle, "{reply:?}");
+}
+
+#[tokio::test]
+async fn wait_send_on_an_unopened_project_returns_when_it_is_deleted() {
+    let (env, project_id, _) = unopened_project();
+    let mut deletion = HeldOperation::deletion(&env, project_id).await;
+    let waiting = parked(wait_send_on(&env, project_id, Uuid::now_v7())).await;
+
+    deletion.finish().await;
+
+    assert_project_not_found(&woken(waiting).await);
+}
+
+#[tokio::test]
+async fn wait_agent_on_an_unopened_project_returns_when_it_is_deleted() {
+    let (env, project_id, agent) = unopened_project();
+    let mut deletion = HeldOperation::deletion(&env, project_id).await;
+    let waiting = parked(wait_agent_on(&env, project_id, agent)).await;
+
+    deletion.finish().await;
+
+    assert_project_not_found(&woken(waiting).await);
+}
+
 #[tokio::test]
 async fn wait_any_send_waits_on_a_window_send_beside_one_it_holds() {
     let (env, project_id, agents) = project_with_agents(&["a", "b"]);
@@ -5669,6 +8158,7 @@ async fn changes_that_start_no_turn_notify_the_window_without_waiting() {
         switchboard_core::HarnessKind::ClaudeCode,
         None,
         None,
+        None,
     )
     .unwrap();
     rename_agent(&env.state, project_id, agents[0], "renamed").unwrap();
@@ -5788,13 +8278,18 @@ async fn a_window_model_change_and_an_ops_effort_change_made_together_both_survi
     barrier.entered.notified().await;
     let state = Arc::clone(&env.state);
     let orchestrator = tokio::task::spawn_blocking(move || {
-        set_agent_model_and_effort(
+        tokio::runtime::Handle::current().block_on(set_agent_model_and_effort(
             &state,
             project_id,
             agent_id,
-            &SelectionChange::unchanged(),
-            &SelectionChange::set("high"),
-        )
+            &SelectionChanges {
+                model: SelectionChange::unchanged(),
+                effort: SelectionChange::set("high"),
+                ..SelectionChanges::default()
+            },
+            Path::new("/nonexistent"),
+            &CancellationToken::new(),
+        ))
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -5804,7 +8299,7 @@ async fn a_window_model_change_and_an_ops_effort_change_made_together_both_survi
     env.clear_seam(TestSeam::SelectionUpdate);
     barrier.release.notify_one();
     window.await.unwrap().unwrap();
-    let record = orchestrator.await.unwrap().unwrap();
+    let record = orchestrator.await.unwrap().unwrap().record;
     assert_eq!(record.model.as_deref(), Some("opus"));
     assert_eq!(record.effort.as_deref(), Some("high"));
 }
@@ -5963,13 +8458,30 @@ async fn a_workflow_step_naming_an_agent_created_after_the_window_answered_is_re
 
 // --- context fullness ------------------------------------------------------------
 
+/// The figures of a Claude agent with no model set, whose limit is the window
+/// when that is no larger than its saved 1M.
 #[allow(clippy::cast_precision_loss)] // Test figures are small.
 fn context_figures(used: u64, window: u32) -> super::context::ContextFigures {
+    let fraction = used as f64 / f64::from(window);
     super::context::ContextFigures {
         used_tokens: used,
         window_tokens: window,
-        fraction: used as f64 / f64::from(window),
+        window_fraction: fraction,
+        compaction_limit_tokens: window,
+        compaction_limit_fraction: fraction,
     }
+}
+
+/// `context` as a caller reads it for a Sonnet agent on Auto whose turn ended
+/// at 350,000 tokens in a 1M window.
+fn sonnet_on_auto_context() -> serde_json::Value {
+    serde_json::json!({
+        "used_tokens": 350_000,
+        "window_tokens": 1_000_000,
+        "window_fraction": 0.35,
+        "compaction_limit_tokens": 400_000,
+        "compaction_limit_fraction": 0.875,
+    })
 }
 
 /// A seeded Claude turn's figures: the parser's after-turn count for the
@@ -6033,6 +8545,124 @@ async fn list_agents_reports_the_context_a_live_turn_ended_with() {
     .unwrap();
     assert_eq!(listed[0].context, Some(context_figures(1_200, 200_000)));
     assert!(!listed[0].context_pending);
+}
+
+#[tokio::test]
+async fn list_agents_measures_the_context_against_the_limit_the_agent_has_now() {
+    let mut env =
+        TestEnv::with_scripts(vec![Script::reply("ack").with_context(350_000, 1_000_000)]);
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agent_id], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    let cancel = CancellationToken::new();
+    let home = env.home();
+
+    let listed = list_agents(&env.state, project_id, &home, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].context, Some(context_figures(350_000, 1_000_000)));
+
+    // No turn has run since: only the agent's record changed.
+    env.put_on_sonnet_auto(agent_id);
+    let listed = list_agents(&env.state, project_id, &home, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(listed[0])["context"],
+        sonnet_on_auto_context()
+    );
+}
+
+#[tokio::test]
+async fn a_finished_reply_carries_the_context_of_an_agent_in_a_project_that_is_not_loaded() {
+    let mut env =
+        TestEnv::with_scripts(vec![Script::reply("ack").with_context(350_000, 1_000_000)]);
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    env.put_on_sonnet_auto(agent_id);
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![agent_id], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    unload(&env, project_id);
+    lock(&env.state.agents_by_id).clear();
+
+    let latest = read_latest_reply(&env.state, project_id, agent_id, &env.home())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(latest)["context"],
+        sonnet_on_auto_context()
+    );
+    let waited = wait_done(&env, project_id, receipt.send_id).await;
+    assert_eq!(
+        serde_json::json!(waited)["recipients"][0]["context"],
+        sonnet_on_auto_context()
+    );
+    let any = wait_any_send(
+        &env.state,
+        project_id,
+        vec![receipt.send_id],
+        &short(),
+        &env.home(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::json!(any)["sends"][0]["recipients"][0]["context"],
+        sonnet_on_auto_context()
+    );
+    assert!(
+        !lock(&env.state.projects).contains_key(&project_id),
+        "the project was read without being loaded"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_wait_leaves_out_the_context_of_a_recipient_removed_since() {
+    let mut env = TestEnv::with_scripts(vec![
+        Script::reply("ack").with_context(1_200, 200_000),
+        Script::reply("ack").with_context(1_200, 200_000),
+    ]);
+    let project_id = env.project("p");
+    let (kept, removed) = (
+        env.agent(project_id, "kept"),
+        env.agent(project_id, "removed"),
+    );
+    let receipt = send_now(
+        env.handle(),
+        env.home(),
+        text_send(project_id, vec![kept, removed], "hi"),
+    )
+    .await
+    .unwrap();
+    wait_done(&env, project_id, receipt.send_id).await;
+    crate::commands::remove_agent_impl(&env.state, removed)
+        .await
+        .unwrap();
+
+    let reply = wait_done(&env, project_id, receipt.send_id).await;
+
+    let recipient = |id: AgentId| {
+        let found = reply.recipients.iter().find(|r| r.agent_id == id).unwrap();
+        (found.status, found.context)
+    };
+    assert_eq!(
+        recipient(kept),
+        (SendStatus::Completed, Some(context_figures(1_200, 200_000)))
+    );
+    assert_eq!(recipient(removed), (SendStatus::Completed, None));
 }
 
 #[tokio::test]
@@ -6155,7 +8785,36 @@ async fn read_latest_reply_records_the_figures_it_parsed() {
         .unwrap();
     assert_eq!(
         env.state.context.lookup(agent_id),
-        super::context::ContextState::Known(Some(context_figures(SEEDED_AFTER_TURN, 200_000)))
+        super::context::ContextState::Known(Some(super::context::ContextReading {
+            used_tokens: Some(SEEDED_AFTER_TURN),
+            window_tokens: Some(200_000),
+        }))
+    );
+}
+
+#[tokio::test]
+async fn read_latest_reply_measures_the_context_against_the_limit_the_agent_has_after_its_read() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let at = Utc::now() - chrono::Duration::hours(1);
+    env.seed_claude_turns(project_id, agent_id, &[("one", "answer", "a1", at)]);
+    save_window_for(&env, project_id, agent_id, "a1", 1_000_000);
+    let reading = env.seam(TestSeam::JournalRead);
+    let call = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move { read_latest_reply(&state, project_id, agent_id, &home).await }
+    });
+    within(STEP_WITHIN, "the read began", reading.entered.notified()).await;
+    env.clear_seam(TestSeam::JournalRead);
+
+    env.put_on_sonnet_auto(agent_id);
+    reading.release.notify_one();
+
+    let context = call.await.unwrap().unwrap().context.unwrap();
+    assert_eq!(
+        (context.window_tokens, context.compaction_limit_tokens),
+        (1_000_000, 400_000)
     );
 }
 
@@ -6195,6 +8854,42 @@ async fn list_agents_reports_pending_context_when_a_read_outlasts_its_wait() {
         super::context::ContextState::Known(None),
         "the read finished on its own"
     );
+}
+
+/// The listing's wait for a session file can outlast a change of the agent's
+/// model or limit, so the record it started with is out of date by the time it
+/// answers.
+#[tokio::test(start_paused = true)]
+async fn list_agents_answers_with_the_record_as_it_is_after_its_context_wait() {
+    let mut env = TestEnv::new();
+    let project_id = env.project("p");
+    let agent_id = env.agent(project_id, "a");
+    let gate = Arc::new(Notify::new());
+    let _reading = env.state.context.ensure_reading(agent_id, {
+        let gate = Arc::clone(&gate);
+        async move {
+            gate.notified().await;
+            Ok(switchboard_harness::LoadedTranscript::default())
+        }
+    });
+    let call = tokio::spawn({
+        let (state, home) = (Arc::clone(&env.state), env.home());
+        async move { list_agents(&state, project_id, &home, &CancellationToken::new()).await }
+    });
+    // One virtual second in: the call is inside its five-second wait.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    env.state.context.note_live(
+        agent_id,
+        Utc::now(),
+        &super::test_support::turn_usage(350_000, Some(1_000_000)),
+    );
+    env.put_on_sonnet_auto(agent_id);
+    gate.notify_one();
+
+    let listed = serde_json::json!(call.await.unwrap().unwrap());
+
+    assert_eq!(listed[0]["context"], sonnet_on_auto_context());
+    assert_eq!(listed[0]["model"], "sonnet");
 }
 
 #[tokio::test(start_paused = true)]
@@ -7215,6 +9910,37 @@ fn fork_of(receipt: &ForkReceipt) -> switchboard_core::AgentRecord {
 }
 
 #[tokio::test]
+async fn a_fork_receipt_shows_the_limit_in_effect_and_the_fork_keeps_the_saved_one() {
+    let (env, project_id, source) = forkable_source();
+    crate::commands::open_project_impl(&env.state, project_id).unwrap();
+    crate::commands::change_agent_selection_impl(
+        &env.state,
+        source,
+        &SelectionChanges {
+            compaction_limit: SelectionChange::set("500k"),
+            ..to_model("claude-sonnet-4-6")
+        },
+    )
+    .unwrap();
+
+    let receipt = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
+        .await
+        .unwrap();
+    let again = fork_now(&env, fork_request(project_id, source, "branch", Some("k")))
+        .await
+        .unwrap();
+
+    for receipt in [&receipt, &again] {
+        let fork = fork_of(receipt);
+        assert_eq!(fork.compaction_limit.as_deref(), Some("auto"));
+        assert_eq!(
+            saved_limit(&env, project_id, fork.id).as_deref(),
+            Some("500k")
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_fork_of_an_idle_source_sends_and_holds_the_sources_turns_and_the_reply() {
     let (env, project_id, source) = forkable_source();
     let receipt = fork_now(&env, fork_request(project_id, source, "branch", None))
@@ -7782,6 +10508,41 @@ async fn a_fork_requested_while_the_source_still_holds_its_session_waits_for_the
     let done = wait_done(&env, project_id, receipt.send.send_id).await;
     assert_eq!(done.recipients[0].text.as_deref(), Some("ack: branch"));
     assert_eq!(roster(&env, project_id).len(), 2);
+}
+
+/// The source lets go of its session while its project is under maintenance,
+/// which wakes the fork when no agent of the project can be looked up.
+#[tokio::test(start_paused = true)]
+async fn a_fork_whose_source_is_released_during_a_folder_change_waits_for_the_change_to_end() {
+    let (mut env, project_id, source) = forkable_source();
+    let elsewhere = env.project("elsewhere");
+    let stranger = env.agent(elsewhere, "stranger");
+    let held = source_holding_its_session_after_a_reply(&env, project_id, source);
+    let drain = within(STEP_WITHIN, "the source held its session", held).await;
+    let task = spawn_fork(&env, fork_request(project_id, source, "branch", None));
+    every_task_parked().await;
+    assert!(!task.is_finished(), "waiting for the release");
+    // In place, because Claude forks a session only in the folder it ran in.
+    let mut change = HeldOperation::folder_change_in_place(&env, project_id).await;
+
+    drain.notify_one();
+    within(
+        STEP_WITHIN,
+        "the removal ended",
+        crate::commands::remove_agent_impl(&env.state, stranger),
+    )
+    .await
+    .unwrap();
+    every_task_parked().await;
+    assert!(!dispatcher_answer(env.state.dispatcher.has_pending_work(source)).await);
+    assert!(!task.is_finished(), "the folder is still changing");
+    change.finish().await;
+
+    let receipt = within(STEP_WITHIN, "the fork returned", task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(receipt.fork.is_some(), "{receipt:?}");
 }
 
 #[tokio::test(start_paused = true)]

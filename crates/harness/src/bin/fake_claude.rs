@@ -21,6 +21,9 @@
 //!   `// pgid_to:<path>` — write the child's own process-group id (decimal
 //!     ASCII, single line) to the given path before streaming. Tests use
 //!     this to assert the adapter put us in our own process group.
+//!   `// argv_to:<path>` — write every argument after the binary name to the
+//!     given path, one per line. Tests use it to check the flags the adapter
+//!     passed. Same directive as `fake_codex`'s.
 //!   `// home_to:<path>` — write the child's `HOME` environment variable
 //!     (single line; empty when unset) to the given path. Tests use this to
 //!     assert the adapter ran us under the home it resolved the session file
@@ -89,6 +92,11 @@ fn main() {
             // blocks forever — exactly the deadlock the stdin-EOF test guards.
             let mut sink = String::new();
             io::stdin().lock().read_to_string(&mut sink).ok();
+            continue;
+        }
+
+        if let Some(path) = line.strip_prefix("// argv_to:") {
+            std::fs::write(path.trim(), args[1..].join("\n")).ok();
             continue;
         }
 

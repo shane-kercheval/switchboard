@@ -37,6 +37,7 @@ fn codex_agent() -> AgentRecord {
         effort: None,
         model_choices: Vec::new(),
         effort_choices: Vec::new(),
+        compaction_limit: None,
         forked_from_session: None,
         id: Uuid::now_v7(),
         project_id: Uuid::now_v7(),
@@ -2052,6 +2053,21 @@ async fn a_turn_reads_the_codex_version_in_its_own_folder() {
     )
     .await;
     assert!(!argv.iter().any(|arg| arg == "--trust"), "{argv:?}");
+}
+
+#[tokio::test]
+async fn a_turn_hands_the_process_its_context_window() {
+    let agent = AgentRecord {
+        compaction_limit: Some("828k".to_owned()),
+        ..codex_agent()
+    };
+    let (_, argv) = turn_with_own_server(&agent, "").await;
+    assert!(
+        argv[..separator_at(&argv)]
+            .windows(2)
+            .any(|pair| pair == ["-c", "model_context_window=872000"]),
+        "{argv:?}"
+    );
 }
 
 #[tokio::test]

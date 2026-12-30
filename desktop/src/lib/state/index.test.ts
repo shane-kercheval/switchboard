@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord, NormalizedEvent } from "$lib/types";
 import { HEARTBEAT_TIMEOUT_MS } from "$lib/types";
+import { DEFAULT_COMPACTION_LIMIT } from "$lib/compactionLimit";
 
 // Capture the listener callback per channel so we can fire events on our
 // own timeline. The state module subscribes one channel per agent
@@ -54,6 +55,7 @@ function agentRecord(
     effort: null,
     model_choices: [],
     effort_choices: [],
+    compaction_limit: DEFAULT_COMPACTION_LIMIT[harness],
     created_at: "2026-05-15T00:00:00Z",
   };
 }

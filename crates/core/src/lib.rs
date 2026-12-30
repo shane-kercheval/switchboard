@@ -31,7 +31,7 @@ pub use attachment::{
 };
 pub use directory::Directory;
 pub use error::{CoreError, Result};
-pub use harness::{HarnessKind, SelectionAxis};
+pub use harness::{AUTO_COMPACTION_LIMIT, HarnessKind, SelectionAxis};
 pub use ids::ProjectId;
 pub use io::{append_jsonl, edit_yaml_mapping, read_jsonl, read_yaml, write_yaml};
 pub use journal::{JournalRecord, SendId};

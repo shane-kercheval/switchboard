@@ -2,5 +2,6 @@
   "model_choices": ["gpt-6.2-sol", "gpt-6-luna"],
   "effort_choices": ["ultra"],
   "default_model": "gpt-6-luna",
-  "default_effort": "ultra"
+  "default_effort": "ultra",
+  "default_compaction_limit": "auto"
 }

@@ -1,4 +1,4 @@
-.PHONY: dev build open run install-app uninstall-app debug-app uninstall-debug-app deploy test test-browser lint fmt check check-rust check-frontend clean clean-stale install ios-crypto check-ios test-live test-live-claude test-live-codex test-live-antigravity cli-surface test-scripts set-version release-compile release-bundle release-build
+.PHONY: dev build open run install-app uninstall-app debug-app uninstall-debug-app deploy test test-browser lint fmt check check-rust check-frontend check-frontend-no-browser clean clean-stale install ios-crypto check-ios test-live test-live-claude test-live-codex test-live-antigravity cli-surface test-scripts set-version release-compile release-bundle release-build
 
 # Crates that carry live (`#[ignore]`-gated) harness tests.
 LIVE_PKGS := -p switchboard-harness -p switchboard-dispatcher -p switchboard-app
@@ -248,7 +248,7 @@ test: $(PNPM_STAMP)
 # Real-WebKit frontend tests (Vitest browser mode) for the layout-coupled slice
 # jsdom can't see. Kept out of `test` so the fast jsdom inner loop stays offline
 # and quick. Ensures the WebKit binary first (idempotent, near-instant when
-# already present) so this target — and `check`, which inlines it — is
+# already present) so this target — and `check`, which runs it — is
 # self-sufficient on a checkout that never ran `playwright install` by hand.
 test-browser: $(PNPM_STAMP)
 	$(DESKTOP) exec playwright install webkit
@@ -270,14 +270,16 @@ check-rust:
 	$(NO_INCR) cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 	$(NO_INCR) cargo test --workspace --all-features --locked
 
-check-frontend:
+# The frontend checks that need no Mac: CI runs this target on Linux, so keep
+# anything macOS-only out of it.
+check-frontend-no-browser:
 	pnpm install --frozen-lockfile
 	$(DESKTOP) lint
 	$(DESKTOP) check
 	pnpm format:check
 	$(DESKTOP) test
-	$(DESKTOP) exec playwright install webkit
-	$(DESKTOP) test:browser
+
+check-frontend: check-frontend-no-browser test-browser
 
 check: check-rust check-frontend test-scripts
 

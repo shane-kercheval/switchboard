@@ -22,8 +22,8 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust lint + test (macos-15)
-    runs-on: macos-15
+    name: Rust lint + test (macos-26)
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -36,16 +36,18 @@ jobs:
       # Keep manifests in rust-cache's fallback-able key suffix so dependency
       # changes can reuse prior artifacts. Pin the action because its key
       # derivation determines whether otherwise valid caches remain reachable.
+      # The key names the runner because rust-cache's own key leaves out the
+      # macOS version, and C dependencies are compiled against its SDK.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: check
+          shared-key: check-macos-26
 
       - name: make check-rust
         run: make check-rust
 
   frontend:
-    name: Frontend lint + test (macos-15)
-    runs-on: macos-15
+    name: Frontend lint + test (ubuntu-26.04)
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -60,11 +62,35 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
 
+      - name: make check-frontend-no-browser
+        run: make check-frontend-no-browser
+
+  # These share a job because each is short and every Mac job waits for a scarce
+  # hosted runner.
+  browser-and-scripts:
+    name: Browser + dev script tests (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          # Keep in sync with `packageManager` in package.json.
+          version: 11.1.1
+
+      # The signature check runs scripts/minisign-verify.mjs, so its tests run
+      # on the Node version the release workflow uses.
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
       # The browser test suite drives Playwright's WebKit build (~100MB). Cache
-      # it on the macOS path (runner is macos-15) so it downloads once instead
-      # of every push; `make check-frontend` reinstalls idempotently on a miss.
-      # restore-keys lets an unrelated lockfile bump reuse the prior browser
-      # when the resolved Playwright version is unchanged.
+      # it so it downloads once instead of every push; `make test-browser`
+      # reinstalls idempotently on a miss. restore-keys lets an unrelated
+      # lockfile bump reuse the prior browser when the resolved Playwright
+      # version is unchanged.
       - name: Cache Playwright browsers
         uses: actions/cache@v6
         with:
@@ -73,30 +99,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-playwright-
 
-      - name: make check-frontend
-        run: make check-frontend
-
-  scripts:
-    name: Dev script tests (macos-15)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      # The signature check runs scripts/minisign-verify.mjs, so its tests run
-      # on the Node version the release workflow uses.
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
+      - name: make test-browser
+        run: make test-browser
 
       # Fake CLIs stand in for codex, claude and agy, so no harness is
-      # installed and nothing needs credentials.
+      # installed and nothing needs credentials. Runs after a browser failure
+      # too, so one suite's failure does not hide the other's result.
       - name: make test-scripts
+        if: ${{ !cancelled() }}
         run: make test-scripts
 
   ios:
-    name: iOS build + test (macos-15)
-    runs-on: macos-15
+    name: iOS build + test (macos-26)
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -108,7 +123,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: ios
+          shared-key: ios-macos-26
 
       - name: Xcode version
         run: xcodebuild -version

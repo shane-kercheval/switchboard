@@ -99,8 +99,8 @@ pub struct ContextWindowSnapshot {
 /// for Claude like [`ContextWindowSnapshot`], but a compaction makes no
 /// assistant call, so it is keyed by the `compact_boundary` record's `uuid`,
 /// which the session file carries on the same record. The loader reattaches it
-/// to the compaction's marker, so the context bar divides the compacted size by
-/// the window the compaction actually ran with, not the previous reply's.
+/// to the compaction's marker, so the context figures use the window the
+/// compaction actually ran with, not the previous reply's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionWindowSnapshot {
     pub context_window: u32,

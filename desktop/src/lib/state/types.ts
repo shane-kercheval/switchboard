@@ -272,10 +272,8 @@ export type ContextReportRequest = {
 /// **Three separate fields for three separate concerns** (deliberately
 /// not collapsed into a single `status` enum):
 ///
-/// - `run_status`: pure dispatch lifecycle. **Sole sendability signal**
-///   when combined with `hydration_status`. After a failed turn, the agent
-///   IS sendable again — `run_status` flips back to `"idle"` on `AgentIdle`
-///   regardless of whether the turn succeeded or failed.
+/// - `run_status`: dispatch lifecycle. `agent_idle` ends `"processing"`
+///   regardless of the turn's outcome.
 /// - `last_error`: runtime record of the most-recent failure. The agent card
 ///   shows its message as "Last turn failed"; the transcript shows the failure
 ///   as a failed agent turn. No surface reads a failure's *kind* — the usage
@@ -283,26 +281,14 @@ export type ContextReportRequest = {
 ///   its account quota state on every turn end regardless of outcome. Does NOT
 ///   gate Send. Cleared when the next turn starts.
 /// - `in_flight_turn_id`: heartbeat scope. The turn the timer is tracking.
-///
-/// Conflating these (e.g., a status enum with `"errored"`) would force the
-/// "send" gate to also encode "last turn health," which is the wrong
-/// semantic — a transient failure shouldn't paint the agent as unusable.
 export type AgentRuntime = {
   agent_id: AgentId;
-  /// Three-state dispatch lifecycle. **Sole sendability signal** when
-  /// combined with `hydration_status`:
+  /// Three-state dispatch lifecycle.
   ///
-  /// - `"idle"` — dispatcher will accept a new send. Compose-bar Send enabled.
-  /// - `"starting"` — user clicked Send; the send has been accepted (a
-  ///   `message_id` minted) but the correlated `TurnStart` hasn't arrived
-  ///   yet. Compose-bar Send disabled. Without this state, a second click in
-  ///   the gap between user-submit and backend-emit would slip through the
-  ///   frontend gate and surface a confusing `Busy` error from the
-  ///   dispatcher. An idle recipient leaves this state almost immediately
-  ///   (TurnStart arrives at once); a busy recipient's send is queued
-  ///   server-side and stays in `"starting"` until its turn later dispatches.
-  /// - `"processing"` — the correlated `TurnStart` has arrived; the backend's
-  ///   `AgentIdleGuard` is held. Compose-bar Send disabled.
+  /// - `"idle"` means no turn is running. `pending_sends` can still hold a
+  ///   message sent as the last turn ended.
+  /// - `"starting"` tracks a pending send before its `TurnStart`.
+  /// - `"processing"` is the state between `TurnStart` and `agent_idle`.
   ///
   /// **`message_id` correlation.** `send_message` returns a `message_id`
   /// (the accepted-send receipt), recorded in `pending_message_id` while
@@ -325,8 +311,7 @@ export type AgentRuntime = {
   /// legal paths** from `starting` back to `idle` without going through
   /// `processing`, and only when they remove the last queued entry: while
   /// another remains, it is next to start (`runStatusAfterPendingRemoved`).
-  /// `agent_idle` is guarded to only flip `processing → idle` (a stray
-  /// `agent_idle` in the starting window must not race the gate open).
+  /// `agent_idle` only flips `processing → idle`, so it cannot clear a pending start.
   ///
   /// **Stuck-in-starting diagnostic.** If an agent remains in `"starting"`
   /// indefinitely with no queued backlog ahead of it, either: (a) the

@@ -533,10 +533,80 @@ fn assert_compaction_limit_documentation(metadata: &rmcp::model::Tool) {
             "{tool} should list {harness}'s limits"
         );
     }
-    assert!(
-        line_after(description, "- claude_code: auto", tool)
-            .contains("Only auto on claude-opus-4-6"),
-        "{tool} should name the models too small for a size"
+    // An omitted limit takes the value in Settings on a create and is kept on a
+    // change, so neither line may call its value a default.
+    for (prefix, harness) in [
+        ("- claude_code: auto", HarnessKind::ClaudeCode),
+        ("- codex: auto", HarnessKind::Codex),
+    ] {
+        let line = line_after(description, prefix, tool);
+        let value = harness.default_compaction_limit().unwrap();
+        assert!(
+            line.contains(&format!("Settings hold {value} unless changed."))
+                && !line.contains("default"),
+            "{tool}: {line}"
+        );
+        assert_auto_sizes(line, model_list::for_harness(harness).unwrap(), tool);
+    }
+}
+
+/// Reads the sizes out of a harness's line, such as "200k on a, b, which take
+/// only auto, and 400k on every other known model.", and checks what it says of
+/// each model in the table.
+fn assert_auto_sizes(line: &str, list: &model_list::ModelList, tool: &str) {
+    const REST: &str = "every other known model";
+    let (_, sizes) = line.split_once(": ").unwrap();
+    let end = sizes.find(REST).unwrap() + REST.len();
+    let after = &sizes[end..];
+    let groups: Vec<(u32, Vec<&str>, bool)> = sizes[..end]
+        .split(", and ")
+        .map(|group| {
+            let (size, models) = group.split_once(" on ").unwrap();
+            let thousands: u32 = size.strip_suffix('k').expect(line).parse().unwrap();
+            let named = models.trim_end_matches(", which take only auto");
+            (
+                thousands * 1000,
+                named.split(", ").collect(),
+                named != models,
+            )
+        })
+        .collect();
+    assert!(after.starts_with('.'), "{tool}: {line}");
+    for model in list.callable_models() {
+        let id = model.value.as_str();
+        let (size, _, only_auto) = groups
+            .iter()
+            .find(|(_, models, _)| models.contains(&id))
+            .or(groups.last())
+            .unwrap();
+        let tokens = list.auto_compaction_limit(Some(id)).unwrap();
+        assert!(
+            size.abs_diff(tokens) <= 500,
+            "{tool} gives {id} {size}, and the table {tokens}: {line}"
+        );
+        assert_eq!(
+            *only_auto,
+            list.fitting_compaction_limits(Some(id)).next().is_none(),
+            "{tool} on whether {id} takes only auto: {line}"
+        );
+    }
+}
+
+#[test]
+fn one_auto_size_for_every_model_is_said_of_all_of_them() {
+    let list: model_list::ModelList = serde_json::from_value(json!({
+        "models": [
+            { "value": "a", "label": "A", "context_window": 1_000_000, "auto_compaction_limit": 400_000 },
+            { "value": "b", "label": "B", "context_window": 1_000_000, "auto_compaction_limit": 400_000 },
+        ],
+        "efforts": [],
+        "compaction_limits": [{ "value": "500k", "label": "500K", "tokens": 500_000 }],
+        "left_out": [],
+    }))
+    .unwrap();
+    assert_eq!(
+        super::tools::auto_sizes_text(&list),
+        "400k on all known models"
     );
 }
 

@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use switchboard_core::{AUTO_COMPACTION_LIMIT, AgentId, HarnessKind, ProjectId, SendId};
 use switchboard_harness::antigravity::model_catalog;
-use switchboard_harness::model_list;
+use switchboard_harness::model_list::{self, ModelList};
 use switchboard_workflow::InputValue;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -192,18 +192,20 @@ fn compaction_limits_text() -> String {
          harness replaces older messages with a summary. The values:"
             .to_owned(),
     ];
-    for (label, list, choice) in [
+    for (label, list, auto, largest) in [
         (
             "claude_code",
             model_list::claude_code(),
-            "1m is a Claude agent's default. auto is Claude Code's own lower limit, which uses \
-             less of the user's plan.",
+            "Settings hold 1m unless changed. auto is Claude Code's own lower limit, which uses \
+             less of the user's plan",
+            "",
         ),
         (
             "codex",
             model_list::codex(),
-            "auto is the default: Codex's own limit for the model. 828k is the largest limit, for \
-             more room between your own compactions, and uses more of the plan's allowance.",
+            "Settings hold auto unless changed. auto is Codex's own limit for the model",
+            " 828k is the largest limit, for more room between your own compactions, and uses more \
+             of the plan's allowance.",
         ),
     ] {
         let Ok(list) = list else { continue };
@@ -214,19 +216,61 @@ fn compaction_limits_text() -> String {
                     .map(|limit| limit.value.as_str()),
             )
             .collect();
-        let mut line = format!("- {label}: {}. {choice}", values.join(", "));
-        let only_auto: Vec<&str> = list
-            .callable_models()
-            .map(|model| model.value.as_str())
-            .filter(|id| list.fitting_compaction_limits(Some(id)).next().is_none())
-            .collect();
-        if !only_auto.is_empty() {
-            line = format!("{line} Only auto on {}.", only_auto.join(", "));
-        }
-        lines.push(line);
+        lines.push(format!(
+            "- {label}: {}. {auto}: {}.{largest}",
+            values.join(", "),
+            auto_sizes_text(list)
+        ));
     }
     lines.push("- antigravity: no compaction limit. Leave it out.".to_owned());
     lines.join("\n")
+}
+
+/// What `auto` stands for on each known model, from the field the window's
+/// "Auto (400K)" label reads, and which models take nothing else. The size most
+/// models share comes last without their ids, because a client cuts a long
+/// description.
+pub(super) fn auto_sizes_text(list: &ModelList) -> String {
+    let mut groups: BTreeMap<(u32, bool), Vec<&str>> = BTreeMap::new();
+    for model in list.callable_models() {
+        let id = model.value.as_str();
+        let only_auto = list.fitting_compaction_limits(Some(id)).next().is_none();
+        if let Some(tokens) = list.auto_compaction_limit(Some(id)) {
+            groups.entry((tokens, only_auto)).or_default().push(id);
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, ids)| ids.len());
+    let mut models: Vec<String> = groups.iter().map(|(_, ids)| ids.join(", ")).collect();
+    let rest = if models.len() == 1 {
+        "all known models"
+    } else {
+        "every other known model"
+    };
+    if let Some(most) = models.last_mut() {
+        rest.clone_into(most);
+    }
+    let clauses: Vec<String> = groups
+        .iter()
+        .zip(models)
+        .map(|(((tokens, only_auto), _), models)| {
+            let size = list
+                .compaction_limits
+                .iter()
+                .find(|limit| limit.tokens == *tokens)
+                .map_or_else(
+                    || format!("{}k", (tokens + 500) / 1000),
+                    |limit| limit.value.clone(),
+                );
+            let note = if *only_auto {
+                ", which take only auto"
+            } else {
+                ""
+            };
+            format!("{size} on {models}{note}")
+        })
+        .collect();
+    clauses.join(", and ")
 }
 
 /// The picker models and provider effort levels.

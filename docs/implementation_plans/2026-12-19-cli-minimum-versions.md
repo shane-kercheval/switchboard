@@ -12,7 +12,7 @@
 - **An Update button in the "Supported CLIs" list.** A CLI's row would show the button whenever the installed version is older than the tested version, with a warning when it is also below the minimum.
 - **A dot on the Settings button.** The gear would show a dot while any CLI has an Update button, because a user who is working in a project does not otherwise see the list.
 - **One-click update.** The button would run the CLI's own update command in a terminal window.
-- **A warning on a failed turn.** When a turn fails while Switchboard is running and the agent's CLI is below the minimum, the window would show a warning under the turn's error. It would say that the CLI is older than Switchboard supports, that this may be the cause, and that the update is in Settings → Agents.
+- **A warning on a failed turn.** When a turn fails and the agent's CLI is below the minimum, Switchboard would add a warning to the failure's text, as a line of its own below the CLI's error, and save it with the turn. It would say that the CLI is older than Switchboard supports, that this may be the cause, and that the update is in Settings → Agents.
 - **No version check before Codex's `--trust` flag.** Switchboard would pass the flag to every Codex, where today it passes it only to Codex 0.169.0 or newer. Codex 0.168.0 and older would stop working in Switchboard, except in the folders where Switchboard does not pass the flag.
 
 ## The two versions
@@ -27,7 +27,7 @@
 | Antigravity | 1.5.13 | The 1.5.13 binary listed the picker's Gemini 4 Carbon in `agy models` on 2026-12-03, according to `docs/harness-behavior.md` §6. No harness review has run Carbon on 1.5.13. | 1.5.25 |
 
 - **The Antigravity minimum is an estimate.** For Claude Code, the version each model needs is on record: Switchboard's harness reviews recorded the Claude Code version at which each picker alias started running its current model. For Codex, the model catalog gives a minimum version for each model. Google publishes neither for Antigravity, and it changes Antigravity's model list on its servers without releasing a new CLI. The Antigravity minimum is therefore the oldest version on record as listing the current models, not one on which every model was run: a harness review ran Gemini 4 Neon and Hydrogen on 1.5.13, and none ran Gemini 4 Carbon on it.
-- **The Codex minimum is the catalog's number, which can be lower than the version OpenAI's server enforces.** For GPT-6.1 Sol the catalog gave 0.153.0, and the server refused the model on Codex 0.158.0 and served it on 0.159.0 (`docs/harness-behavior.md` §3.3). Whether the server enforces 0.177.0 for GPT-6.3 Astra has not been probed. On a Codex at or above the catalog's number and below the version the server enforces, the row would show "Update available" where it should show the warning, and a failed turn would show no warning.
+- **The Codex minimum is the catalog's number, which can be lower than the version OpenAI's server enforces.** For GPT-6.1 Sol the catalog gave 0.153.0, and the server refused the model on Codex 0.158.0 and served it on 0.159.0 (`docs/harness-behavior.md` §3.3). Whether the server enforces 0.177.0 for GPT-6.3 Astra has not been probed. On a Codex at or above the catalog's number and below the version the server enforces, the row would show "Update available" where it should show the warning, and a failed turn would get no warning.
 - **The models set Codex's and Antigravity's minimums, and the compaction limit sets Claude Code's.** A compaction limit is the conversation size at which the CLI replaces older messages with a summary, and Switchboard passes a size to Claude Code with the `--autocompact` flag.
 - **The Claude Code minimum can be higher than needed.** The first Claude Code release with the compaction flag is not established: the 2.1.234 binary contains the flag, and 2.1.358 is the only release it was run on (`docs/harness-behavior.md` §3.3).
 - **While Claude Code's two versions are equal, its row would show the "too old" message or nothing,** and never "Update available".
@@ -61,7 +61,7 @@ The "Supported CLIs" list appears in Settings → Agents and on the welcome scre
   - The dot would be independent of Switchboard's own Update button, which the app's updater shows immediately left of the gear when a new version of Switchboard is ready to install. Both could show at once.
   - The dot would go away once no CLI's row has an Update button, such as after the user updates and returns to Switchboard.
 - **A pre-release would count as older than its release,** so 0.177.0-alpha.1 would be below a minimum of 0.177.0.
-- **Switchboard would never refuse to start an agent because of its CLI's version.** The agent's turns would run, and a turn the CLI cannot handle would fail with the CLI's own error message, as happens today. Below the minimum, the window would also show the warning described under "The warning on a failed turn". On Codex 0.168.0 and older, every turn that gets `--trust` would fail this way, as "Codex's `--trust` flag" describes.
+- **Switchboard would never refuse to start an agent because of its CLI's version.** The agent's turns would run, and a turn the CLI cannot handle would fail with the CLI's own error message, as happens today. Below the minimum, the failure's text would also carry the warning described under "The warning on a failed turn". On Codex 0.168.0 and older, every turn that gets `--trust` would fail this way, as "Codex's `--trust` flag" describes.
 
 ## The Update button
 
@@ -82,17 +82,23 @@ The "Supported CLIs" list appears in Settings → Agents and on the welcome scre
 
 ## The warning on a failed turn
 
-Today a failed turn shows the CLI's own error message and nothing from Switchboard about the CLI's version. The quoted text below is example wording.
+Today a failed turn shows the CLI's own error message and nothing from Switchboard about the CLI's version. Switchboard saves that message with the turn, so it shows again after a restart. The quoted text below is example wording.
 
-- **When a turn fails while Switchboard is running, the window would show a warning under the turn's error if the agent's CLI is below the minimum.** The warning would be an element of its own below the error, and the error's text would stay as it is. It would say that the CLI is older than Switchboard supports, that this may be why the turn failed, and that the update is in Settings → Agents, such as "Codex 0.160.0 is older than Switchboard supports, which may be why this turn failed. Update it in Settings → Agents."
+- **When a turn fails and the agent's CLI is below the minimum, Switchboard would add a warning to the failure's text and save it with the turn.** The warning would be a second line below the CLI's error, in the error's own style, and the CLI's text above it would stay as it is. It would say that the CLI is older than Switchboard supports, that this may be why the turn failed, and that the update is in Settings → Agents, such as "Codex 0.160.0 is older than Switchboard supports, which may be why this turn failed. Update it in Settings → Agents."
 - **The warning exists because the CLI's own error can point away from the fix.** Codex's refusal of a model to a Codex that is too old for it reads like its refusal of a model that does not exist, or like a plan limit.
-- **The warning would show under every such failed turn, whatever caused the failure,** which is why it says the old version may be the cause.
-- **The warning would follow the CLI's row in the "Supported CLIs" list.** It would show while that row shows the "too old" message. Once the row no longer shows that message, such as after an update, the warning would go away, under the turns that had already failed too.
-- **The warning would not be saved with the turn.** A failed turn that Switchboard loads from history, such as after a restart, would show the CLI's error and no warning. A Switchboard release that raises a minimum would therefore put no warning under the turns that failed before it.
-- **A failed recipient of a message sent to several agents would get the warning in its own column,** under its error, in the same way as a single agent's failed turn.
-- **A message that fails before its turn starts would get the warning too,** because the window shows that failure as a failed turn with an error.
-- **These would get no warning:** a cancelled turn, a failed compaction, a failed context breakdown, a failed fork, a failed reply shown among the pinned messages, and a turn whose CLI version is unreadable or 0.0.0.
-- **Only Switchboard's window would show the warning.** An agent that reads a failed turn through Switchboard's MCP server would get the CLI's error and no warning.
+- **Every such failed turn would get the warning, whatever caused the failure,** which is why it says the old version may be the cause.
+- **The warning would stay on that turn for good.** It would show after a restart and after the CLI is updated, and it would keep naming the version the CLI had when the turn failed.
+- **It would show wherever the failure's text shows.** In the window, those places are the transcript, the column of a failed recipient of a message sent to several agents, the "Failed" row a turn shows after a restart, the agent card's "Last turn failed" tooltip, a workflow's failure reason, and a pinned failed reply.
+- **It would reach every reader of the failure's text outside the window too:** the note that a forward sends when the turn it forwards has failed, and an agent that reads the turn through Switchboard's MCP server.
+- **A failed compaction and a failed context breakdown would get the warning in the same way.** Switchboard saves neither of these failures today, so after a restart the warning would be gone along with the error. A pinned failed reply shows no error after a restart today, so it would show no warning then.
+- **The version compared would be the one Switchboard remembers for the CLI,** which is the one it last read for the list.
+- **These would get no warning:**
+  - A cancelled turn.
+  - A message that fails before its turn starts, such as one that is too large to pass to the CLI, or one whose CLI could not be started.
+  - A turn that fails before Switchboard has read the CLI's version, such as one sent through the MCP server just after launch.
+  - A turn whose CLI version is unreadable or 0.0.0.
+  - A failed fork.
+- **A Switchboard release that raises a minimum would put no warning on the turns that failed before it,** because Switchboard adds the warning when the turn fails.
 
 ## Reading the version again after an update
 
@@ -109,21 +115,24 @@ Today a failed turn shows the CLI's own error message and nothing from Switchboa
 
 ## Cases with a less obvious outcome
 
-- **A Switchboard release raises the minimum above the user's installed CLI.** The row's warning would appear once the user installs that Switchboard release. Their agents would keep running, and a turn that fails from then on would show the warning under its error. Turns that failed before the release would not.
+- **A Switchboard release raises the minimum above the user's installed CLI.** The row's warning would appear once the user installs that Switchboard release. Their agents would keep running, and a turn that fails from then on would get the warning. Turns that failed before the release would not.
 - **Claude Code or Antigravity updates itself.** Claude Code's native install and Antigravity both update in the background. The row would show the new version the next time the user returns to Switchboard's window or clicks the list's Refresh button, or at the next launch, and the Update button would go away if the new version is current. Opening the list would not show it sooner.
-- **The user runs a version manager.** Tools such as mise and asdf install several versions of a CLI and pick one per project folder. The row would show the version found outside any project, so a project whose folder picks an older Codex would get no warning in the list, no dot, and no warning under its failed turns. If that Codex is 0.168.0 or older, every turn in that project that gets `--trust` would fail with Codex's own error and nothing from Switchboard, where today those turns run. The Update button would update the version picked for the folder the terminal opens in, as described under "The Update button". That version need not be the one that project uses, and it can be older than the version the row shows.
+- **The user updates a CLI after one of its turns failed with the warning.** The row's message, its Update button, and the dot would go away. The warning would stay on the turn that failed, naming the old version, and a turn that fails afterwards would get none.
+- **The user runs a version manager.** Tools such as mise and asdf install several versions of a CLI and pick one per project folder. The row would show the version found outside any project, so a project whose folder picks an older Codex would get no warning in the list, no dot, and no warning on its failed turns. If that Codex is 0.168.0 or older, every turn in that project that gets `--trust` would fail with Codex's own error and nothing from Switchboard, where today those turns run. The Update button would update the version picked for the folder the terminal opens in, as described under "The Update button". That version need not be the one that project uses, and it can be older than the version the row shows.
 
 ## What this costs, and what it leaves unsolved
 
 - **The dot would appear after each release that raises a tested version.** Every user whose CLI is older than the new tested version would see it. For someone in the middle of work, that is a small interruption, even when their CLI works.
-- **The warning can appear on a failure the old version did not cause.** It shows under every failed turn while the CLI is below the minimum, so a turn that failed for another reason, such as a lapsed sign-in, would also say that the old version may be the cause.
-- **A CLI that updates itself in the background would keep its old version, its message, and its Update button in Switchboard until the user next returns to the window or clicks the list's Refresh button.** The dot, and the warning under failed turns, would stay for the same time.
-- **On Codex 0.168.0 and older, every turn and every fork that gets `--trust` would fail** with Codex's own "unexpected argument" error, where today they run. The two exceptions are under "Codex's `--trust` flag". A turn that fails while Switchboard is running would show the warning. A fork would show only Codex's error.
-- **A project whose folder picks an older CLI through a version manager would get no row warning, no dot, and no warning under its failed turns.**
-- **An agent that reads a failed turn through the MCP server would get the CLI's error and no warning,** and an orchestrating agent is misled by the CLI's error in the same way a person is.
+- **The warning can appear on a failure the old version did not cause.** Every turn that fails while the CLI is below the minimum gets it, so a turn that failed for another reason, such as a lapsed sign-in, would also say that the old version may be the cause.
+- **The warning is permanent.** It would stay on the failed turn after the CLI is updated, and on a turn that failed for another reason, and nothing in Switchboard would remove it.
+- **The warning would reach every reader of the failure's text,** including the note a forward sends to another agent and an agent that reads the turn through the MCP server. An agent cannot open Settings → Agents, so it can only pass the warning on.
+- **A message that fails before its turn starts would get no warning.**
+- **A CLI that updates itself in the background would keep its old version, its message, and its Update button in Switchboard until the user next returns to the window or clicks the list's Refresh button.** The dot would stay for the same time, and a turn that fails in that time would get a warning that names the old version.
+- **On Codex 0.168.0 and older, every turn and every fork that gets `--trust` would fail** with Codex's own "unexpected argument" error, where today they run. The two exceptions are under "Codex's `--trust` flag". A turn that fails would get the warning. A fork would show only Codex's error.
+- **A project whose folder picks an older CLI through a version manager would get no row warning, no dot, and no warning on its failed turns.**
 - **On a Codex older than 0.126.0, the Update button would not update Codex.** It runs `codex update`, which that Codex takes as the prompt of an interactive session.
 - **The Antigravity minimum is an estimate, and the Codex minimum can be lower than the version OpenAI's server enforces,** as described above.
-- **Only a new release can lower a minimum set too high.** Until then, the warning would show to users whose CLI works, in the list and under their failed turns.
+- **Only a new release can lower a minimum set too high.** Until then, the warning would show to users whose CLI works, in the list and on their failed turns, where it would stay.
 
 ## Implementation plan
 
@@ -141,10 +150,14 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 1. **The warning on a failed turn is part of this plan,** not a later change, because the CLI's own error points away from the fix.
 2. **The dot shows whenever a row has an Update button,** below the minimum and below the tested version alike, because the maintainer wants to know whenever a newer version they should install exists.
-3. **Nothing about how Switchboard works today changes, apart from the feature's own parts and decisions 4 and 8,** because the maintainer agreed to a feature and not to changes in how the app already works. The feature's own parts are the two versions, the rows with the Update button, the dot, reading versions again, and the warning on a failed turn. Decisions 4 and 8 each change something Switchboard does today, and the maintainer agreed to each. "Rules for every milestone" says what to do with a fix that would change anything else.
+3. **Nothing about how Switchboard works today changes, apart from the feature's own parts and decisions 4, 6, and 8,** because the maintainer agreed to a feature and not to changes in how the app already works. The feature's own parts are the two versions, the rows with the Update button, the dot, reading versions again, and the warning on a failed turn. Decisions 4, 6, and 8 each change something Switchboard does today, and the maintainer agreed to each. "Rules for every milestone" says what to do with a fix that would change anything else.
 4. **Switchboard passes `--trust` to every Codex, and its check of Codex's version goes,** because the maintainer prefers the simpler Switchboard. The maintainer knew that this changes today's behavior, that Codex 0.168.0 and older stop working wherever Switchboard passes the flag, that Codex 0.169.0 was released on 2026-11-13, and that the tests of the check go. Milestone 2 names what goes, and no other milestone removes an existing test.
 5. **A CLI too old to have an `update` command gets no handling,** because the maintainer judges those versions too old to add a check for. Every row that is behind has the Update button.
-6. **The window shows the warning on a failed turn, and the warning is not saved with the turn,** so nothing changes for it in the dispatcher, the adapters' failure outcomes, the journal, the MCP server, or the MCP server's instructions. A failure's text renders as it does today.
+6. **When a started turn fails and its CLI is below the minimum, Switchboard adds the warning to the failure's text as a line of its own, and saves it with the turn,** so that the warning behaves like the CLI's error: it stays on the turn, and it shows wherever the failure's reason shows. Today Switchboard saves the CLI's text unchanged. The maintainer knew that:
+   - The warning is a second line of the error, in the error's own style, and not an element of its own.
+   - It stays on that failed turn for good, including after the CLI is updated.
+   - An agent that reads the turn through the MCP server gets the line.
+   - A pinned failed reply and a failed compaction get it with no rule of their own. A failed compaction is not saved today, so after a restart its warning is gone along with its error.
 7. **Switchboard reads each installed CLI's version again every time the user returns to its window,** whether or not the list is showing, so that the rows, the dot, and the warning are right for a user who never opens the list. The read at launch is the one that happens today.
 8. **The list's Refresh button also reads each installed CLI's version again,** because a row now shows a message and an Update button that follow the version, and a Refresh that leaves the version as it was looks broken. Today the button checks again where each CLI is installed and whether the user is signed in, and shows the version Switchboard remembered. The maintainer knew that this changes what an existing control does.
 
@@ -164,13 +177,19 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 **The orchestrator's choices, which the maintainer has not read**
 
 10. **Parts of the alignment doc:**
-    - The warning's rule under "The warning on a failed turn".
+    - Which failed turns get the warning and which get none, and which version it compares, under "The warning on a failed turn".
     - That opening the list reads no version again, and what stays out of date between two reads.
     - The costs under "What this costs, and what it leaves unsolved".
     - The corrected reasons for the Codex and Antigravity minimums and for the feature minimums.
     - The definition of the minimum, and the rule for when it changes.
     - The statements about the full path, the failure text in the row, Terminal or iTerm, Switchboard's own Update button, and the gear click.
-11. **The warning's rule.** The window shows the warning under a failed turn's error when the turn failed while Switchboard is running and the agent's CLI is below the minimum, by the same status its row shows. It is an element of its own, it follows the row, and a turn loaded from history gets none. A failed reply shown among the pinned messages gets none.
+11. **The warning's rule:**
+    - The dispatcher adds the line at the three points where it finalizes a started turn's failed outcome. It edits the message before the journal, the event, and the waiters use it, so all three carry the same text.
+    - One adapter method returns the line or nothing. It compares the version Switchboard remembers for the CLI with the minimum. It starts no process, does no I/O, and never waits for a version read that is running. Codex keeps one remembered field for it and does no `PATH` lookup.
+    - Every kind of turn that passes through those points gets the line: a message's turn, a compaction, and a context breakdown.
+    - These get no line: a cancelled turn, a completed turn, a message that fails before its turn starts, a turn that fails before the first version reading exists, and a CLI whose version is unreadable or 0.0.0.
+    - The window gets no code for the warning, and the MCP server's instructions do not change.
+    - The version is the one Switchboard remembers for the CLI, so a project whose folder picks an older CLI through a version manager gets no line.
 12. **The rules of a read-again,** which constrain only the new code:
     - Only a return to the window and a click on the list's Refresh button ask for one (decisions 7 and 8). Opening the list asks for none, and every other caller keeps the remembered version. `SettingsView.svelte`, the refresh store's existing functions, and project creation stay as they are today, and no existing test changes.
     - It runs only for a CLI that the same status call found installed.
@@ -179,7 +198,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
     - An older read-again never replaces a newer one's result in the remembered version.
     - The window's refreshes are not joined, and the refresh store's rules do not change. The list can therefore show an older version than the remembered one when a reply built before a read-again finished arrives after that read-again's reply, and the next refresh corrects it.
 13. **Codex's version cache stays as it is,** because the list's reading still uses it. Milestone 2 removes only what the `--trust` check alone used.
-14. **The comparison runs in Rust, and the install status carries its answer to the window,** for the rows, the dot, and the warning. The new fields are optional in TypeScript, because an existing test builds a status without them.
+14. **The comparison runs in Rust, and the install status carries its answer to the window,** for the rows and the dot. The new fields are optional in TypeScript, because an existing test builds a status without them.
 15. **Two keys in each model list file, and no minimum on each model entry,** because every rule compares against the CLI's minimum.
 16. **The update command names the binary by its full path and has no `cd`.** The command that opens the terminal returns the command it attempted together with the error, so the row shows the command that was attempted. The install status carries no command.
 17. **The dot appears only where the gear renders.** `App.svelte` renders no gear while there is no project, and none in the Git view while the projects sidebar's saved state is open, so no dot shows in those two states.
@@ -190,7 +209,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 20. **A version is read again through the install status command,** which gains an optional argument. A call without the argument does what it does today, so no existing caller or test of that command changes.
 21. **A read-again stores its result by swapping in a cell that is already filled.** It never writes into the cell that a first read fills, so what `version()` does on a first read does not change.
-22. **The warning renders in `AgentMessageBody.svelte`, directly below the error.** A single agent's failed turn, a failed recipient of a send to several agents, and a message that fails before its turn starts all show their error through that component.
+22. **The dispatcher asks the adapter for the line when the turn fails,** and not when it starts, so a long turn is compared with the version Switchboard remembers at its failure. `run_turn` therefore hands `drain_turn` the adapter.
 23. **The return to Switchboard is the window's `focus` event and its `visibilitychange` to visible,** which `App.svelte` already uses to list projects again.
 24. **The Antigravity usage check keeps its own version parser,** because that check does not change, and its test pins that `1.5.22-rc.1` counts as 1.5.22.
 25. **Stand-in CLIs on a dev instance show each state,** as described under "Seeing each state in the running app". They are not committed.
@@ -214,6 +233,12 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
   - After 14 runs outside a sandbox, no file under `~/.gemini`, `~/.cache/antigravity`, or Antigravity's folders in `~/Library` had changed, the binary kept its size and modification time, and no `agy` process was left.
   - An `agy` run that is not `--version` writes a log under `~/.gemini/antigravity-cli/log/`, and each of the 151 logs there records the updater's choice: it skips when its last check was under 15 minutes ago, and starts a background update process otherwise. The last check was 28 hours before these runs, and they wrote no log.
   - This does not cover a later `agy` version, which can behave differently.
+- **`claude --version` contacts no network, starts no process, and writes no file,** on Claude Code 2.1.358 on 2026-12-31 and 2027-01-01. Under the same three sandbox rules, 10 of 10 runs printed the version from the worktree and from `/`. It looks up one macOS service, `com.apple.system.notification_center`.
+- **`codex --version` contacts no network and starts no process, and it writes one temp folder,** on Codex 0.177.3 installed with npm, on the same two days.
+  - The `codex` on the `PATH` is a Node launcher. On Node 22.22.1 it replaces itself with the real Codex binary through `process.execve`, so no child process exists. Its code starts the binary as a child on a Node without `process.execve`, which was read and not run.
+  - Each run removes the folder that the previous run left in `~/.codex/tmp/arg0-macos`, and creates a new `codex-arg0` folder there that holds an empty `.lock` file and two links to the Codex binary. That folder stays until the next Codex start.
+  - With file writes allowed only in that folder, 10 of 10 runs printed the version under the network and child-process rules, from the worktree and from `/`.
+  - It looks up no macOS service with the variables an app started from Finder has, and four of Apple's with only `HOME` and `PATH` set.
 
 **Read, not run**
 
@@ -232,12 +257,27 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
   - `docs/harness-behavior.md` §3.14 records that an older Codex refuses the flag with "unexpected argument '--trust' found" and exit code 2, probed on 0.165.0, and that the first two pre-releases of 0.169.0 lack the flag.
   - GitHub's release for `rust-v0.169.0`, read through `gh api`, was published on 2026-11-13.
 - **A Codex fork runs outside the dispatcher.** `create_codex_fork` in `commands.rs` runs `codex exec fork`, which exists since Codex 0.148.0 (`docs/harness-behavior.md` §3.5). Its failure is an error's text, which the agent card shows after "Couldn't fork".
-- **Where the window shows a failed turn's error.**
-  - `AgentMessageBody.svelte` shows a turn's `error` in its `turn-error` element when the turn's status is failed. `UnifiedTranscript.svelte` renders a single agent's reply and each column of a send to several agents through that component. A collapsed reply shows no error.
-  - A turn has an `error` only when it failed while the window was running. The `turn_end` event sets it. For a message that fails before its turn starts, two paths set it: the `message_failed` event, and `failSendStart` in `state/index.svelte.ts` when the backend rejects the send.
-  - A turn loaded from a session file has no `error`, and after a restart its failure shows through the journal's outcome row. The window keeps a project's turns while another project shows, and a later read of the project's history keeps a resident turn's `error` (`reducers.ts`).
-  - A failed compaction renders through `CompactionTurn.svelte`, a failed context breakdown in `ContextBreakdown.svelte`, and a failed fork on the agent card.
-  - `PinsSidebar.svelte` renders a pinned reply through `AgentMessageBody.svelte` too, with its error.
+- **The dispatcher's failure points, read on 2027-01-01** (`crates/dispatcher/src/lib.rs`).
+  - `drain_turn` finalizes a started turn's failed outcome at three points: the adapter's own failed `TurnEnd`, a session locator that cannot be saved, and a stream that ends with no terminal event. At each point it writes the outcome to the journal, emits the `TurnEnd` event, and gives the waiters their result, with no `.await` between the three. It also keeps the outcome for a wait that arrives after the terminal.
+  - The first point forwards the adapter's event unchanged today. The other two build their outcome in `drain_turn` and pass it to `synthesize_terminal`.
+  - A cancel that fires before the adapter's terminal arrives makes `drain_turn` drop that terminal and write a cancelled one.
+  - A compaction and a context breakdown pass through the same three points, and neither writes to the journal.
+  - `run_turn` fails a message before its turn starts at four points: a refused preflight, a prompt too large for the CLI, a journal write that fails, and a launch that fails. Each emits `message_failed`.
+  - `run_turn` holds the adapter, and `drain_turn` is not given it.
+  - The dispatcher's tests use `MockHarnessAdapter`. The tests that build a real adapter with `new()` are live tests.
+- **Where a failed turn's text goes, read on 2027-01-01.**
+  - No code outside the adapters compares or parses it. The failure's kind is a separate field.
+  - Four places copy it whole: the note a forward sends when the turn it forwards has failed (`commands.rs`), a workflow step's failure reason (`workflow.rs`), the send ledger whose entries the MCP server's waits and conversation reads return (`ops/ledger.rs`), and the window's state.
+  - The window shows it in eight places, and each keeps a line break since pull request #197:
+    - The `turn-error` element of `AgentMessageBody.svelte`, for a single reply and for each column of a send to several agents.
+    - The "Failed" row and a column's "Failed" chip in `UnifiedTranscript.svelte`, which show a failure after a restart.
+    - A failed compaction's row (`CompactionTurn.svelte`), which puts its token counts on a line of their own.
+    - A failed context breakdown's note (`ContextBreakdown.svelte`).
+    - The agent card's "Last turn failed" tooltip (`Sidebar.svelte`).
+    - A workflow's reason (`WorkflowRunPanel.svelte` and `WorkflowSteps.svelte`).
+  - A turn loaded from a session file has no `error`, and after a restart its failure shows through the journal's outcome row.
+  - `PinsSidebar.svelte` renders a pinned reply through `AgentMessageBody.svelte` and draws no "Failed" row, so a pinned failed reply shows its error until a restart and none after it.
+- **A remembered version and a read that is running.** Reading `cached_version` without filling it returns at once while a first read is running. Codex's cache is keyed by the program's path, which `CodexAdapter::version` finds with a `PATH` lookup.
 - **How "Resume in terminal" launches.** `resume_agent_in_terminal_impl` in `commands.rs` builds the terminal's launch arguments from the command's text, and the Tauri command in `lib.rs` runs them with `run_open_argv` and returns an error as text.
 - **The refresh store.** `refreshHarnessAvailability` lets overlapping refreshes write in any order, on the stated assumption that a probe returns the same value each time. `App.svelte` asks for a refresh when the window loads, which is the first read of each version. The list asks for one when it mounts and on `visibilitychange`, and its Refresh button asks for one after a re-read of the `PATH`.
 - **The Refresh button today.** `recheck()` in `HarnessStatusList.svelte` calls the store's `recheckHarnessAvailability`, which clears the rows to "Checking…", re-reads the `PATH`, and ends with an ordinary refresh. `recheck()` then releases the button and starts the three sign-in checks without waiting for them. Six tests in `HarnessStatusList.test.ts` click the button. None counts the status calls, and `re-enables Refresh as soon as the PATH re-read lands, not after the auth probes` asserts that the button is enabled again while the sign-in checks are still running.
@@ -254,14 +294,15 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 **Unverified**
 
 - **Whether the app's window receives `focus` when the user returns from Terminal.** The jsdom tests fire the event themselves. Step 7 of the maintainer's steps verifies it.
-- **How each adapter reports a stand-in CLI that exits with status 1.** A failed turn is expected, and a reviewer traced it in all three adapters by reading. The first run of the recipe under "Seeing each state in the running app" verifies it.
+- **How each adapter reports a stand-in CLI that exits with status 1.** A failed turn is expected, and a reviewer traced it in all three adapters by reading. The warning needs that failure to be a started turn's, and not a message that failed before its turn started. The first run of the recipe under "Seeing each state in the running app" verifies it.
+- **How the warning reads in each place that shows a failure's text.** Nothing was rendered for this plan. Milestone 6's screenshots show the transcript and the "Failed" row, and no screenshot shows the tooltip, a workflow's reason, a failed compaction, or a failed context breakdown.
 - **Whether `make dev` prints the `resolved harness PATH` line in its terminal.** Step 2 of the maintainer's steps verifies it.
 - **Whether every existing test in `App.test.ts` passes with the added refresh.** Milestone 3 sends `get_harness_install_status` with one more argument on each `focus` and `visibilitychange` event. The file's fake backend answers that call. Its tests were not read one by one.
 - **Whether the render code saved from pull request #194 still runs on this branch, and how closely headless WebKit matches the app's own window.** Neither was run for this plan. Milestone 4's first screenshots verify the first, and the maintainer's steps show the real window.
 
 ### Rules for every milestone
 
-- **Read before starting:** `AGENTS.md`, `docs/ui-conventions.md`, `docs/harness-behavior.md` §1, §2, §3.14 and §7.4, `docs/harness-update-review.md` §3 and §6, the "Authentication policing" item in `docs/system-design.md` §2, `desktop/README.md`, and `crates/harness/tests/README.md`. What `codex update` runs is in [`update_action.rs`](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/tui/src/update_action.rs) and [`main.rs`](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/cli/src/main.rs) of Codex's source.
+- **Read before starting:** `AGENTS.md`, `docs/ui-conventions.md`, `docs/harness-behavior.md` §1, §2, §3.14 and §7.4, `docs/harness-update-review.md` §3 and §6, the "Authentication policing" item in `docs/system-design.md` §2, `desktop/README.md`, `crates/harness/tests/README.md`, and, for milestone 6, the module docs of `crates/dispatcher/src/lib.rs` and the doc comment on `synthesize_terminal`. What `codex update` runs is in [`update_action.rs`](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/tui/src/update_action.rs) and [`main.rs`](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/cli/src/main.rs) of Codex's source.
 - **Change nothing else about how Switchboard works today (decision 3).** This rule is for the implementer and for anyone who reviews this plan or its code. When a fix for an edge case, for a failing test, or for a review finding would change existing behavior, such as what runs on a turn, what is stored, or how an existing screen renders, do not build it. Report it to the orchestrator as one item that says what happens today and what the fix would do, and wait for an answer.
 - **Run no real update.** Run no command that passes `update` to `claude`, `codex`, or `agy`. A stand-in from the recipe below may be run by its absolute path under its scratch folder, never by a bare name.
 - **Finish each milestone with `make test` passing,** and with `make test-browser` passing when the milestone adds a browser test. For a focused Rust run, keep the Makefile's flags and add a package (`-p switchboard-harness`).
@@ -281,7 +322,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 **The orchestrator's choices, which the maintainer has been told and can overrule**
 
-- **When.** Milestones 4 and 5 each end with their screenshots, taken after the milestone is reviewed and committed, so the tree is clean. They are the evidence for the states that the milestone's definition of done names. The maintainer looks at them while the next work proceeds. The changes to the look that the maintainer asks for are made as one follow-up and reviewed once together.
+- **When.** Milestones 4, 5, and 6 each end with their screenshots, taken after the milestone is reviewed and committed, so the tree is clean. They are the evidence for the states that the milestone's definition of done names. The maintainer looks at them while the next work proceeds. The changes to the look that the maintainer asks for are made as one follow-up and reviewed once together.
 - **Inputs before source.** Produce a state through inputs: a reply or an event from the fake backend, a store's own setter, or a click. A screenshot taken from changed source can show what the real code would never render, such as a hard-coded message that skips the version comparison. Change source only for a state that no input can produce.
 - **A temporary source change is never committed.** Save it as a patch file beside the screenshots, so a screenshot can be retaken after a later fix. Then discard it with git, and confirm that `git status` is clean and that `HEAD` is the commit the work started from.
 - **Where.** `.pr-evidence/cli-minimum-versions/` at the worktree's root, with file names that say the state. Git ignores that folder in this clone, as "What this plan rests on" records, so its files never show in `git status`. The pull request's description step attaches the images from there.
@@ -290,8 +331,8 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 **The tool**
 
 - **The screenshots are renders of the real `App.svelte` in the WebKit browser suite, with a fake backend,** as in pull request #194, "Replace the README and Git view screenshots with invented data". That pull request used four throwaway files, which were never committed: a Vitest config that sets a device scale factor of 2, a spec that fakes `invoke` and saves each image with the browser suite's `screenshot` call, a host component, and a data file. They are saved in the main checkout's `.pr-evidence/readme-screenshots/render-code/`. Start from them, and change them as the next bullets say.
-- **Fake only the backend.** The spec mounts the real `App.svelte` and supplies replies to `invoke`, so the window's own code renders each state. A CLI's row, the dot, and the warning all come from an install status in the shape milestone 1 defines.
-- **Deliver real events.** The `listen` mock keeps each callback it is given, and the spec sends `turn_start` and `turn_end` events through it. A turn that failed while the app ran can be produced no other way, because a turn loaded from history carries no error.
+- **Fake only the backend.** The spec mounts the real `App.svelte` and supplies replies to `invoke`, so the window's own code renders each state. A CLI's row and the dot come from an install status in the shape milestone 1 defines. The warning comes from a failure's text, whose second line the spec copies from the wording in the harness crate.
+- **Deliver real events.** The `listen` mock keeps each callback it is given, and the spec sends `turn_start` and `turn_end` events through it. A turn that failed while the app ran can be produced no other way, because a turn loaded from history carries no error. The failed turn after a restart comes from the fake backend's reply to the read of the project's history, with an outcome record that holds both lines.
 - **Set the theme through the theme store,** with `theme.set` from `$lib/theme.svelte`. The saved setting alone does nothing here, because `main.ts` applies it and the spec does not run `main.ts`.
 - **Set the host's width for each image.** For the narrow image, assert the measured width of the list's container before saving: under 24rem.
 - **Reset the stores between images** with their `_testing.reset()` hooks. The updates store ignores a state whose sequence number is not higher than the last one.
@@ -299,7 +340,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 **What these screenshots do not prove**
 
-- That the Rust side produces the status the window was given. The Rust tests of milestones 1 and 3 cover that, and the maintainer's steps 3 and 7 show it in the running app.
+- That the Rust side produces the status or the failure text the window was given. The Rust tests of milestones 1, 3, and 6 cover that, and the maintainer's steps 3, 5, 7, and 10 show it in the running app.
 - That a click on Update opens a terminal. The maintainer's step 6 covers that.
 - How the app's own window draws the same state, such as its fonts and its title bar. The images come from headless WebKit.
 
@@ -308,7 +349,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 The plan file is committed before milestone 1 starts, when the orchestrator authorizes it, so the tree is clean at step 1. The render files are named so that neither the browser suite's glob, `**/*.browser.{test,spec}.ts`, nor the jsdom suite's finds them, and the throwaway config names the spec by its path. Steps 2 to 4 run as one script kept in the evidence folder, whose exit trap does step 4 whether Vitest passes or fails.
 
 1. Confirm that the milestone is committed and that `git status --short` prints nothing. Record the output of `git rev-parse HEAD`.
-2. Put the render files into `desktop/` and `desktop/tests/browser/`. Milestone 4 writes them, starting from pull request #194's files. Milestone 5 copies them from `render-code/` in the evidence folder and extends them.
+2. Put the render files into `desktop/` and `desktop/tests/browser/`. Milestone 4 writes them, starting from pull request #194's files. Milestones 5 and 6 copy them from `render-code/` in the evidence folder and extend them.
 3. Run Vitest with the throwaway config, which writes the images into the evidence folder.
 4. Move the render files back into `render-code/`.
 5. Confirm that `git status --short` prints nothing and that `git rev-parse HEAD` prints the commit from step 1.
@@ -327,13 +368,14 @@ A list screenshot shows three rows, so two sets of rows cover the alignment doc'
 | `m4-gear-dot-sidebar` | Milestone 4 | The gear with the dot in the sidebar's header. | Light and dark |
 | `m4-gear-dot-title-bar` | Milestone 4 | The gear with the dot in the title bar, with the sidebar collapsed. | Light and dark |
 | `m4-gear-dot-beside-app-update` | Milestone 4 | The dot beside Switchboard's own Update button. | Light and dark |
-| `m4-failed-turn-warning` | Milestone 4 | A turn that failed while the app ran, with the CLI's error and the warning under it. | Light and dark |
-| `m4-failed-turn-warning-fan-out` | Milestone 4 | A send to two agents where one failed, with the warning in that agent's column. | Light |
 | `m5-welcome-rows-update-button` | Milestone 5 | The "behind" rows with their Update buttons on the welcome screen. | Light and dark |
 | `m5-settings-rows-update-button` | Milestone 5 | The same rows in Settings → Agents. | Light and dark |
 | `m5-settings-rows-update-button-narrow` | Milestone 5 | The same rows with the list at its narrow layout. | Light |
 | `m5-welcome-row-behind-signed-out` | Milestone 5 | A row that is behind and signed out, with its Update button and its sign-in hint. | Light |
 | `m5-settings-update-failure` | Milestone 5 | Codex's row with the error and the command with its copy button. | Light and dark |
+| `m6-failed-turn-warning` | Milestone 6 | A turn that failed while the app ran, with the CLI's error and the warning as its second line. | Light and dark |
+| `m6-failed-turn-warning-fan-out` | Milestone 6 | A send to two agents where one failed, with both lines in that agent's column. | Light |
+| `m6-failed-turn-warning-after-restart` | Milestone 6 | The same failed turn loaded from history, with both lines in its "Failed" row. | Light |
 
 **Temporary source changes**
 
@@ -467,7 +509,7 @@ Show a CLI's new version after it is updated outside Switchboard, with no restar
   - The list's refresh when it mounts and on `visibilitychange` stays an ordinary one, so opening the list reads no version again. `SettingsView.svelte` is not touched.
 - **What a Refresh click shows.** The rows read "Checking…" during the `PATH` re-read and then show each CLI's remembered version, and the button returns to "Refresh", all as today. Each row's version then changes when that CLI's read returns, about 80 ms later at the measured medians. The row's message, its Update button, and the dot, which milestones 4 and 5 add, follow the version and change with it. A CLI whose `--version` hangs keeps its remembered version in its row.
 - **Launch needs no change.** The refresh that `App.svelte` asks for when the window loads is the first read of each version.
-- **What this costs.** A return fires both `focus` and `visibilitychange`, so two sets of reads can run, and a Refresh click runs one set after its `PATH` re-read. Each set runs the three `--version` commands at once on background threads: about 80 ms at the measured medians, about 430 ms on a first run, and 12 seconds when one hangs. Nothing waits for a set except the refresh that asked for it. `agy --version` contacts no network and starts no updater, as "What this plan rests on" records for `agy` 1.6.6.
+- **What this costs.** A return fires both `focus` and `visibilitychange`, so two sets of reads can run, and a Refresh click runs one set after its `PATH` re-read. Each set runs the three `--version` commands at once on background threads: about 80 ms at the measured medians, about 430 ms on a first run, and 12 seconds when one hangs. Nothing waits for a set except the refresh that asked for it. None of the three `--version` commands contacts the network or starts an updater, and each `codex --version` run replaces one small temp folder under `~/.codex`, as "What this plan rests on" records.
 
 #### Definition of done
 
@@ -495,31 +537,24 @@ Show a CLI's new version after it is updated outside Switchboard, with no restar
   - The **Refresh** paragraph of the same section says the button discards the cached `PATH` and re-reads it. Add that the button then reads each installed CLI's version again.
   - The doc comment on `HarnessAdapter::version` calls the version display-only and best-effort. Add what the list decides from it, and name the method that reads it again.
 
-### Milestone 4. Show when a CLI is behind: the rows, the dot, and the warning
+### Milestone 4. Show when a CLI is behind: the rows and the dot
 
 #### Goal and outcome
 
-Show where each CLI stands in its row, on the gear, and under a turn that fails.
+Show where each CLI stands in its row and on the gear.
 
 - A row below the minimum shows the warning, and a row below the tested version shows that an update is available. The other rows look as they do today.
 - The gear shows a dot while any row is below the minimum or below the tested version, in the sidebar header and in the title bar. Those are the rows that get the Update button in milestone 5.
 - While the dot shows, a click on the gear opens Settings at the Agents page. The keyboard shortcut and the command palette open the page last viewed.
-- A turn that fails while Switchboard is running shows the warning under its error while its agent's CLI is below the minimum.
 
 #### Implementation
 
-- **Two answers from the store.** The `harnessAvailability` store exposes, for a CLI, whether it is behind and whether it is below the minimum. A CLI is behind when its binary state is `available` and its `version_standing` is `below_minimum` or `below_tested`. The row and the gear read the first answer and the warning reads the second, so neither the dot nor the warning depends on the list being on screen. The store treats a `version_standing` it does not know, or a status without one, as `unknown`.
-- **A CLI that is behind stays available.** Nothing that gates agent creation reads the new answers.
-- **The row.** `HarnessStatusList.svelte` shows the message for each state in the alignment doc's table. The warning names the installed version and the minimum, and the other message names the tested version. The wording is example wording. Put it in one module, as `desktop/src/lib/updateCopy.ts` does for Switchboard's own updater, so that tests assert on states and not on sentences.
+- **One answer from the store.** The `harnessAvailability` store exposes, for a CLI, whether it is behind. A CLI is behind when its binary state is `available` and its `version_standing` is `below_minimum` or `below_tested`. The row and the gear read that answer, so the dot does not depend on the list being on screen. The store treats a `version_standing` it does not know, or a status without one, as `unknown`.
+- **A CLI that is behind stays available.** Nothing that gates agent creation reads the new answer.
+- **The row.** `HarnessStatusList.svelte` shows the message for each state in the alignment doc's table, which it picks by the status's `version_standing`. The warning names the installed version and the minimum, and the other message names the tested version. The wording is example wording. Put it in one module, as `desktop/src/lib/updateCopy.ts` does for Switchboard's own updater, so that tests assert on states and not on sentences.
 - **The dot.** `SettingsButton.svelte` takes a prop that shows the dot, and both places that render it pass the store's answer: `ProjectsSidebar.svelte` and the title bar in `App.svelte`. `desktop/src/lib/components/ui/` has a `StatusDot` primitive. The button's accessible name also says that a CLI update is available, so the dot is not the only signal.
 - **The gear click.** `App.svelte` gives both gear buttons one handler: `openSettingsAt("agents")` while the dot shows, and `toggleSettings()` otherwise. The shortcut and the command palette keep calling `toggleSettings()`.
 - **Switchboard's own Update button** (`UpdateControl.svelte`) is not touched.
-- **The warning (decisions 11 and 22).** `AgentMessageBody.svelte` renders the warning directly below its `turn-error` element, under that element's condition and only while the store says the agent's CLI is below the minimum.
-  - `UnifiedTranscript.svelte` gives the component the agent's CLI. `PinsSidebar.svelte` gives it none, so a pinned reply shows no warning.
-  - The warning is an element of its own in the warning color. The `turn-error` element and its text do not change.
-  - Its text names the CLI and its installed version and says the three things the alignment doc commits to. It comes from the module that holds the rows' messages.
-  - It reads the store, so it appears under a turn that has already failed once the store reports the CLI below the minimum, and it goes away once the store no longer does.
-  - No code excludes a turn loaded from history, a failed compaction, a failed context breakdown, or a failed fork. None of them renders a `turn-error` element.
 
 #### Definition of done
 
@@ -530,32 +565,17 @@ Show where each CLI stands in its row, on the gear, and under a turn that fails.
   - A gear click that opens the Agents page while the dot shows and the last-viewed page otherwise.
   - The shortcut and the palette opening the last-viewed page while the dot shows.
   - The dot beside Switchboard's own Update button when both apply.
-- **New store tests** in `harnessAvailability.svelte.test.ts`: both answers for each `version_standing`, for a CLI that is not installed, and for a status with an unknown `version_standing` or none.
+- **New store tests** in `harnessAvailability.svelte.test.ts`: the answer for each `version_standing`, for a CLI that is not installed, and for a status with an unknown `version_standing` or none.
 - **A CLI below its minimum can still get an agent:** `harnessAvailability.svelte.test.ts` asserts it stays among the installed CLIs, and `CreateAgentForm.test.ts` asserts the form accepts it.
 - **`harness-status-columns.browser.test.ts`** asserts the row's columns still line up at the list's narrow and wide widths with a message in a row.
-- **`AgentMessageBody.test.ts`** covers the warning:
-  - A failed turn with an error shows it when the CLI is below the minimum, and its text names the CLI and the version.
-  - It shows none when the CLI is below the tested version only, current, unknown, still checking, or not given. Not given is the case of a pinned reply.
-  - It appears when the store's answer arrives after the turn failed, and goes away when a later answer is current.
-  - A cancelled turn, a completed turn, and a failed turn with no `error` show none.
-  - The `turn-error` element's text is the same with and without the warning.
-- **`UnifiedTranscript.test.ts`** covers the warning in the transcript:
-  - A turn that fails through a `turn_end` event shows it under its error.
-  - A failed recipient of a send to two agents shows it in its own column, and the other column shows none.
-  - A message that fails before its turn starts shows it under its error, in both ways that happens: through a `message_failed` event, and when the backend rejects the send.
-  - A failed turn that arrives from history, with the journal's outcome row, shows none.
-  - A failed compaction shows none.
-- **`App.test.ts`,** beside "switching projects is display-only: a backgrounded agent's listener still updates state": a turn that fails while its project is in the background shows the warning after the user switches back to the project and its history is read again.
 - **Existing tests pass unchanged.**
-- **Screenshots:** the nine `m4-` states under "Screenshots for the maintainer", taken after this milestone's commit.
+- **Screenshots:** the seven `m4-` states under "Screenshots for the maintainer", taken after this milestone's commit.
 - **Docs.**
   - `docs/harness-behavior.md` §1 says there is "no "update available" detection", because the CLIs update or notify on their own and a comparison with a remote latest version is a burden Switchboard does not take on. Replace it with what the list compares and against what, and keep the point that Switchboard asks no remote service for a latest version.
-  - `docs/harness-behavior.md` §2 says every failed turn renders "the verbatim `turn.error` message". Add the warning under it, when it shows, and that only the window shows it.
   - The header comment of `HarnessStatusList.svelte` says the same as §1 and says the list never interrupts. Rewrite it.
-  - `docs/system-design.md` §2, "Authentication policing", says status is shown in exactly two opt-in places and never during work. Add the dot and the warning as the status shown during work.
+  - `docs/system-design.md` §2, "Authentication policing", says status is shown in exactly two opt-in places and never during work. Add the dot as status shown during work.
   - `README.md`, "Requirements", says "Switchboard's welcome screen shows which of them it found." Add that it also says when one needs an update. Keep it to one sentence.
-  - `docs/user-guide.md` has no passage about the list, the gear, or Settings → Agents. Add a short one under "Projects and agents" that says where the list is, what the dot means, and what the warning under a failed turn means. It also says that a CLI's new version shows once the user returns to Switchboard or clicks Refresh.
-  - `docs/limitations.md`, "All CLIs": add one entry that starts with what the user sees, a warning under a failed turn that says the CLI is older than Switchboard supports. It says the warning can show on a failure with another cause, that it does not show on failures from before a restart, and that an agent reading the turn through the MCP server does not get it.
+  - `docs/user-guide.md` has no passage about the list, the gear, or Settings → Agents. Add a short one under "Projects and agents" that says where the list is and what the dot means. It also says that a CLI's new version shows once the user returns to Switchboard or clicks Refresh.
 
 ### Milestone 5. The Update button
 
@@ -603,6 +623,59 @@ Let a user start a CLI's own update from its row.
   - `docs/user-guide.md`: add the Update button to the passage from milestone 4.
   - `docs/harness-behavior.md` §1: add the Update button and what it runs.
 
+### Milestone 6. Add the warning to a failed turn's text
+
+#### Goal and outcome
+
+Save a warning with a turn that fails while its CLI is below the minimum (decision 6).
+
+- A started turn that fails while its agent's CLI is below the minimum gets the warning as a second line of its failure text.
+- The line is saved with the turn. It shows after a restart and after the CLI is updated, in every place that shows the failure's text.
+- The note a forward sends and an agent that reads the turn through the MCP server get the line.
+- A failed turn whose CLI is not below the minimum, a cancelled turn, and a message that fails before its turn starts are as they are today.
+
+#### Implementation
+
+- **One adapter method returns the line or nothing (decision 11).** Add a `HarnessAdapter` method with a default that returns nothing, so `MockHarnessAdapter` and the adapters that tests define need no change. Each of the three adapters answers from the version it remembers and the minimum it carries from milestone 1. It returns the line when milestone 1's comparison places that version below the minimum. It returns nothing for every other answer of the comparison, for a version that is not remembered yet, and for an adapter with no versions.
+- **The method starts no process, does no I/O, and never waits.**
+  - Claude Code and Antigravity read their remembered cell without filling it. The method therefore returns nothing while a first read is running, and answers for the earlier version while a read-again is running.
+  - Codex keeps one new field with the version that `version()` or milestone 3's read-again last returned, and the method reads only that field. `version()` and the read-again write the field after their `--version` run, and hold no lock on it during the run. The cache and its tests are not edited.
+  - An Antigravity turn reads the version itself when nothing is remembered, as today, so its failure always has a reading.
+- **One function in the harness crate holds the wording,** beside milestone 1's comparison. It takes the CLI's name and the installed version, and says the three things the alignment doc commits to. The wording is example wording.
+- **The dispatcher adds the line at three points in `drain_turn` (decisions 11 and 22).** `run_turn` hands `drain_turn` the adapter. One helper takes a failed outcome and the adapter's answer, and returns the outcome with the line after the message and one line break. The failure's kind does not change. When the message is empty, the line is the whole message.
+  - **The adapter's own failed `TurnEnd`.** `drain_turn` edits the event's outcome after its cancellation check and before the journal write. The journal's record, the waiters' result, the outcome kept for a later wait, and the event sent to the window then carry the same text.
+  - **A session locator that cannot be saved, and a stream that ends with no terminal event.** `drain_turn` builds each of these outcomes with the line before it calls `synthesize_terminal`.
+  - The call to the adapter returns at once, so the three points still have no wait.
+- **No kind of turn is excluded.** A compaction and a context breakdown pass through the same points. Neither writes to the journal, so their line reaches the event and the waiters only.
+- **What is not touched:** the four points in `run_turn` where a message fails before its turn starts, the cancelled terminal, the window, the MCP server, and the MCP server's instructions.
+
+#### Definition of done
+
+- **Adapter tests,** one set for each CLI, with a stand-in whose `--version` output can change and which records each run:
+  - The method returns the line when the remembered version is below the minimum, and the line names the CLI and that version.
+  - It returns nothing when the version is at the minimum, above it, below the tested version only, unreadable, or 0.0.0, when no version is remembered yet, and for an adapter with no versions.
+  - It runs nothing: the stand-in records no run from the method, also when no version is remembered.
+  - It returns while a version read is running. With a first read held inside a stand-in that waits for a file, it returns nothing. With a read-again held the same way, it answers for the earlier version. The test bounds its own wait, so a method that waits fails the test and does not hang it.
+  - After a read-again stores a current version, it returns nothing.
+  - For Codex, it still answers for the version `version()` last returned after the stand-in's file is deleted, which a `PATH` lookup would not.
+- **Dispatcher tests** in `crates/dispatcher/tests/dispatcher_with_mock.rs`, with a `MockHarnessAdapter` that a new setter gives a line:
+  - At each of the three points, the journal's outcome record, the `TurnEnd` event, and an awaited send's result carry the same message: the failure's own text, a line break, and the line. A wait that arrives after the terminal gets the same message.
+  - The failure's kind is the same with and without the line.
+  - A failed compaction and a failed context breakdown carry the line in their event and in their waiters' result, and the journal holds no record of them.
+  - No line is added to a completed turn, to a cancelled turn, to a turn whose failed terminal arrives after a cancel, or at any of the four points where a message fails before its turn starts.
+  - With a mock that returns nothing, each failure's message is what it is today.
+  - A failure with an empty message carries the line alone.
+- **A reader test** in `desktop/src-tauri/src/ops/tests.rs`: a wait on a send whose turn failed returns both lines, and a conversation read of that project returns both lines as the turn's reason.
+- **Existing tests pass unchanged.** The dispatcher's existing tests use a mock that returns no line.
+- **Screenshots:** the three `m6-` states under "Screenshots for the maintainer", taken after this milestone's commit. This milestone changes no code in the window, so the images show how the window already renders a failure text with two lines.
+- **Docs.**
+  - `docs/harness-behavior.md` §2 says every failed turn renders "the verbatim `turn.error` message". Add the line: when Switchboard adds it, that it is saved with the turn, and which failures get none.
+  - `docs/system-design.md` §2, "Authentication policing": add the warning on a failed turn beside the dot that milestone 4 adds.
+  - `docs/user-guide.md`: add what the warning on a failed turn means to the passage from milestone 4.
+  - `docs/limitations.md`, "All CLIs": add one entry that starts with what the user sees, a second line on a failed turn that says the CLI is older than Switchboard supports. It says the line can be on a failure with another cause, that it stays on the turn after the CLI is updated, and that a message that fails before its turn starts gets none.
+  - The doc comment on `synthesize_terminal` says a real adapter `TurnEnd` is forwarded verbatim, and the doc comment on `FailureKind::UsageLimit` says its message is the harness's own text, kept verbatim. Add the line to each.
+  - The doc comment on `HarnessAdapter::version`, which milestone 3 extends: add that a failed turn's warning is decided from the remembered version.
+
 ### Seeing each state in the running app
 
 The real CLIs on the maintainer's Mac are current, so a dev instance runs with stand-ins. The recipe keeps Switchboard from finding a real CLI in two ways: the scratch folder is first on the launch command's own `PATH`, which the fallback uses, and it is first on the `PATH` that the login shell reports, through `ZDOTDIR`. The recipe needs zsh as the login shell.
@@ -647,8 +720,9 @@ PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 | Not installed | Delete `$scratch/bin/claude` and return to the app. |
 | Refresh reading a version | In a terminal, run `(sleep 20; echo 'codex-cli 0.170.0' > "$scratch/bin/codex.version") &` and return to the app within 20 seconds. Once they have passed, click Refresh in the list. Codex's row changes from 0.160.0 to 0.170.0 at the click, and not before. |
 | The dot | Create a project in `$scratch/project`, so the sidebar and its gear show. |
-| The warning under a failed turn | Send any message to the project's Codex agent while Codex's row shows 0.160.0. |
-| The warning going away | Click Update on Codex's row and return to the app. |
+| The warning on a failed turn | Send any message to the project's Codex agent while Codex's row shows 0.160.0. The turn's error has the warning as its second line. |
+| The warning staying after an update | Click Update on Codex's row and return to the app. The failed turn keeps its warning, and a turn that fails afterwards gets none. |
+| The warning after a restart | Quit Switchboard and run the recipe's last line again. The failed turn's "Failed" row holds both lines. |
 | The Update button | Click it on Codex's row. The terminal runs the stand-in's `update`, which copies `codex.updated` over `codex.version`. |
 | The Update button's failure | Choose iTerm in Settings → General → External Apps on a Mac without iTerm, and click Update. The terminal is expected to fail to open there, which is unverified. |
 
@@ -660,18 +734,18 @@ PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 | `--trust` on every Codex run, and no version read before a turn or a fork | Automated: the Rust tests of milestone 2. The live Codex tests run before the pull request merges. |
 | A version read again when the user returns to the window or clicks Refresh | Automated in jsdom and in Rust. The real `focus` event is the maintainer's step 7. No step clicks Refresh, and the states table above says how to see that read in the running app. |
 | Each row state and the dot | Automated: `HarnessStatusList.test.ts`, `App.test.ts`, and the browser test. The maintainer confirms their look from the screenshots. |
-| The warning under a failed turn | Automated: `AgentMessageBody.test.ts` and `UnifiedTranscript.test.ts`. The maintainer confirms its look from the screenshots, and steps 5, 7, and 8 show it in the running app. |
+| The warning on a failed turn | Automated: the adapter tests, the dispatcher tests, and the reader test of milestone 6. The maintainer confirms its look from the screenshots, and steps 5, 7, 8, and 10 show it in the running app. |
 | The Update command's text | Automated: the Rust tests of milestone 5. |
 | The terminal opening and running the command | The maintainer's step 6. |
-| The Update button's failure text | Automated in jsdom. The maintainer confirms its look from the screenshots. The real failure is the maintainer's optional step 10. |
-| The screenshots | The implementer takes them after milestones 4 and 5, and the maintainer reviews them. |
+| The Update button's failure text | Automated in jsdom. The maintainer confirms its look from the screenshots. The real failure is the maintainer's optional step 11. |
+| The screenshots | The implementer takes them after milestones 4, 5, and 6, and the maintainer reviews them. |
 | The reworded prompt string | An agent reads it from `Info.plist`. Seeing it in a prompt is unverified: under `make dev`, macOS is expected to attribute the request to the terminal that started `make dev`, and a bundled build asks only on first use. |
 | The real CLIs still work | An agent runs the live tests, as "Before the pull request merges" says. |
 | A real update | Nobody, under decision 9. |
 
 ### The maintainer's steps
 
-The maintainer confirms the look from the screenshots. These steps check what a screenshot cannot show: the real terminal, the return to Switchboard, and the warning following the row.
+The maintainer confirms the look from the screenshots. These steps check what a screenshot cannot show: the real terminal, the return to Switchboard, and the warning staying on its turn through an update and a restart.
 
 The implementer runs the recipe's lines up to the last one, checks each stand-in's `--version` by its absolute path, and gives the maintainer the last line as one command, with the scratch folder's path and the port written out.
 
@@ -681,12 +755,13 @@ The implementer runs the recipe's lines up to the last one, checks each stand-in
 2. In the terminal that ran the command, find the line `resolved harness PATH`. Its path starts with the scratch folder. If the line is missing or its path starts elsewhere, quit Switchboard and click nothing.
 3. Read the list. Codex shows 0.160.0 with the warning and an Update button, Antigravity shows 1.5.20 with the update-available message and an Update button, and Claude Code shows 2.1.358 with neither. The real Codex and Antigravity were 0.177.3 and 1.6.6 on 2026-12-30. The real Claude Code was 2.1.358, the same as its stand-in, so only the other two rows tell a stand-in from a real CLI, and they are the two rows with a button.
 4. Create a project in the scratch folder's `project` folder. The gear has a dot, and a click on it opens Settings at the Agents page.
-5. Go back to the project and send a message to its Codex agent. The turn fails with the stand-in's error, and the warning about the old CLI shows under it.
+5. Go back to the project and send a message to its Codex agent. The turn fails with the stand-in's error, and the warning about the old CLI is the second line of that error.
 6. Open Settings → Agents and click Update on Codex's row. If macOS asks, allow it. A terminal window opens, runs a command that starts with the scratch folder's path, and prints that the stand-in is now 0.177.3.
-7. Return to Switchboard. Codex's row shows 0.177.3 and no button. Go back to the project: the warning under the failed turn is gone, and the gear still has its dot, because Antigravity is still behind.
+7. Return to Switchboard. Codex's row shows 0.177.3 and no button. Go back to the project: the failed turn still has its warning, and the gear still has its dot, because Antigravity is still behind.
 8. Send the Codex agent another message. The turn fails with the stand-in's error and no warning.
 9. Open Settings → Agents, click Update on Antigravity's row, return to Switchboard, and go back to the project. The dot is gone.
-10. Optional, on a Mac without iTerm: choose iTerm in Settings → General → External Apps, write `codex-cli 0.160.0` back to `codex.version`, and click Update. The row shows the error and the command with a copy button.
+10. Quit Switchboard and run the command again, then open the project. The first failed turn shows "Failed" with the stand-in's error and the warning, and the second shows no warning.
+11. Optional, on a Mac without iTerm: choose iTerm in Settings → General → External Apps, write `codex-cli 0.160.0` back to `codex.version`, and click Update. The row shows the error and the command with a copy button.
 
 Afterwards the implementer deletes the scratch folder and the dev configuration folder for that port.
 

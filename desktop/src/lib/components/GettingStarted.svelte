@@ -15,7 +15,7 @@
   <div class="flex min-w-0 flex-1 flex-col gap-1">
     <p class="text-fg text-sm font-medium">Supported CLIs</p>
     <p class="text-muted text-sm leading-relaxed">
-      Install and sign in from your terminal — Switchboard detects both automatically and refreshes
+      Install and sign in from your terminal — Switchboard detects them automatically and refreshes
       when you come back to the app.
     </p>
     <div class="mt-2">

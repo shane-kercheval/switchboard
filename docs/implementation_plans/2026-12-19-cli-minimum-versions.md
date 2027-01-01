@@ -98,7 +98,8 @@ Today a failed turn shows the CLI's own error message and nothing from Switchboa
 
 - **Today the list reads each CLI's version once per launch.** Switchboard runs `--version` once and remembers the answer until it quits. After an update, the list would therefore keep showing the old version and the Update button until the user restarts Switchboard.
 - **Switchboard would run `--version` again and compare the result at launch and each time the user returns to its window,** such as after the update finishes in the terminal. It would do so whether or not the list is on screen, so the dot would be right for a user who never opens Settings.
-- **Nothing else would read a version again,** including opening the list and the list's Refresh button. A CLI that updates itself while the user stays in Switchboard would therefore keep its old version in the list until the user next returns to the window. Every other use of a CLI's version would keep the one Switchboard remembers, as today. Switchboard's one version check would not change: it reads Antigravity's usage limits only from 1.5.22 or newer, and it reads the version each time.
+- **The list's Refresh button would read each installed CLI's version again too.** Today the button checks again where each CLI is installed and whether the user is signed in, and shows the version Switchboard remembered. A row would now show a message and an Update button that follow the version, so a Refresh that left the version as it was would look broken.
+- **Nothing else would read a version again,** including opening the list. A CLI that updates itself while the user stays in Switchboard would therefore keep its old version in the list until the user next returns to the window or clicks Refresh. Every other use of a CLI's version would keep the one Switchboard remembers, as today. Switchboard's one version check would not change: it reads Antigravity's usage limits only from 1.5.22 or newer, and it reads the version each time.
 
 ## Codex's `--trust` flag
 
@@ -109,14 +110,14 @@ Today a failed turn shows the CLI's own error message and nothing from Switchboa
 ## Cases with a less obvious outcome
 
 - **A Switchboard release raises the minimum above the user's installed CLI.** The row's warning would appear once the user installs that Switchboard release. Their agents would keep running, and a turn that fails from then on would show the warning under its error. Turns that failed before the release would not.
-- **Claude Code or Antigravity updates itself.** Claude Code's native install and Antigravity both update in the background. The row would show the new version the next time the user returns to Switchboard's window, or at the next launch, and the Update button would go away if the new version is current. Opening the list would not show it sooner.
+- **Claude Code or Antigravity updates itself.** Claude Code's native install and Antigravity both update in the background. The row would show the new version the next time the user returns to Switchboard's window or clicks the list's Refresh button, or at the next launch, and the Update button would go away if the new version is current. Opening the list would not show it sooner.
 - **The user runs a version manager.** Tools such as mise and asdf install several versions of a CLI and pick one per project folder. The row would show the version found outside any project, so a project whose folder picks an older Codex would get no warning in the list, no dot, and no warning under its failed turns. If that Codex is 0.168.0 or older, every turn in that project that gets `--trust` would fail with Codex's own error and nothing from Switchboard, where today those turns run. The Update button would update the version picked for the folder the terminal opens in, as described under "The Update button". That version need not be the one that project uses, and it can be older than the version the row shows.
 
 ## What this costs, and what it leaves unsolved
 
 - **The dot would appear after each release that raises a tested version.** Every user whose CLI is older than the new tested version would see it. For someone in the middle of work, that is a small interruption, even when their CLI works.
 - **The warning can appear on a failure the old version did not cause.** It shows under every failed turn while the CLI is below the minimum, so a turn that failed for another reason, such as a lapsed sign-in, would also say that the old version may be the cause.
-- **A CLI that updates itself in the background would keep its old version, its message, and its Update button in Switchboard until the user next returns to the window.** The dot, and the warning under failed turns, would stay for the same time.
+- **A CLI that updates itself in the background would keep its old version, its message, and its Update button in Switchboard until the user next returns to the window or clicks the list's Refresh button.** The dot, and the warning under failed turns, would stay for the same time.
 - **On Codex 0.168.0 and older, every turn and every fork that gets `--trust` would fail** with Codex's own "unexpected argument" error, where today they run. The two exceptions are under "Codex's `--trust` flag". A turn that fails while Switchboard is running would show the warning. A fork would show only Codex's error.
 - **A project whose folder picks an older CLI through a version manager would get no row warning, no dot, and no warning under its failed turns.**
 - **An agent that reads a failed turn through the MCP server would get the CLI's error and no warning,** and an orchestrating agent is misled by the CLI's error in the same way a person is.
@@ -130,8 +131,8 @@ Today a failed turn shows the CLI's own error message and nothing from Switchboa
 
 The approver is Switchboard's maintainer. An orchestrating agent briefed this plan and relays the maintainer's decisions. Two reviewers read three earlier versions of this plan. This version has not been reviewed.
 
-- **The maintainer approved** the direction of the alignment doc above as it was first written, and decisions 1 to 6 below.
-- **The maintainer has not yet read** the alignment doc's current text. Decision 8 lists the parts of it that the orchestrator chose, and the maintainer reads them with this plan.
+- **The maintainer approved** the direction of the alignment doc above as it was first written, and decisions 1 to 8 below.
+- **The maintainer has not yet read** the alignment doc's current text. Decision 10 lists the parts of it that the orchestrator chose, and the maintainer reads them with this plan.
 - **The milestones build what the alignment doc above says.** Its title is "Show when a CLI needs an update, and update it from Switchboard". Ask the orchestrator before departing from a statement in it.
 
 ### Decisions
@@ -140,14 +141,16 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 1. **The warning on a failed turn is part of this plan,** not a later change, because the CLI's own error points away from the fix.
 2. **The dot shows whenever a row has an Update button,** below the minimum and below the tested version alike, because the maintainer wants to know whenever a newer version they should install exists.
-3. **Nothing about how Switchboard works today changes, apart from the feature's own parts and decision 4,** because the maintainer agreed to a feature and not to changes in how the app already works. The feature's own parts are the two versions, the rows with the Update button, the dot, reading versions again, and the warning on a failed turn. "Rules for every milestone" says what to do with a fix that would change anything else.
+3. **Nothing about how Switchboard works today changes, apart from the feature's own parts and decisions 4 and 8,** because the maintainer agreed to a feature and not to changes in how the app already works. The feature's own parts are the two versions, the rows with the Update button, the dot, reading versions again, and the warning on a failed turn. Decisions 4 and 8 each change something Switchboard does today, and the maintainer agreed to each. "Rules for every milestone" says what to do with a fix that would change anything else.
 4. **Switchboard passes `--trust` to every Codex, and its check of Codex's version goes,** because the maintainer prefers the simpler Switchboard. The maintainer knew that this changes today's behavior, that Codex 0.168.0 and older stop working wherever Switchboard passes the flag, that Codex 0.169.0 was released on 2026-11-13, and that the tests of the check go. Milestone 2 names what goes, and no other milestone removes an existing test.
 5. **A CLI too old to have an `update` command gets no handling,** because the maintainer judges those versions too old to add a check for. Every row that is behind has the Update button.
 6. **The window shows the warning on a failed turn, and the warning is not saved with the turn,** so nothing changes for it in the dispatcher, the adapters' failure outcomes, the journal, the MCP server, or the MCP server's instructions. A failure's text renders as it does today.
+7. **Switchboard reads each installed CLI's version again every time the user returns to its window,** whether or not the list is showing, so that the rows, the dot, and the warning are right for a user who never opens the list. The read at launch is the one that happens today.
+8. **The list's Refresh button also reads each installed CLI's version again,** because a row now shows a message and an Update button that follow the version, and a Refresh that leaves the version as it was looks broken. Today the button checks again where each CLI is installed and whether the user is signed in, and shows the version Switchboard remembered. The maintainer knew that this changes what an existing control does.
 
 **Open, owned by the maintainer**
 
-7. **Whether an agent may run `claude update`, `codex update`, or `agy update` for real on the maintainer's Mac.**
+9. **Whether an agent may run `claude update`, `codex update`, or `agy update` for real on the maintainer's Mac.**
    - **Working assumption:** no agent runs any of the three in any form, `--help` included, and no milestone's definition of done depends on a real update. The review playbook records that some `agy` subcommands treat `--help` as an ordinary argument and run.
    - **Needed by:** before the pull request merges, because its description has to say what was not verified.
    - **If the answer is yes:** no code changes. An agent runs each real update once, with the command the Update button builds, and records what the command printed and asked. That adds one check to milestone 5.
@@ -160,41 +163,42 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 
 **The orchestrator's choices, which the maintainer has not read**
 
-8. **Parts of the alignment doc:**
-   - The warning's rule under "The warning on a failed turn".
-   - When Switchboard reads a version again, and what that leaves out of date.
-   - The costs under "What this costs, and what it leaves unsolved".
-   - The corrected reasons for the Codex and Antigravity minimums and for the feature minimums.
-   - The definition of the minimum, and the rule for when it changes.
-   - The statements about the full path, the failure text in the row, Terminal or iTerm, Switchboard's own Update button, and the gear click.
-9. **The warning's rule.** The window shows the warning under a failed turn's error when the turn failed while Switchboard is running and the agent's CLI is below the minimum, by the same status its row shows. It is an element of its own, it follows the row, and a turn loaded from history gets none. A failed reply shown among the pinned messages gets none.
-10. **Switchboard reads versions again only when the user returns to its window,** through `refreshOnReturn` in `App.svelte`. The read at launch is the one that happens today, and every other caller keeps the remembered version. The list component, its Refresh button, `SettingsView.svelte`, the refresh store's existing functions, and project creation stay as they are today, and none of their existing tests change.
-11. **The rules of a read-again,** which constrain only the new code:
+10. **Parts of the alignment doc:**
+    - The warning's rule under "The warning on a failed turn".
+    - That opening the list reads no version again, and what stays out of date between two reads.
+    - The costs under "What this costs, and what it leaves unsolved".
+    - The corrected reasons for the Codex and Antigravity minimums and for the feature minimums.
+    - The definition of the minimum, and the rule for when it changes.
+    - The statements about the full path, the failure text in the row, Terminal or iTerm, Switchboard's own Update button, and the gear click.
+11. **The warning's rule.** The window shows the warning under a failed turn's error when the turn failed while Switchboard is running and the agent's CLI is below the minimum, by the same status its row shows. It is an element of its own, it follows the row, and a turn loaded from history gets none. A failed reply shown among the pinned messages gets none.
+12. **The rules of a read-again,** which constrain only the new code:
+    - Only a return to the window and a click on the list's Refresh button ask for one (decisions 7 and 8). Opening the list asks for none, and every other caller keeps the remembered version. `SettingsView.svelte`, the refresh store's existing functions, and project creation stay as they are today, and no existing test changes.
     - It runs only for a CLI that the same status call found installed.
     - A remembered version is in one of three states: not read yet, read with a version, or read with no version. A read-again that does not finish with an answer, because it could not start or because it timed out, changes nothing.
     - A `version()` call that has a remembered version never waits for a read-again and never runs `--version`. What `version()` does on its first read stays as it is today.
     - An older read-again never replaces a newer one's result in the remembered version.
     - The window's refreshes are not joined, and the refresh store's rules do not change. The list can therefore show an older version than the remembered one when a reply built before a read-again finished arrives after that read-again's reply, and the next refresh corrects it.
-12. **Codex's version cache stays as it is,** because the list's reading still uses it. Milestone 2 removes only what the `--trust` check alone used.
-13. **The comparison runs in Rust, and the install status carries its answer to the window,** for the rows, the dot, and the warning. The new fields are optional in TypeScript, because an existing test builds a status without them.
-14. **Two keys in each model list file, and no minimum on each model entry,** because every rule compares against the CLI's minimum.
-15. **The update command names the binary by its full path and has no `cd`.** The command that opens the terminal returns the command it attempted together with the error, so the row shows the command that was attempted. The install status carries no command.
-16. **The dot appears only where the gear renders.** `App.svelte` renders no gear while there is no project, and none in the Git view while the projects sidebar's saved state is open, so no dot shows in those two states.
-17. **The macOS automation prompt's text is reworded** to cover running an update, because `NSAppleEventsUsageDescription` describes only resuming a session today.
-18. **One pull request, with the milestones as its commits.** If a reason to split it appears, raise it with the orchestrator.
+13. **Codex's version cache stays as it is,** because the list's reading still uses it. Milestone 2 removes only what the `--trust` check alone used.
+14. **The comparison runs in Rust, and the install status carries its answer to the window,** for the rows, the dot, and the warning. The new fields are optional in TypeScript, because an existing test builds a status without them.
+15. **Two keys in each model list file, and no minimum on each model entry,** because every rule compares against the CLI's minimum.
+16. **The update command names the binary by its full path and has no `cd`.** The command that opens the terminal returns the command it attempted together with the error, so the row shows the command that was attempted. The install status carries no command.
+17. **The dot appears only where the gear renders.** `App.svelte` renders no gear while there is no project, and none in the Git view while the projects sidebar's saved state is open, so no dot shows in those two states.
+18. **The macOS automation prompt's text is reworded** to cover running an update, because `NSAppleEventsUsageDescription` describes only resuming a session today.
+19. **One pull request, with the milestones as its commits.** If a reason to split it appears, raise it with the orchestrator.
 
 **Choices made in this plan**
 
-19. **A version is read again through the install status command,** which gains an optional argument. A call without the argument does what it does today, so no existing caller or test of that command changes.
-20. **A read-again stores its result by swapping in a cell that is already filled.** It never writes into the cell that a first read fills, so what `version()` does on a first read does not change.
-21. **The warning renders in `AgentMessageBody.svelte`, directly below the error.** A single agent's failed turn, a failed recipient of a send to several agents, and a message that fails before its turn starts all show their error through that component.
-22. **The return to Switchboard is the window's `focus` event and its `visibilitychange` to visible,** which `App.svelte` already uses to list projects again.
-23. **The Antigravity usage check keeps its own version parser,** because that check does not change, and its test pins that `1.5.22-rc.1` counts as 1.5.22.
-24. **Stand-in CLIs on a dev instance show each state,** as described under "Seeing each state in the running app". They are not committed.
+20. **A version is read again through the install status command,** which gains an optional argument. A call without the argument does what it does today, so no existing caller or test of that command changes.
+21. **A read-again stores its result by swapping in a cell that is already filled.** It never writes into the cell that a first read fills, so what `version()` does on a first read does not change.
+22. **The warning renders in `AgentMessageBody.svelte`, directly below the error.** A single agent's failed turn, a failed recipient of a send to several agents, and a message that fails before its turn starts all show their error through that component.
+23. **The return to Switchboard is the window's `focus` event and its `visibilitychange` to visible,** which `App.svelte` already uses to list projects again.
+24. **The Antigravity usage check keeps its own version parser,** because that check does not change, and its test pins that `1.5.22-rc.1` counts as 1.5.22.
+25. **Stand-in CLIs on a dev instance show each state,** as described under "Seeing each state in the running app". They are not committed.
+26. **The Refresh button asks for the read-again after it is released,** where it starts the sign-in checks, so the button waits for what it waits for today.
 
 **Screenshots.** The maintainer's requirement for screenshots, and the orchestrator's choices about them, are under "Screenshots for the maintainer" below, where each is marked.
 
-**Challenging a working assumption.** Items 8 to 24 and the orchestrator's choices about screenshots are working assumptions. Challenge one only with new evidence: something found in the code, a test result, or an outside requirement that would make it wrong or force a workaround. Report what you found, why it matters, and what you would do instead, and wait for an answer before changing the plan. Don't challenge one over a preference, and don't build around one quietly. The same rule applies to items 1 to 6 and to the maintainer's requirement for screenshots. Build item 7 to its working assumption until the maintainer answers.
+**Challenging a working assumption.** Items 10 to 26 and the orchestrator's choices about screenshots are working assumptions. Challenge one only with new evidence: something found in the code, a test result, or an outside requirement that would make it wrong or force a workaround. Report what you found, why it matters, and what you would do instead, and wait for an answer before changing the plan. Don't challenge one over a preference, and don't build around one quietly. The same rule applies to items 1 to 8 and to the maintainer's requirement for screenshots. Build item 9 to its working assumption until the maintainer answers.
 
 ### What this plan rests on
 
@@ -204,6 +208,12 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 - **`--version` times, six runs each:** `claude` 2.1.337 took 16 ms on the first run and a median of 12 ms after it. `codex` 0.177.3 took 172 ms and 37 ms. `agy` 1.6.1 took 429 ms and 77 ms.
 - **A scratch zsh startup folder sets the `PATH` that Switchboard captures.** `$SHELL +m -ilc`, the command `run_login_shell_path` runs, printed a `PATH` of the scratch folder and four system folders when `ZDOTDIR` named a folder whose `.zshrc` sets `PATH`. This was not run through Switchboard.
 - **The installed app's process runs in the folder `/`,** which is where it reads the list's versions. `lsof` showed that working folder for the running Switchboard. The folder under `make dev` was not checked.
+- **`agy --version` contacts no network and starts no updater,** on `agy` 1.6.6 on 2026-12-31.
+  - It was run in the folder `/` under a `sandbox-exec` profile that ends a process at its first network call, its first child process, or its first file write outside `/dev`. It printed `1.6.6` and exited with status 0 in 10 of 10 runs. Under the same rules, `nc`, a DNS lookup, a shell that starts a child, and `touch` were each ended.
+  - It looks up three macOS services and no other: `com.apple.logd`, `com.apple.system.notification_center`, and `com.apple.system.opendirectoryd.libinfo`. With a fourth rule that ends a process at a lookup of any other service, 10 of 10 runs printed the version.
+  - After 14 runs outside a sandbox, no file under `~/.gemini`, `~/.cache/antigravity`, or Antigravity's folders in `~/Library` had changed, the binary kept its size and modification time, and no `agy` process was left.
+  - An `agy` run that is not `--version` writes a log under `~/.gemini/antigravity-cli/log/`, and each of the 151 logs there records the updater's choice: it skips when its last check was under 15 minutes ago, and starts a background update process otherwise. The last check was 28 hours before these runs, and they wrote no log.
+  - This does not cover a later `agy` version, which can behave differently.
 
 **Read, not run**
 
@@ -230,6 +240,7 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
   - `PinsSidebar.svelte` renders a pinned reply through `AgentMessageBody.svelte` too, with its error.
 - **How "Resume in terminal" launches.** `resume_agent_in_terminal_impl` in `commands.rs` builds the terminal's launch arguments from the command's text, and the Tauri command in `lib.rs` runs them with `run_open_argv` and returns an error as text.
 - **The refresh store.** `refreshHarnessAvailability` lets overlapping refreshes write in any order, on the stated assumption that a probe returns the same value each time. `App.svelte` asks for a refresh when the window loads, which is the first read of each version. The list asks for one when it mounts and on `visibilitychange`, and its Refresh button asks for one after a re-read of the `PATH`.
+- **The Refresh button today.** `recheck()` in `HarnessStatusList.svelte` calls the store's `recheckHarnessAvailability`, which clears the rows to "Checking…", re-reads the `PATH`, and ends with an ordinary refresh. `recheck()` then releases the button and starts the three sign-in checks without waiting for them. Six tests in `HarnessStatusList.test.ts` click the button. None counts the status calls, and `re-enables Refresh as soon as the PATH re-read lands, not after the auth probes` asserts that the button is enabled again while the sign-in checks are still running.
 - **Existing tests of the install status.**
   - In Rust they call `install_status_with` and `install_status_for` and read the fields. Several tests define their own `HarnessAdapter`.
   - In the window, the fake backends in `HarnessStatusList.test.ts` and `App.test.ts` reject a command they do not know, and answer `get_harness_install_status` by its `harness` argument. Two reviewers read the other five test files that fake this command and reported the same of them.
@@ -246,7 +257,6 @@ The approver is Switchboard's maintainer. An orchestrating agent briefed this pl
 - **How each adapter reports a stand-in CLI that exits with status 1.** A failed turn is expected, and a reviewer traced it in all three adapters by reading. The first run of the recipe under "Seeing each state in the running app" verifies it.
 - **Whether `make dev` prints the `resolved harness PATH` line in its terminal.** Step 2 of the maintainer's steps verifies it.
 - **Whether every existing test in `App.test.ts` passes with the added refresh.** Milestone 3 sends `get_harness_install_status` with one more argument on each `focus` and `visibilitychange` event. The file's fake backend answers that call. Its tests were not read one by one.
-- **Whether `agy --version` contacts the network or runs `agy`'s updater.** Nothing in the repo records it.
 - **Whether the render code saved from pull request #194 still runs on this branch, and how closely headless WebKit matches the app's own window.** Neither was run for this plan. Milestone 4's first screenshots verify the first, and the maintainer's steps show the real window.
 
 ### Rules for every milestone
@@ -343,7 +353,7 @@ Give Switchboard the two versions for each CLI, one rule for comparing a version
 
 - **The keys.** Add the top-level string keys `minimum_version` and `tested_version` to `claudeCodeModels.json`, `codexModels.json`, and `antigravityModels.json` in `desktop/src/lib/`. Each file already has a top-level `$comment` key that every one of its readers ignores, so new top-level keys break none of them. The Claude Code and Codex files have three readers each and the Antigravity file two, as "What this plan rests on" lists. Extend each `$comment` with one sentence that says what the two keys are.
 - **The values.** Use the alignment doc's table, in which Claude Code's two versions are equal. If a harness review reaches `main` before this pull request merges, take each tested version from the "Last reviewed" table of `docs/harness-update-review.md`.
-- **Reading them in Rust.** `ModelList` (`crates/harness/src/model_list.rs`) and `ModelCatalog` (`crates/harness/src/antigravity/model_catalog.rs`) gain both as required fields. The window does not read the keys, because the install status carries the comparison's answer (decision 13).
+- **Reading them in Rust.** `ModelList` (`crates/harness/src/model_list.rs`) and `ModelCatalog` (`crates/harness/src/antigravity/model_catalog.rs`) gain both as required fields. The window does not read the keys, because the install status carries the comparison's answer (decision 14).
 - **The one comparison.** Add a module to `crates/harness/src/` that owns two things: reading a version token into three numbers and a pre-release mark, and placing an installed version against a CLI's two versions. Move `parse_version` from `codex/run_flags.rs` into it. `accepts_trust` calls it there until milestone 2 removes `accepts_trust`. The placement has four answers:
 
   | Answer | When |
@@ -354,7 +364,7 @@ Give Switchboard the two versions for each CLI, one rule for comparing a version
   | Unknown | There is no version, the version cannot be read, or it is 0.0.0. |
 
 - **The rules.** A pre-release of a version is older than that version. A missing patch number reads as 0. Text after `+` is ignored. These are the rules `parse_version` and its callers' tests hold today.
-- **What stays.** `numeric_version` in `antigravity/account_usage.rs` stays as it is (decision 23). `subprocess::parse_cli_version` stays, because it only takes the version token out of a `--version` line.
+- **What stays.** `numeric_version` in `antigravity/account_usage.rs` stays as it is (decision 24). `subprocess::parse_cli_version` stays, because it only takes the version token out of a `--version` line.
 - **Each adapter carries its CLI's two versions, or none.** Add a `HarnessAdapter` method that returns them, with a default that returns none, so the adapters that tests define compile unchanged. `ClaudeCodeAdapter::new`, `CodexAdapter::new`, and `AntigravityAdapter::new` fill them from the model list file. Every other constructor leaves them empty, with a way for a test to set them, and `MockHarnessAdapter` returns none, so that an existing test gets `unknown` whatever the values in the model list files.
 - **The install status carries the answer.** `HarnessInstallStatus`, in Rust and in `desktop/src/lib/types.ts`, gains three fields. Rust always sends them. The TypeScript type marks them optional, so that the existing test that builds a status from today's three fields still type-checks:
 
@@ -396,7 +406,7 @@ Remove Switchboard's check of Codex's version before it passes `--trust` (decisi
   - In `codex/run_flags.rs`: `accepts_trust`, `FIRST_VERSION_WITH_TRUST`, and `SOURCE_BUILD_VERSION`.
   - In `codex/mod.rs`: `codex_version`, its re-export in `crates/harness/src/lib.rs`, and `version_off_async_thread`.
   - In `commands.rs`: the version read in `create_codex_fork`.
-- **Codex's version cache does not change (decision 12).** `VERSIONS`, `VersionSlots`, `VersionSlot`, and `version_at` stay as they are, with the folder in the cache's key, and `CodexAdapter::version()` keeps reading the list's version through them.
+- **Codex's version cache does not change (decision 13).** `VERSIONS`, `VersionSlots`, `VersionSlot`, and `version_at` stay as they are, with the folder in the cache's key, and `CodexAdapter::version()` keeps reading the list's version through them.
 - **What the removal leaves for the linter and the reader.**
   - In `codex/run_flags.rs`: the `tests` module, which holds nothing once its four tests go, the import of the shared parser that milestone 1 added for `accepts_trust`, and the doc comment on `for_run`, which names the version parameter.
   - In `codex/mod.rs`: the doc comments on `version_at` and on `CodexAdapter::version`, which name `codex_version`, and the lookup of the `codex` binary in `live_trust_decision`.
@@ -422,37 +432,42 @@ Remove Switchboard's check of Codex's version before it passes `--trust` (decisi
   - `docs/system-design.md`, under "Process model", says Switchboard "passes `--trust` to Codex 0.169.0 and newer". Change it to every Codex.
   - `docs/limitations.md`, Codex section: the trust entry ends "Switchboard checks the Codex version once for each folder, so restart it after you change which Codex version runs." Remove that sentence. Add one entry that starts with what the user sees: on Codex 0.168.0 or older, turns and forks fail with "unexpected argument '--trust'", and updating Codex fixes it.
 
-### Milestone 3. Read each version again when the user returns
+### Milestone 3. Read each version again on a return to the window and on Refresh
 
 #### Goal and outcome
 
-Show a CLI's new version after it is updated outside Switchboard, with no restart (decision 10).
+Show a CLI's new version after it is updated outside Switchboard, with no restart (decisions 7 and 8).
 
 - When the user returns to Switchboard's window, Switchboard runs each installed CLI's `--version` again, and the list shows the result.
-- Everything else that uses a CLI's version gets the remembered one, as today. That includes the list when it opens, the list's Refresh button, and a turn.
-- A CLI that updates itself in the background shows its new version the next time the user returns to the window.
+- A click on the list's Refresh button does the same, after everything the click does today.
+- Everything else that uses a CLI's version gets the remembered one, as today. That includes the list when it opens and a turn.
+- A CLI that updates itself in the background shows its new version the next time the user returns to the window or clicks Refresh.
 
 #### Implementation
 
 - **One adapter method reads again.** Add a `HarnessAdapter` method that runs the CLI's `--version` in Switchboard's own folder and stores the result as the remembered version. Its default returns `version()`, so `MockHarnessAdapter` and the adapters that tests define need no change.
-- **What it stores (decision 11).**
+- **What it stores (decision 12).**
   - A read that reported a version stores that version.
   - A read that ran and reported no version stores "read with no version", so a later `version()` runs nothing.
   - A read that does not finish with an answer changes nothing: one that could not start, and one that timed out. The remembered version stays in the state it was in.
   - `fetch_version_in` counts a timeout as a read with no version, which a first read keeps doing. The read-again therefore takes its outcome from `fetch_resolved_version`, which reports a timeout apart.
-- **How it stores (decision 20).** It runs `--version` while holding no lock, and then swaps in a cell that is already filled. For Claude Code and Antigravity the cell takes the place of the one `cached_version` holds. For Codex it is the cache's entry for that program path in Switchboard's own folder, which one new function beside `version_at` replaces.
+- **How it stores (decision 21).** It runs `--version` while holding no lock, and then swaps in a cell that is already filled. For Claude Code and Antigravity the cell takes the place of the one `cached_version` holds. For Codex it is the cache's entry for that program path in Switchboard's own folder, which one new function beside `version_at` replaces.
   - A `version()` call that has a remembered version therefore never waits for a read-again and never runs `--version`.
   - A first read does what it does today, including the one that a turn of an Antigravity agent makes when nothing is remembered.
   - `version_at`, the cache's types, and the cache's tests are not edited.
 - **An older read-again never replaces a newer one's result.** Each read-again takes a number when it starts, and stores its result only if no read-again with a later number has stored.
-- **The install status command reads again when asked (decision 19).** `get_harness_install_status` gains an optional argument.
+- **The install status command reads again when asked (decision 20).** `get_harness_install_status` gains an optional argument.
   - With it, the status is built in today's order: the `PATH` snapshot, the probe, the version, and the revision check. The version comes from a read-again where it comes from `version()` today.
   - A CLI that the probe does not find is not read.
   - Without the argument, the command does what it does today. `install_status_with` and `install_status_for` keep their signatures.
 - **The store gains a refresh that reads again.** It differs from `refreshHarnessAvailability` only in sending the argument, and it obeys the same generation rule. The store's existing functions do not change, and an ordinary refresh sends no such argument.
-- **One caller asks for it:** `refreshOnReturn` in `App.svelte`, on each return to Switchboard (decision 22). `HarnessStatusList.svelte` and `SettingsView.svelte` are not touched.
+- **Two callers ask for it.**
+  - `refreshOnReturn` in `App.svelte`, on each return to Switchboard (decision 23).
+  - `recheck()` in `HarnessStatusList.svelte`, the Refresh button's handler (decisions 8 and 26). The click first does what it does today: the store's `recheckHarnessAvailability` re-reads the `PATH` and ends with an ordinary refresh, and the button is released. `recheck()` then asks for the refresh that reads again, without waiting for it, where it starts the sign-in checks.
+  - The list's refresh when it mounts and on `visibilitychange` stays an ordinary one, so opening the list reads no version again. `SettingsView.svelte` is not touched.
+- **What a Refresh click shows.** The rows read "Checking…" during the `PATH` re-read and then show each CLI's remembered version, and the button returns to "Refresh", all as today. Each row's version then changes when that CLI's read returns, about 80 ms later at the measured medians. The row's message, its Update button, and the dot, which milestones 4 and 5 add, follow the version and change with it. A CLI whose `--version` hangs keeps its remembered version in its row.
 - **Launch needs no change.** The refresh that `App.svelte` asks for when the window loads is the first read of each version.
-- **What this costs.** A return fires both `focus` and `visibilitychange`, so two sets of reads can run. Each set runs the three `--version` commands at once on background threads: about 80 ms at the measured medians, about 430 ms on a first run, and 12 seconds when one hangs. Nothing waits for a set except the refresh that asked for it.
+- **What this costs.** A return fires both `focus` and `visibilitychange`, so two sets of reads can run, and a Refresh click runs one set after its `PATH` re-read. Each set runs the three `--version` commands at once on background threads: about 80 ms at the measured medians, about 430 ms on a first run, and 12 seconds when one hangs. Nothing waits for a set except the refresh that asked for it. `agy --version` contacts no network and starts no updater, as "What this plan rests on" records for `agy` 1.6.6.
 
 #### Definition of done
 
@@ -470,9 +485,14 @@ Show a CLI's new version after it is updated outside Switchboard, with no restar
   - A status built with the argument while the `PATH` changes is provisional, as `a_probe_that_straddles_a_path_change_is_reported_as_provisional` asserts of one built without it.
 - **New store tests** in `harnessAvailability.svelte.test.ts`: the refresh that reads again sends the argument for each CLI and writes the replies, an ordinary refresh sends none, and a reply to a reading refresh that started before a re-read of the `PATH` is dropped.
 - **New window tests** in `App.test.ts`, beside "notices a folder that vanished while the app was in the background, on window focus": a `focus` event asks for each CLI's status with the argument, and so does a `visibilitychange` to visible while the list is not on screen.
+- **New list tests** in `HarnessStatusList.test.ts`:
+  - A click on Refresh asks for each CLI's status with the argument, after the `PATH` re-read and the ordinary refresh, and the row ends with the version that reply carries.
+  - While those replies are held open, the button is enabled again and the row shows the remembered version.
+  - The list asks for no status with the argument when it mounts or on a `visibilitychange` to visible.
 - **Existing tests pass unchanged,** including the store's tests, the list's tests, and the project creation tests.
 - **Docs.**
   - `docs/harness-behavior.md` §1 says "Probes refresh on mount and on window refocus (`visibilitychange`)". Add that a return to the window also reads each installed CLI's version again.
+  - The **Refresh** paragraph of the same section says the button discards the cached `PATH` and re-reads it. Add that the button then reads each installed CLI's version again.
   - The doc comment on `HarnessAdapter::version` calls the version display-only and best-effort. Add what the list decides from it, and name the method that reads it again.
 
 ### Milestone 4. Show when a CLI is behind: the rows, the dot, and the warning
@@ -494,7 +514,7 @@ Show where each CLI stands in its row, on the gear, and under a turn that fails.
 - **The dot.** `SettingsButton.svelte` takes a prop that shows the dot, and both places that render it pass the store's answer: `ProjectsSidebar.svelte` and the title bar in `App.svelte`. `desktop/src/lib/components/ui/` has a `StatusDot` primitive. The button's accessible name also says that a CLI update is available, so the dot is not the only signal.
 - **The gear click.** `App.svelte` gives both gear buttons one handler: `openSettingsAt("agents")` while the dot shows, and `toggleSettings()` otherwise. The shortcut and the command palette keep calling `toggleSettings()`.
 - **Switchboard's own Update button** (`UpdateControl.svelte`) is not touched.
-- **The warning (decisions 9 and 21).** `AgentMessageBody.svelte` renders the warning directly below its `turn-error` element, under that element's condition and only while the store says the agent's CLI is below the minimum.
+- **The warning (decisions 11 and 22).** `AgentMessageBody.svelte` renders the warning directly below its `turn-error` element, under that element's condition and only while the store says the agent's CLI is below the minimum.
   - `UnifiedTranscript.svelte` gives the component the agent's CLI. `PinsSidebar.svelte` gives it none, so a pinned reply shows no warning.
   - The warning is an element of its own in the warning color. The `turn-error` element and its text do not change.
   - Its text names the CLI and its installed version and says the three things the alignment doc commits to. It comes from the module that holds the rows' messages.
@@ -534,7 +554,7 @@ Show where each CLI stands in its row, on the gear, and under a turn that fails.
   - The header comment of `HarnessStatusList.svelte` says the same as §1 and says the list never interrupts. Rewrite it.
   - `docs/system-design.md` §2, "Authentication policing", says status is shown in exactly two opt-in places and never during work. Add the dot and the warning as the status shown during work.
   - `README.md`, "Requirements", says "Switchboard's welcome screen shows which of them it found." Add that it also says when one needs an update. Keep it to one sentence.
-  - `docs/user-guide.md` has no passage about the list, the gear, or Settings → Agents. Add a short one under "Projects and agents" that says where the list is, what the dot means, and what the warning under a failed turn means.
+  - `docs/user-guide.md` has no passage about the list, the gear, or Settings → Agents. Add a short one under "Projects and agents" that says where the list is, what the dot means, and what the warning under a failed turn means. It also says that a CLI's new version shows once the user returns to Switchboard or clicks Refresh.
   - `docs/limitations.md`, "All CLIs": add one entry that starts with what the user sees, a warning under a failed turn that says the CLI is older than Switchboard supports. It says the warning can show on a failure with another cause, that it does not show on failures from before a restart, and that an agent reading the turn through the MCP server does not get it.
 
 ### Milestone 5. The Update button
@@ -551,7 +571,7 @@ Let a user start a CLI's own update from its row.
 #### Implementation
 
 - **The command's tokens come from the adapter.** Add a `HarnessAdapter` method that returns the update command as tokens: the path `resolve_binary` returns for the adapter's binary, then `update`. Its default returns none, as `MockHarnessAdapter` does. This keeps the knowledge of each CLI's command in the harness crate, where `interactive_resume_command` is.
-- **A command starts the update and returns what it attempted (decision 15).** Add a Tauri command that takes only the CLI's kind. It builds the command's text in Rust from the adapter's tokens, quoted with the helpers the resume command uses in `agent_session_info_impl`, and opens the terminal with `terminal_resume_argv` and `run_open_argv`, as `resume_agent_in_terminal` does.
+- **A command starts the update and returns what it attempted (decision 16).** Add a Tauri command that takes only the CLI's kind. It builds the command's text in Rust from the adapter's tokens, quoted with the helpers the resume command uses in `agent_session_info_impl`, and opens the terminal with `terminal_resume_argv` and `run_open_argv`, as `resume_agent_in_terminal` does.
   - The command's text has no `cd`, so the terminal runs it in the folder it opens in, as the alignment doc says.
   - The window never sends a command to run, and the install status carries none.
   - When the terminal cannot be opened, the rejection carries the error's text and the text of the command that was attempted. When the CLI cannot be found, it carries the error alone.
@@ -559,7 +579,7 @@ Let a user start a CLI's own update from its row.
 - **The command does not look at running turns.** `resume_agent_in_terminal_impl` refuses a busy agent, and the update command has no such check.
 - **The button.** The row shows a primary `Button`, the variant "Add project" uses on the welcome screen, in the column that holds "Setup guide" today. An installed row shows its sign-in state in that column too, so the button and a sign-in hint have to fit there together.
 - **A failure.** When the command rejects, the row shows the error's text and the attempted command with a `CopyButton`, below the row's message. Where they sit within the row is the implementer's choice.
-- **The prompt's text (decision 17).** `desktop/src-tauri/Info.plist` sets `NSAppleEventsUsageDescription` to "Switchboard opens a terminal window to resume an agent's session." Reword it to cover running a CLI's update. No script checks the string.
+- **The prompt's text (decision 18).** `desktop/src-tauri/Info.plist` sets `NSAppleEventsUsageDescription` to "Switchboard opens a terminal window to resume an agent's session." Reword it to cover running a CLI's update. No script checks the string.
 
 #### Definition of done
 
@@ -625,6 +645,7 @@ PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 | Current | Claude Code starts there. |
 | Unknown | Write `codex-cli 0.0.0` to `codex.version` and return to the app. |
 | Not installed | Delete `$scratch/bin/claude` and return to the app. |
+| Refresh reading a version | In a terminal, run `(sleep 20; echo 'codex-cli 0.170.0' > "$scratch/bin/codex.version") &` and return to the app within 20 seconds. Once they have passed, click Refresh in the list. Codex's row changes from 0.160.0 to 0.170.0 at the click, and not before. |
 | The dot | Create a project in `$scratch/project`, so the sidebar and its gear show. |
 | The warning under a failed turn | Send any message to the project's Codex agent while Codex's row shows 0.160.0. |
 | The warning going away | Click Update on Codex's row and return to the app. |
@@ -637,7 +658,7 @@ PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 | --- | --- |
 | The comparison's rules, the two keys, and the answer on the install status | Automated: the Rust tests of milestone 1. |
 | `--trust` on every Codex run, and no version read before a turn or a fork | Automated: the Rust tests of milestone 2. The live Codex tests run before the pull request merges. |
-| A version read again when the user returns to the window | Automated in jsdom and in Rust. The real `focus` event is the maintainer's step 7. |
+| A version read again when the user returns to the window or clicks Refresh | Automated in jsdom and in Rust. The real `focus` event is the maintainer's step 7. No step clicks Refresh, and the states table above says how to see that read in the running app. |
 | Each row state and the dot | Automated: `HarnessStatusList.test.ts`, `App.test.ts`, and the browser test. The maintainer confirms their look from the screenshots. |
 | The warning under a failed turn | Automated: `AgentMessageBody.test.ts` and `UnifiedTranscript.test.ts`. The maintainer confirms its look from the screenshots, and steps 5, 7, and 8 show it in the running app. |
 | The Update command's text | Automated: the Rust tests of milestone 5. |
@@ -646,7 +667,7 @@ PATH="$scratch/bin:$PATH" ZDOTDIR="$scratch/zdot" make dev DEV_PORT=$port
 | The screenshots | The implementer takes them after milestones 4 and 5, and the maintainer reviews them. |
 | The reworded prompt string | An agent reads it from `Info.plist`. Seeing it in a prompt is unverified: under `make dev`, macOS is expected to attribute the request to the terminal that started `make dev`, and a bundled build asks only on first use. |
 | The real CLIs still work | An agent runs the live tests, as "Before the pull request merges" says. |
-| A real update | Nobody, under decision 7. |
+| A real update | Nobody, under decision 9. |
 
 ### The maintainer's steps
 
@@ -676,4 +697,4 @@ Afterwards the implementer deletes the scratch folder and the dev configuration 
 - **Compare the six values in the model list files with the alignment doc's table,** because the file test checks only that they read as versions and are in order.
 - **Make the changes to the look that the maintainer asked for** as one follow-up, reviewed once, and retake the screenshots it affects.
 - **Attach the screenshots** in `.pr-evidence/cli-minimum-versions/` to the pull request.
-- **Get the maintainer's answer to decision 7,** and list in the pull request's description what stayed unverified.
+- **Get the maintainer's answer to decision 9,** and list in the pull request's description what stayed unverified.
